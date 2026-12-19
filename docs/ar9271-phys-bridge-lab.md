@@ -13,8 +13,9 @@ pass traffic.
 
 Sections 0–6 are about making association/data *work at all*. **Throughput** is a
 separate axis, covered in §7: the four blockers below get you connected, but the
-downlink rate is capped by *which radio injects* — mt76/ath9k_htc are stuck at
-1 Mbps, an RTL8812AU reaches tens of Mbps (measured 0.28 → ~7 Mbps end to end).
+downlink rate is capped by *which radio injects* — ath9k_htc and stock mt76 are
+stuck at 1 Mbps, an RTL8812AU reaches tens of Mbps (measured 0.28 → ~7 Mbps end
+to end), and so does an MT7921AU with the `drivers/mt76-rate-inject` patch (§7.4).
 
 ---
 
@@ -235,7 +236,7 @@ sudo ./vwifi-phys-bridge /run/vwifi/foo.sock wlx00c0cab57e6f \
 | `-b <bssid>` | relevance-filter match address (the range base) |
 | `-m <mask>`  | relevance-filter mask — forward the whole `…:00..03` set, not one BSSID |
 | `-r <n>`     | inject each critical frame N times (beacons/probe-resps excluded); use 2–3 on a lossy channel |
-| `-R <mbps>`  | legacy over-air rate (`1,2,…,54`, or `0`=auto/echo the VM's rate). **mt76/ath9k_htc ignore this and always inject at ~1 Mbps** — use `-M`/`-L` on a Realtek. `INJECT_RATE=` in `lab-bringup.sh`. |
+| `-R <mbps>`  | legacy over-air rate (`1,2,…,54`, or `0`=auto/echo the VM's rate). **ath9k_htc and stock mt76 ignore this and always inject at ~1 Mbps** — use `-M` on a Realtek or a patched MT7921AU (§7.4). `INJECT_RATE=` in `lab-bringup.sh`. |
 | `-M <mcs>`   | inject at **HT MCS** `0..31` (Realtek rtl88xxau honors it → real rates, MCS7=65 Mbps; pick a moderate MCS like 4 for robustness). Overrides `-R`. `INJECT_MCS=` in `lab-bringup.sh`. |
 | `-L`         | inject **rate-less** (no rate field; driver picks). On a Realtek with `rtw_monitor_disable_1m=1` → HT-MCS7/VHT-MCS9. `INJECT_RATELESS=1` in `lab-bringup.sh`. |
 | `-D <n>`     | inject each **encrypted data** frame `n` times (1..4, default 1). On a fast radio with airtime to spare, 2–3 masks the single-shot NO_ACK downlink's air loss from TCP → goodput climbs toward the PHY rate. `INJECT_DATA_COPIES=` in `lab-bringup.sh`. |
@@ -327,14 +328,15 @@ an injecting radio's self-capture only echoes the *requested* rate):
 
 | Inject radio | Honors requested rate? | On-air result |
 |---|---|---|
-| **MT7921U** (`mt76`) | No — ignores legacy RATE *and* HT MCS | pinned to **1 Mbps** |
+| **MT7921U** (`mt76`, stock) | No — ignores legacy RATE *and* HT MCS | pinned to **1 Mbps** |
+| **MT7921AU** (`mt76` + `drivers/mt76-rate-inject`) | **Yes** — legacy and HT MCS (§7.4) | **HT MCS 4** as requested |
 | **AR9271** (`ath9k_htc`) | No, *and* ignores NO_ACK (retransmits ~10–15×) | **1 Mbps**, ~11 fps |
 | **RTL8812AU** (`rtl88xxau`, aircrack-ng) | **Yes** — legacy, HT MCS, and rate-less | up to **VHT-MCS8 / ~37 Mbps** |
 
-So on mt76/ath9k_htc the downlink is hard-capped at ~1 Mbps (~0.5 Mbps TCP) no
-matter what `-R`/`-M`/`-L` you pass — not a bug in the bridge (it builds the
-radiotap correctly), a driver limitation. **Use a Realtek RTL8812AU/8814AU as the
-bridge's capture+inject radio** (capture rate is irrelevant; only inject matters),
+So on ath9k_htc and stock mt76 the downlink is hard-capped at ~1 Mbps (~0.5 Mbps
+TCP) no matter what `-R`/`-M`/`-L` you pass — not a bug in the bridge (it builds
+the radiotap correctly), a driver limitation. **Use a Realtek RTL8812AU/8814AU, or
+an MT7921AU with the patched driver (§7.4), as the bridge's inject radio** (capture rate is irrelevant; only inject matters),
 keeping the AR9271 as the AP-opmode SIFS-ACK radio.
 
 ### Realtek setup
@@ -469,6 +471,47 @@ If `linkbench inject` sustains, say, 400+ fps at 6 Mbps with near-zero ENOBUFS,
 the inject path is not the cap and the problem is air loss or upstream offer; if
 it plateaus at ~40–80 fps with heavy ENOBUFS, the monitor TX queue is the wall
 and rate tuning can't help until that's addressed.
+
+## 7.4 MT7921AU as a fast inject radio (`drivers/mt76-rate-inject`)
+
+Why stock mt76 injects at 1 Mbps (6.12): `mt76_connac2_mac_write_txwi()` never
+reads the injected rate. Non-data and multicast frames get a TXD fixed rate from
+`mt76_connac2_mac_tx_rate_val()` — on mt7921 the lowest basic rate (1 Mbps CCK);
+unicast data goes to firmware rate control. mac80211 *does* parse the radiotap
+rate into `info->control.rates[0]` and sets `IEEE80211_TX_CTRL_RATE_INJECT`, but
+mt76 then loses the flag: `struct mt76_tx_cb` lives in
+`status.status_driver_data`, which overlays `control.hw_key`/`control.flags`,
+and `mt76_tx_status_skb_add()` clears it before the TXD is written (its low 16
+bits become the wcid index, so testing `control.flags` there is also unsafe).
+
+The patch (`drivers/mt76-rate-inject/0001-…patch`, three files):
+- `tx.c`: save the flag as `MT_TX_CB_RATE_INJECT` in `mt76_tx_cb.flags` before
+  the clear (`mt76.h` defines it; bits 24–27 of `control.flags`, unused in 6.12).
+- `mt76_connac_mac.c`: for such frames, set `MT_TXD2_FIX_RATE` (unicast data
+  included) and write the rate from `rates[0]` — legacy via the band's
+  `hw_value`, HT as MCS index, VHT as MCS/NSS — plus TXD6 SGI, LDPC, bandwidth,
+  and STBC. VHT is untested (2.4 GHz lab).
+
+The MT7921 firmware honours the fixed rate. Install (pinned to the running
+kernel; re-run after a kernel upgrade, which otherwise falls back to the
+in-tree driver):
+
+```sh
+sudo apt install linux-source-6.12        # must match the running kernel
+sudo drivers/mt76-rate-inject/install.sh  # DKMS: mt76 ... mt7921u in updates/dkms
+sudo modprobe -r mt7921u mt792x_usb mt7921_common mt792x_lib mt76_connac_lib mt76_usb mt76
+sudo modprobe mt7921u
+cat /sys/module/mt76/taint                # OE = the patched build is loaded
+```
+
+Measured on Nyxus (2026-12-19), bridge `-r 3 -D 2`, real client (AR9271) on
+Harborview-Office, 20 MB HTTP download from the wired LAN, witness RTL8814AU:
+
+| Inject radio | Witnessed on air | Download |
+|---|---|---|
+| MT7921AU, `-R 1` (= stock behaviour) | 1 Mbps | ≈0.35 Mbit/s (timed out at 6.5 MB) |
+| MT7921AU patched, `-M 4` | **MCS 4** (beacons, mgmt, unicast data) | **5.7–7.1 Mbit/s** |
+| RTL8814AU, `-M 4` | MCS 4 | 4.1–4.8 Mbit/s |
 
 ---
 

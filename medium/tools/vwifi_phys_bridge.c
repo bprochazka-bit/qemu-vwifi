@@ -127,8 +127,9 @@ static int data_copies = 1;
  * just raises loss -- sweep to find the desense wall (24-36 Mbps is typical). */
 static int inject_rate_rt;   /* 0 = auto/echo medium rate_code */
 
-/* Injection rate mode (mt76/ath9k_htc ignore the requested rate and always
- * transmit at ~1 Mbps; a Realtek rtl88xxau honors these):
+/* Injection rate mode (ath9k_htc and stock mt76 ignore the requested rate and
+ * transmit at ~1 Mbps; a Realtek rtl88xxau honors these, and so does mt7921u
+ * with qemu-vwifi drivers/mt76-rate-inject):
  *   inject_mcs >= 0  : -M, inject HT MCS <n> (TX_FLAGS + MCS radiotap)
  *   inject_rateless  : -R 0, inject with NO rate field so the driver picks
  *                      (rtl88xxau w/ rtw_monitor_disable_1m=1 => HT-MCS7/VHT-MCS9)
@@ -1614,10 +1615,12 @@ static void usage(const char *prog)
         "                   encrypted data are always injected once.\n"
         "  -R <mbps>        Legacy over-air downlink rate: 1,2,5.5,6,9,11,12,18,\n"
         "                   24,36,48,54, or 0=auto (default; echo the VM's rate).\n"
-        "                   NOTE: mt76/ath9k_htc IGNORE this and always inject at\n"
-        "                   ~1 Mbps -- use -M/-L on a Realtek rtl88xxau instead.\n"
+        "                   NOTE: ath9k_htc and stock mt76 IGNORE this and inject\n"
+        "                   at ~1 Mbps -- use a Realtek rtl88xxau, or mt7921u with\n"
+        "                   qemu-vwifi drivers/mt76-rate-inject.\n"
         "  -M <mcs>         Inject at HT MCS <0..31> (TX_FLAGS+MCS radiotap). On a\n"
-        "                   Realtek rtl88xxau this gives real rates (MCS7=65Mbps);\n"
+        "                   Realtek rtl88xxau or patched mt7921u this gives real\n"
+        "                   rates (MCS7=65Mbps);\n"
         "                   pick a moderate MCS (e.g. 4) for robustness. Overrides -R.\n"
         "  -L               Inject rate-less (no rate field; driver picks). On a\n"
         "                   rtl88xxau w/ rtw_monitor_disable_1m=1 => HT-MCS7/VHT-MCS9.\n"
