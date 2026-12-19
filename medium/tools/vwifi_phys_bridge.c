@@ -48,6 +48,12 @@ static volatile sig_atomic_t g_running = 1;
 /* File descriptors */
 static int hub_fd = -1;
 static int raw_fd = -1;
+/* -C: separate capture interface. raw_fd then only injects and cap_fd is
+ * what we read. Typical use: a monitor vif on the ACK radio itself, which
+ * by construction decodes every uplink frame it ACKs, while a second
+ * radio's monitor capture can miss a share of high-rate OFDM frames. */
+static const char *cap_ifname;
+static int cap_fd = -1;
 
 /* Our interface MAC (== the AP BSSID when bridging a single AP). Used by
  * the phys->hub relevance filter so a busy channel's ambient traffic
@@ -490,12 +496,15 @@ static uint8_t code_to_rt_rate(uint8_t code)
  *  Step 4: echo suppression
  *
  *  When we inject a frame via monitor mode, the radio captures it
- *  back. We use an FNV-1a hash ring buffer to detect and suppress
+ *  back. We use an FNV-1a hash ring buffer (frame_hash) to detect and suppress
  *  these echoes.
  * ================================================================ */
 
-#define ECHO_RING_SIZE  256
+#define ECHO_RING_SIZE  1024
 #define ECHO_EXPIRE_MS  100
+/* With a separate capture radio (-C) every injected copy comes back over
+ * the air, later and more than once: keep entries for the whole window. */
+#define ECHO_EXPIRE_SPLIT_MS 500
 
 struct echo_entry {
     uint32_t hash;
@@ -505,16 +514,6 @@ struct echo_entry {
 
 static struct echo_entry echo_ring[ECHO_RING_SIZE];
 static int echo_ring_head;
-
-static uint32_t fnv1a(const uint8_t *data, size_t len)
-{
-    uint32_t h = 0x811C9DC5;
-    for (size_t i = 0; i < len; i++) {
-        h ^= data[i];
-        h *= 0x01000193;
-    }
-    return h;
-}
 
 static uint64_t now_ms(void)
 {
@@ -534,6 +533,23 @@ static int addr_in_range(const uint8_t *addr, const uint8_t *key,
     return 1;
 }
 
+/* Hash a frame with the FC retry bit masked: injected copies 2+ carry it,
+ * and must still match the recorded original. */
+static uint32_t frame_hash(const uint8_t *frame, size_t len)
+{
+    uint32_t h = 0x811C9DC5;
+    /* Beacon (0x80) / probe response (0x50): the radio stamps its own TSF
+     * into the 8-byte timestamp at TX, so the echo differs there. */
+    int tsf = len >= 32 && (frame[0] == 0x80 || frame[0] == 0x50);
+    for (size_t i = 0; i < len; i++) {
+        if (tsf && i >= 24 && i < 32)
+            continue;
+        h ^= (i == 1) ? (uint8_t)(frame[i] & ~0x08) : frame[i];
+        h *= 0x01000193;
+    }
+    return h;
+}
+
 /*
  * Record a frame hash before injection (hub->phys path).
  * Called just before writing to the raw socket so we can
@@ -542,7 +558,7 @@ static int addr_in_range(const uint8_t *addr, const uint8_t *key,
 static void echo_record(const uint8_t *frame, size_t len)
 {
     struct echo_entry *e = &echo_ring[echo_ring_head];
-    e->hash = fnv1a(frame, len);
+    e->hash = frame_hash(frame, len);
     e->frame_len = (uint16_t)len;
     e->timestamp_ms = now_ms();
     echo_ring_head = (echo_ring_head + 1) % ECHO_RING_SIZE;
@@ -554,16 +570,19 @@ static void echo_record(const uint8_t *frame, size_t len)
  */
 static int echo_check(const uint8_t *frame, size_t len)
 {
-    uint32_t h = fnv1a(frame, len);
+    uint32_t h = frame_hash(frame, len);
     uint64_t now = now_ms();
+    uint64_t expire = cap_ifname ? ECHO_EXPIRE_SPLIT_MS : ECHO_EXPIRE_MS;
 
     for (int i = 0; i < ECHO_RING_SIZE; i++) {
         struct echo_entry *e = &echo_ring[i];
         if (e->hash == h &&
             e->frame_len == (uint16_t)len &&
-            (now - e->timestamp_ms) < ECHO_EXPIRE_MS) {
-            /* Match — zero out entry and report echo */
-            memset(e, 0, sizeof(*e));
+            (now - e->timestamp_ms) < expire) {
+            /* Match. Single radio: one echo per inject, so retire the
+             * entry. Split capture: every copy echoes, so keep it. */
+            if (!cap_ifname)
+                memset(e, 0, sizeof(*e));
             return 1;
         }
     }
@@ -808,13 +827,20 @@ static void reopen_raw_socket(void)
         close(raw_fd);
         raw_fd = -1;
     }
-    fprintf(stderr, "bridge: capture interface %s down -- reopening...\n", ifname);
+    if (cap_fd >= 0) {
+        close(cap_fd);
+        cap_fd = -1;
+    }
+    fprintf(stderr, "bridge: radio interface down -- reopening...\n");
     int backoff_ms = 200;
     while (g_running) {
-        int fd = open_raw_socket(ifname);
-        if (fd >= 0) {
-            raw_fd = fd;
-            fprintf(stderr, "bridge: %s recovered\n", ifname);
+        if (cap_ifname && cap_fd < 0)
+            cap_fd = open_raw_socket(cap_ifname);
+        if (raw_fd < 0)
+            raw_fd = open_raw_socket(ifname);
+        if (raw_fd >= 0 && (!cap_ifname || cap_fd >= 0)) {
+            fprintf(stderr, "bridge: %s%s%s recovered\n", ifname,
+                    cap_ifname ? " + " : "", cap_ifname ? cap_ifname : "");
             return;
         }
         struct timespec ts = { backoff_ms / 1000,
@@ -1309,7 +1335,7 @@ static void handle_phys_data(void)
     uint32_t len_be;
     uint8_t sendbuf[4 + sizeof(hdr) + VWIFI_MAX_FRAME_SIZE];
 
-    nread = read(raw_fd, buf, sizeof(buf));
+    nread = read(cap_fd >= 0 ? cap_fd : raw_fd, buf, sizeof(buf));
     if (nread <= 0) {
         if (nread < 0 && (errno == EAGAIN || errno == EINTR))
             return;
@@ -1387,7 +1413,18 @@ static void handle_phys_data(void)
         int is_group = (ra[0] & 0x01);
 
         if (!is_group) {
-            if (!addr_in_range(ra, key, filter_mask))
+            /* Unicast: addressed to one of our BSSIDs -- or a deauth /
+             * disassoc claiming to come from one (Addr3 == BSSID), aimed
+             * at a station behind the hub. That is a forged AP->STA
+             * deauth from the air (aireplay-ng -0): the VM AP never puts
+             * its own frames on the air except through us, and those
+             * echoes are hash-suppressed below. Forwarding it lets the
+             * simulated client see the kick at once instead of only when
+             * it next transmits. */
+            int is_kick = (ftype == 0 && (fsub == 10 || fsub == 12) &&
+                           frame_len >= 24 &&
+                           addr_in_range(frame + 16, key, filter_mask));
+            if (!is_kick && !addr_in_range(ra, key, filter_mask))
                 return;
         } else {
             int is_probe_req = (ftype == 0 && fsub == 4);
@@ -1605,6 +1642,11 @@ static void usage(const char *prog)
         "                   this bridge) keep aggregating. Use -a to re-run the -K\n"
         "                   experiment. A legacy AP never sends these, so the\n"
         "                   default is a no-op there.\n"
+        "  -C <iface>       Capture from <iface> instead of the inject\n"
+        "                   interface (which then only injects). Use a\n"
+        "                   monitor vif on the ACK radio: it decodes every\n"
+        "                   uplink frame it ACKs. Echoes of our injections\n"
+        "                   are suppressed by hash for 500 ms.\n"
         "  -v               Verbose logging\n"
         "  -h               This help\n"
         "\n"
@@ -1632,7 +1674,7 @@ int main(int argc, char *argv[])
     /* Reset getopt to start scanning from argv[3] */
     optind = 3;
 
-    while ((opt = getopt(argc, argv, "c:w:s:n:b:m:r:R:M:D:S:LAKavh")) != -1) {
+    while ((opt = getopt(argc, argv, "c:w:s:n:b:m:r:R:M:D:S:C:LAKavh")) != -1) {
         switch (opt) {
         case 'b': {
             unsigned int m[6];
@@ -1731,6 +1773,9 @@ int main(int argc, char *argv[])
         case 'a':
             block_ampdu = 0;
             break;
+        case 'C':
+            cap_ifname = optarg;
+            break;
         case 'v':
             verbose = 1;
             break;
@@ -1811,6 +1856,18 @@ int main(int argc, char *argv[])
     if (raw_fd < 0)
         goto out;
     fprintf(stderr, "bridge: %s raw socket opened (fd=%d)\n", ifname, raw_fd);
+    if (cap_ifname) {
+        uint8_t inject_mac[6];
+        memcpy(inject_mac, own_mac, 6);
+        if (check_monitor_mode(cap_ifname) < 0)
+            goto out;
+        cap_fd = open_raw_socket(cap_ifname);
+        if (cap_fd < 0)
+            goto out;
+        memcpy(own_mac, inject_mac, 6);   /* filter key stays the inject MAC */
+        fprintf(stderr, "bridge: capturing from %s (fd=%d), injecting on %s\n",
+                cap_ifname, cap_fd, ifname);
+    }
     fprintf(stderr, "bridge: running — bridging %s <-> %s\n", ifname, hub_path);
 
     /* Main poll loop */
@@ -1846,7 +1903,8 @@ int main(int argc, char *argv[])
                     break;
             }
 
-            pfds[0].fd = raw_fd;   pfds[0].events = POLLIN;
+            pfds[0].fd = cap_fd >= 0 ? cap_fd : raw_fd;
+            pfds[0].events = POLLIN;
             pfds[0].revents = 0;
             pfds[1].revents = 0;
 
@@ -1885,5 +1943,6 @@ int main(int argc, char *argv[])
 out:
     if (hub_fd >= 0) close(hub_fd);
     if (raw_fd >= 0) close(raw_fd);
+    if (cap_fd >= 0) close(cap_fd);
     return 0;
 }

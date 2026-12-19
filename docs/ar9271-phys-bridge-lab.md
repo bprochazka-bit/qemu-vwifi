@@ -37,7 +37,9 @@ Each was a hard blocker discovered in turn; all four are now fixed/handled:
    advertises hardware crypto it doesn't perform, so encrypted data was dropped
    (`rx drop misc`). Load the VM `ath9k` with **`nohwcrypt=1`** to force software
    crypto. This is the single most important fix — without it WPA2 associates
-   but no data ever flows. (§4)
+   but no data ever flows. (§4) *Fixed in the device model (2026-12): a QEMU
+   built from this branch's `devices/ath9k` handles the key-miss case, so
+   `nohwcrypt=1` is no longer needed there (§4.1); it stays harmless.*
 
 ---
 
@@ -184,6 +186,23 @@ uci commit wireless && wifi reload
 Crypto stays entirely in the VM; the AR9271 and the bridge are crypto-agnostic
 (they relay the encrypted frames raw — the ACK is pre-decryption).
 
+### 4.1 Device-model fixes (QEMU `vwifi-ath9k`, 2026-12)
+
+Three emulation bugs mattered on the air; all are fixed in `devices/ath9k`:
+
+- **Key miss.** A frame arriving before its key is installed (e.g. EAPOL msg 4
+  racing the PTK install) used to come up flagged `AR_DecryptCRCErr`. Now, if
+  the key cache holds no key of the needed kind, the frame goes up undecrypted
+  with no error flags; with a key present behaviour is unchanged.
+- **TSF registers.** `AR_TSF_L32/U32` were not implemented, so the driver always
+  computed the same beacon slot and, with two BSSes, one BSS's beacon was
+  replayed for both. The model now keeps a free-running TSF (virtual clock +
+  offset), honours writes and `AR_BEACON_RESET_TSF`.
+- **Per-BSS beacon cache.** The single cached beacon became 8 slots keyed by
+  BSSID (≤512 B each, expire after 30 s); each is re-sent if the driver has not
+  sent it for 90 ms, with the TSF written into the timestamp. Both SSIDs now
+  beacon steadily (~10/s each).
+
 ---
 
 ## 5. Host bring-up
@@ -223,11 +242,36 @@ sudo ./vwifi-phys-bridge /run/vwifi/foo.sock wlx00c0cab57e6f \
 | `-S <sec>`   | periodic per-direction fps/Mbps + inject-drop report (`STATS_INTERVAL=`). Read it during a phone test to see if downlink (`hub->phys`) or uplink (`phys->hub`) is the limit. |
 | `-S <sec>`   | print a periodic throughput report: per-direction fps/Mbps and, crucially, inject drop counters (`enobufs`/`eagain` = frames the driver's monitor TX queue rejected — otherwise-silent downlink loss). `SIGUSR1` dumps on demand. |
 | `-c <chan>`  | channel (must match the AP + AR9271 + MT7921U) |
+| `-C <iface>` | **capture from another interface**; the main one then only injects. Point it at a monitor vif on the AR9271 (`CAPTURE_ON_ACK=1` in `lab-bringup.sh` creates `lab-capture`) — see §5.1. |
 
 The bridge already: injects `NO_ACK` (no 15× self-retransmit storm); drops
 control frames and foreign beacons from the medium; suppresses echoes of its own
 injections; auto-raises the capture MTU; and **self-heals** if the mt76 radio
-flaps (reopens the socket instead of exiting).
+flaps (reopens the socket instead of exiting). It also forwards a forged
+deauth/disassoc whose BSSID (Addr3) is one of ours even when it is addressed
+to a station behind the hub, so `aireplay-ng -0` kicks a simulated client at
+once (otherwise only the STA→AP half reaches the AP, and the client learns of
+it only when it next transmits).
+
+### 5.1 Capture on the ACK radio (`-C`, `CAPTURE_ON_ACK=1`)
+
+Measured with a real STA (AR9271 client, 54 Mbps OFDM uplink): the separate
+monitor radio missed **~25 %** of the uplink, on both an RTL8814AU and an
+MT7921AU. The STA reported 0 TX retries — the AR9271 decoy *had* ACKed every
+frame, so nothing was resent and the frames were simply gone. A monitor vif on
+the AR9271 itself (`iw phy <ar9271-phy> interface add lab-capture type monitor
+flags none`) saw all of them. With the bridge capturing there (`-C
+lab-capture`), ping loss fell from 20–30 % to 0–4 % and the 10–20 s HTTP
+stalls went away.
+
+In that mode every injected frame comes back over the air, so echo
+suppression changes: the hash ignores the FC retry bit (copies 2+) and the
+beacon/probe-response timestamp (the inject radio stamps its own TSF), and an
+entry stays live for 500 ms instead of being retired on its first match.
+`echoes` in the `-S` report should then roughly equal `hub->phys`.
+
+RTL8814AU note: in monitor mode it was measured receiving almost only CCK
+(1 Mbps) frames (`ofdm/ht≈0`), so it is useful only as the *inject* radio.
 
 ---
 

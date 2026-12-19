@@ -73,6 +73,9 @@
 #define ATH9K_PM_FULL_SLEEP 2
 
 #define ATH9K_BEACON_INTERVAL_MS  100
+#define VWIFI_ATH9K_BCN_SLOTS     8        /* ATH_BCBUF: beacon vifs per radio */
+#define VWIFI_ATH9K_BCN_MAX       512
+#define VWIFI_ATH9K_BCN_EXPIRE_MS 30000
 
 /* AR_PHY(0x37) – Channel select register, written by ar5008_hw_set_channel()
  * on the *older* AR5416/AR9160 chips.  The AR9285 we emulate is an
@@ -150,12 +153,26 @@ struct VwifiAth9kState {
     bool swba_timer_active;
     bool swba_pending;          /* true from SWBA raise until driver acknowledges */
 
-    /* Cached beacon for auto-retransmit when driver TX path stalls */
-    uint8_t  cached_beacon[256];
-    uint16_t cached_beacon_len;
+    /*
+     * Beacon buffers, one per BSS (a multi-BSS AP has a beacon per vif),
+     * like the hardware's preloaded beacon buffer: the last beacon the
+     * driver sent for each BSSID is re-sent every beacon interval until the
+     * driver sends a fresher one; a BSSID the driver stops beaconing
+     * (vif removed) expires.
+     */
+    struct {
+        uint8_t  frame[VWIFI_ATH9K_BCN_MAX];
+        uint16_t len;
+        int64_t  driver_ms;      /* last time the driver itself sent it */
+        int64_t  sent_ms;        /* last time it went on the medium */
+    } bcn[VWIFI_ATH9K_BCN_SLOTS];
     int64_t  last_beacon_tx_ms;  /* virtual clock time of last beacon TX */
     uint32_t tsf_lo;
     uint32_t tsf_hi;
+    /* Free-running TSF (AR_TSF_L32/U32) = virtual-clock us + offset; the
+     * driver reads it to pick the beacon slot of a multi-BSS AP. */
+    int64_t  tsf_offset_us;
+    uint32_t tsf_l32_written;
 
     /* --- Phase 3: Virtual wireless medium --- */
     char       *macaddr;          /* -device vwifi-ath9k,macaddr=00:03:7f:... */
@@ -650,6 +667,13 @@ static void vwifi_ath9k_keycache_material(VwifiAth9kState *s, unsigned slot,
  * Reconstruct the 128-bit CCMP key stored in cache entry `slot`.
  * Returns false if the slot is not a valid CCM (AES-CCM) entry.
  */
+/* Beacon buffers / TSF (defined with the SWBA timer below). */
+static void vwifi_ath9k_beacon_store(VwifiAth9kState *s,
+                                     const uint8_t *frame, uint16_t len);
+static void vwifi_ath9k_beacon_clear(VwifiAth9kState *s);
+static uint64_t vwifi_ath9k_tsf_now(VwifiAth9kState *s);
+static void vwifi_ath9k_tsf_set(VwifiAth9kState *s, uint64_t tsf);
+
 static bool vwifi_ath9k_keycache_ccm(VwifiAth9kState *s, unsigned slot,
                                      uint8_t key[16])
 {
@@ -723,6 +747,27 @@ static bool vwifi_ath9k_keycache_tkip(VwifiAth9kState *s, unsigned slot,
  * `dst` (same length) and the matching key-cache slot is returned via
  * `*out_keyix`.  Returns false if no key decrypts the frame.
  */
+/*
+ * Does the key cache hold any key of the kind this frame needs (CCMP/TKIP
+ * for an Extended-IV frame, WEP otherwise)? If not, real hardware has a key
+ * miss: it hands the frame up still encrypted and without an error, and
+ * mac80211 decrypts it in software -- which is how a driver loaded with
+ * nohwcrypt=1 (it never programs the cache) does all of its crypto.
+ */
+static bool vwifi_ath9k_keycache_has(VwifiAth9kState *s, bool ext_iv)
+{
+    uint8_t key[16];
+
+    for (unsigned slot = 0; slot < AR_KEY_CACHE_SIZE; slot++) {
+        if (ext_iv ? (vwifi_ath9k_keycache_ccm(s, slot, key) ||
+                      vwifi_ath9k_keycache_tkip(s, slot, key))
+                   : vwifi_ath9k_keycache_wep(s, slot, key) > 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool vwifi_ath9k_rx_decrypt(VwifiAth9kState *s, const uint8_t *src,
                                    uint8_t *dst, int len, uint8_t *out_keyix)
 {
@@ -1129,12 +1174,9 @@ static void vwifi_ath9k_process_tx_queue(VwifiAth9kState *s, int qnum)
                      * Frame Control: bits[3:2]=type, bits[7:4]=subtype.
                      * Beacon FC byte 0: 0x80 (subtype=8, type=0).
                      */
-                    if (send_len >= 24 && send_len <= 256 &&
+                    if (send_len >= 24 && send_len <= VWIFI_ATH9K_BCN_MAX &&
                         (frame_buf[0] & 0xFC) == 0x80) {
-                        memcpy(s->cached_beacon, frame_buf, send_len);
-                        s->cached_beacon_len = send_len;
-                        s->last_beacon_tx_ms =
-                            qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
+                        vwifi_ath9k_beacon_store(s, frame_buf, send_len);
                     }
                 }
             }
@@ -1393,7 +1435,7 @@ static void vwifi_ath9k_beacon_timer_stop(VwifiAth9kState *s)
     if (!s->beacon_timer_active) return;
     s->beacon_timer_active = false;
     s->swba_pending = false;
-    s->cached_beacon_len = 0;
+    vwifi_ath9k_beacon_clear(s);
     s->last_beacon_tx_ms = 0;
     timer_del(s->beacon_timer);
 }
@@ -1407,6 +1449,92 @@ static void vwifi_ath9k_beacon_timer_stop(VwifiAth9kState *s)
  *  We emulate this by firing SWBA periodically so the driver sends
  *  real beacons through our TX DMA path → medium.
  * ------------------------------------------------------------------- */
+/* The free-running TSF the driver reads (AR_TSF_L32/U32). */
+static uint64_t vwifi_ath9k_tsf_now(VwifiAth9kState *s)
+{
+    return (uint64_t)(qemu_clock_get_us(QEMU_CLOCK_VIRTUAL) +
+                      s->tsf_offset_us);
+}
+
+static void vwifi_ath9k_tsf_set(VwifiAth9kState *s, uint64_t tsf)
+{
+    s->tsf_offset_us = (int64_t)tsf - qemu_clock_get_us(QEMU_CLOCK_VIRTUAL);
+}
+
+static void vwifi_ath9k_beacon_clear(VwifiAth9kState *s)
+{
+    for (unsigned i = 0; i < VWIFI_ATH9K_BCN_SLOTS; i++) {
+        s->bcn[i].len = 0;
+    }
+}
+
+/* Remember the beacon the driver just sent, keyed by its BSSID (Addr3). */
+static void vwifi_ath9k_beacon_store(VwifiAth9kState *s,
+                                     const uint8_t *frame, uint16_t len)
+{
+    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
+    int slot = -1;
+
+    for (unsigned i = 0; i < VWIFI_ATH9K_BCN_SLOTS && slot < 0; i++) {
+        if (s->bcn[i].len && !memcmp(s->bcn[i].frame + 16, frame + 16, 6)) {
+            slot = i;                               /* same BSS: refresh */
+        }
+    }
+    for (unsigned i = 0; i < VWIFI_ATH9K_BCN_SLOTS && slot < 0; i++) {
+        if (!s->bcn[i].len) {
+            slot = i;                               /* new BSS: free slot */
+        }
+    }
+    if (slot < 0) {                                 /* full: evict oldest */
+        slot = 0;
+        for (unsigned i = 1; i < VWIFI_ATH9K_BCN_SLOTS; i++) {
+            if (s->bcn[i].driver_ms < s->bcn[slot].driver_ms) {
+                slot = i;
+            }
+        }
+    }
+    memcpy(s->bcn[slot].frame, frame, len);
+    s->bcn[slot].len = len;
+    s->bcn[slot].driver_ms = now;
+    s->bcn[slot].sent_ms = now;
+    s->last_beacon_tx_ms = now;
+}
+
+/*
+ * Each beacon interval, put every BSS's beacon on the medium that the driver
+ * hasn't itself sent this interval. A multi-BSS ath9k staggers its vifs over
+ * ATH_BCBUF slots and SWBA is paced well below the per-slot rate here, so
+ * without this each BSS would beacon only now and then.
+ */
+static void vwifi_ath9k_beacon_replay(VwifiAth9kState *s)
+{
+    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
+    uint64_t tsf = vwifi_ath9k_tsf_now(s);
+
+    if (!s->medium_connected) {
+        return;
+    }
+    for (unsigned i = 0; i < VWIFI_ATH9K_BCN_SLOTS; i++) {
+        if (!s->bcn[i].len) {
+            continue;
+        }
+        if (now - s->bcn[i].driver_ms > VWIFI_ATH9K_BCN_EXPIRE_MS) {
+            s->bcn[i].len = 0;          /* vif gone: stop beaconing it */
+            continue;
+        }
+        if (now - s->bcn[i].sent_ms < ATH9K_BEACON_INTERVAL_MS - 10) {
+            continue;
+        }
+        if (s->bcn[i].len >= 32) {
+            for (int b = 0; b < 8; b++) {
+                s->bcn[i].frame[24 + b] = (uint8_t)(tsf >> (8 * b));
+            }
+        }
+        vwifi_ath9k_send(s, s->bcn[i].frame, s->bcn[i].len);
+        s->bcn[i].sent_ms = now;
+    }
+}
+
 static void vwifi_ath9k_swba_timer_cb(void *opaque)
 {
     VwifiAth9kState *s = VWIFI_ATH9K(opaque);
@@ -1447,34 +1575,13 @@ static void vwifi_ath9k_swba_timer_cb(void *opaque)
     }
 
     /*
-     * Fallback beacon: if we have a cached beacon and the driver hasn't
-     * sent one in over 500ms (5 beacon intervals), re-send the cached
-     * beacon on the medium ourselves.  This mimics real hardware where
-     * the beacon buffer is preloaded and the MAC auto-transmits it at
-     * each TBTT regardless of driver involvement.
-     *
-     * This keeps the link alive during TCP stalls where the driver's
-     * beacon tasklet can't produce new beacons because the TX descriptor
-     * chain is stale.
+     * Beacon buffers: like real hardware, whose preloaded beacon buffer the
+     * MAC transmits at each TBTT regardless of driver involvement, re-send
+     * each BSS's latest beacon every interval the driver didn't. This also
+     * keeps the link alive during TCP stalls where the driver's beacon
+     * tasklet can't produce new beacons because the TX chain is stale.
      */
-    if (s->cached_beacon_len > 0 && s->medium_connected) {
-        int64_t now_ms = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
-        if (now_ms - s->last_beacon_tx_ms > 500) {
-            /* Update TSF timestamp in cached beacon (bytes 24-31) */
-            if (s->cached_beacon_len >= 32) {
-                s->cached_beacon[24] = (uint8_t)(s->tsf_lo);
-                s->cached_beacon[25] = (uint8_t)(s->tsf_lo >> 8);
-                s->cached_beacon[26] = (uint8_t)(s->tsf_lo >> 16);
-                s->cached_beacon[27] = (uint8_t)(s->tsf_lo >> 24);
-                s->cached_beacon[28] = (uint8_t)(s->tsf_hi);
-                s->cached_beacon[29] = (uint8_t)(s->tsf_hi >> 8);
-                s->cached_beacon[30] = (uint8_t)(s->tsf_hi >> 16);
-                s->cached_beacon[31] = (uint8_t)(s->tsf_hi >> 24);
-            }
-            vwifi_ath9k_send(s, s->cached_beacon, s->cached_beacon_len);
-            s->last_beacon_tx_ms = now_ms;
-        }
-    }
+    vwifi_ath9k_beacon_replay(s);
 
     timer_mod(s->swba_timer,
               qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) +
@@ -1613,7 +1720,11 @@ static bool vwifi_ath9k_inject_rx_frame(VwifiAth9kState *s,
         bool ext_iv = vwifi_wep_is_extiv(frame, frame_len, rx_hdrlen);
         bool ok = false;
 
-        if (frame_len > (int)sizeof(rx_decbuf)) {
+        bool keymiss = !vwifi_ath9k_keycache_has(s, ext_iv);
+
+        if (keymiss) {
+            ok = false;
+        } else if (frame_len > (int)sizeof(rx_decbuf)) {
             ok = false;
         } else if (ext_iv) {
             if (vwifi_ath9k_rx_decrypt(s, frame, rx_decbuf, frame_len,
@@ -1630,7 +1741,11 @@ static bool vwifi_ath9k_inject_rx_frame(VwifiAth9kState *s,
                                             &rx_keyix);
         }
 
-        if (ok) {
+        if (keymiss) {
+            /* Pass up as received; software crypto (or nobody) takes it. */
+            vwifi_ath9k_trace("RX protected frame, key miss: passing up "
+                        "undecrypted (len=%u)", frame_len);
+        } else if (ok) {
             frame = rx_decbuf;
             rx_decrypted = true;
             vwifi_ath9k_trace("RX %s decrypt ok keyix=%u len=%u",
@@ -1947,6 +2062,14 @@ static uint64_t vwifi_ath9k_mmio_read(void *opaque, hwaddr addr, unsigned size)
     case AR_RXDP:
         val = s->rxdp;
         break;
+
+    /* Free-running TSF. ath9k reads it to choose which vif's beacon slot an
+     * SWBA is for; a constant TSF pins every SWBA to one slot, so a
+     * multi-BSS AP only ever beacons one of its BSSes. */
+    case AR_TSF_L32:
+        return (uint32_t)vwifi_ath9k_tsf_now(s);
+    case AR_TSF_U32:
+        return (uint32_t)(vwifi_ath9k_tsf_now(s) >> 32);
 
     /* Interrupts – ISR is read-to-clear */
     case AR_ISR:
@@ -2368,6 +2491,14 @@ static void vwifi_ath9k_mmio_write(void *opaque, hwaddr addr, uint64_t val64,
         vwifi_ath9k_reg_write_raw(s, addr, val);
         break;
 
+    /* --- TSF (free-running; see vwifi_ath9k_tsf_now) --- */
+    case AR_TSF_L32:
+        s->tsf_l32_written = val;            /* takes effect with U32 */
+        break;
+    case AR_TSF_U32:
+        vwifi_ath9k_tsf_set(s, ((uint64_t)val << 32) | s->tsf_l32_written);
+        break;
+
     /* --- Beacon / Timer --- */
     case AR_TIME_OUT:
     case AR_RSSI_THR:
@@ -2380,6 +2511,10 @@ static void vwifi_ath9k_mmio_write(void *opaque, hwaddr addr, uint64_t val64,
     case AR_NEXT_TIM:
     case AR_NEXT_DTIM:
         vwifi_ath9k_reg_write_raw(s, addr, val);
+        /* AR_BEACON doubles as AR_RESET_TSF (ath9k_hw_reset_tsf). */
+        if (addr == AR_BEACON_PERIOD && (val & AR_BEACON_RESET_TSF)) {
+            vwifi_ath9k_tsf_set(s, 0);
+        }
         break;
     case AR_TIMER_MODE:
         vwifi_ath9k_reg_write_raw(s, addr, val);
@@ -2542,8 +2677,10 @@ static void vwifi_ath9k_init_registers(VwifiAth9kState *s)
     s->swba_timer_active = false;
 
     s->read_count = 0;
-    s->cached_beacon_len = 0;
+    vwifi_ath9k_beacon_clear(s);
     s->last_beacon_tx_ms = 0;
+    s->tsf_offset_us = -qemu_clock_get_us(QEMU_CLOCK_VIRTUAL);
+    s->tsf_l32_written = 0;
     s->write_count = 0;
     s->unhandled_read_count = 0;
     s->unhandled_write_count = 0;

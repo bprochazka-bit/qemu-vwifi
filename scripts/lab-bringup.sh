@@ -43,13 +43,20 @@ HUB_SOCK="${HUB_SOCK:-/run/vwifi/foo.sock}"   # vwifi hub socket
 # the mask. :00 + :03 gives a standard 4-BSSID mask (ff:ff:ff:ff:ff:fc) covering
 # :00..:03; the VM APs live at :01/:02 (ACKed via the mask, not owned by the host).
 # Need more VMs? Use :00 + :07 (mask ...:f8, covers :00..:07, VMs :01..:06).
-BSSID_LO="02:11:22:33:44:00"                  # host decoy A (mask low end)
-BSSID_HI="02:11:22:33:44:03"                  # host decoy B (mask high end)
-FILTER_BASE="02:11:22:33:44:00"               # bridge relevance-filter base
-FILTER_MASK="ff:ff:ff:ff:ff:fc"               # -> forwards ...:44:00..03
+# All overridable from the environment (a scenario wrapper sets its own plan).
+BSSID_LO="${BSSID_LO:-02:11:22:33:44:00}"      # host decoy A (mask low end)
+BSSID_HI="${BSSID_HI:-02:11:22:33:44:03}"      # host decoy B (mask high end)
+FILTER_BASE="${FILTER_BASE:-$BSSID_LO}"        # bridge relevance-filter base
+FILTER_MASK="${FILTER_MASK:-ff:ff:ff:ff:ff:fc}" # -> forwards ...:00..03
 
-SSID_LO="Lab-Decoy-A"
-SSID_HI="Lab-Decoy-B"
+SSID_LO="${SSID_LO:-Lab-Decoy-A}"
+SSID_HI="${SSID_HI:-Lab-Decoy-B}"
+# Decoy security/visibility. DECOY_PSK set -> the decoys are WPA2-PSK (so a
+# student can't join a radio that has no network behind it); DECOY_HIDDEN=1
+# -> empty-SSID beacons (answering only directed probes), which is how a
+# real router's backhaul/IoT BSSes often look.
+DECOY_PSK="${DECOY_PSK:-}"
+DECOY_HIDDEN="${DECOY_HIDDEN:-0}"
 
 # Where this script lives -> find the bridge binary next to the repo root.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -74,6 +81,7 @@ teardown() {
     pkill -f "tcpdump -i $MT_IF"          2>/dev/null || true
     sleep 1
     iw dev lab-decoy-b del 2>/dev/null || true
+    iw dev lab-capture del 2>/dev/null || true
     ip link set "$AR9271_IF" down 2>/dev/null || true
     ip link set "$MT_IF" down 2>/dev/null || true
     say "Down. (radios left in monitor/down; re-run to bring up again)"
@@ -103,7 +111,8 @@ pkill -f "wpa_supplicant.*$AR9271_IF" 2>/dev/null || true
 teardown_quiet() { pkill -f "vwifi-phys-bridge .*$MT_IF" 2>/dev/null || true
                    pkill -f "hostapd .*$RUN_DIR/hostapd" 2>/dev/null || true
                    pkill -f "tcpdump -i $MT_IF" 2>/dev/null || true
-                   iw dev lab-decoy-b del 2>/dev/null || true; }
+                   iw dev lab-decoy-b del 2>/dev/null || true
+                   iw dev lab-capture del 2>/dev/null || true; }
 teardown_quiet
 sleep 1
 
@@ -156,6 +165,11 @@ beacon_int=1000
 ssid=$2
 bssid=$3
 EOF
+    if [ "$DECOY_HIDDEN" = 1 ]; then echo "ignore_broadcast_ssid=1" >> "$4"; fi
+    if [ -n "$DECOY_PSK" ]; then
+        printf 'wpa=2\nwpa_key_mgmt=WPA-PSK\nrsn_pairwise=CCMP\nwpa_passphrase=%s\n' \
+            "$DECOY_PSK" >> "$4"
+    fi
 }
 write_hostapd_conf "$AR9271_IF"  "$SSID_LO" "$BSSID_LO" "$RUN_DIR/hostapd-a.conf"
 write_hostapd_conf "$DECOY_B_IF" "$SSID_HI" "$BSSID_HI" "$RUN_DIR/hostapd-b.conf"
@@ -232,9 +246,29 @@ STATS_ARGS=""; [ "$STATS_INTERVAL" != 0 ] && STATS_ARGS="-S $STATS_INTERVAL"
 # the NO_ACK downlink's air loss from TCP (only on a fast radio with headroom).
 INJECT_DATA_COPIES="${INJECT_DATA_COPIES:-1}"
 DATA_ARGS=""; [ "$INJECT_DATA_COPIES" != 1 ] && DATA_ARGS="-D $INJECT_DATA_COPIES"
-say "Starting bridge on $MT_IF (forwarding $FILTER_BASE / $FILTER_MASK, -r $INJECT_COPIES, $RATE_DESC $DATA_ARGS $STATS_ARGS)"
+# BRIDGE_VERBOSE=0 drops the per-frame log lines (keep the stats/errors) --
+# for long unattended runs, where -v grows the log by megabytes an hour.
+VERBOSE_ARGS="-v"; [ "${BRIDGE_VERBOSE:-1}" = 0 ] && VERBOSE_ARGS=""
+# CAPTURE_ON_ACK=1 (-C): read the uplink from a monitor vif on the AR9271
+# itself. It decodes every frame it ACKs, while a second radio's monitor
+# capture was measured missing ~25% of a real STA's 54 Mbps OFDM uplink
+# (the STA saw no retries: the frames were ACKed, so they were never resent).
+# $MT_IF then only injects.
+CAPTURE_ON_ACK="${CAPTURE_ON_ACK:-0}"
+CAPTURE_ARGS=""
+if [ "$CAPTURE_ON_ACK" = 1 ]; then
+    iw dev lab-capture del 2>/dev/null || true
+    if iw phy "$PHY" interface add lab-capture type monitor flags none &&
+       ip link set lab-capture up; then
+        CAPTURE_ARGS="-C lab-capture"
+    else
+        warn "could not add a monitor vif on $PHY -- capturing on $MT_IF instead"
+        iw dev lab-capture del 2>/dev/null || true
+    fi
+fi
+say "Starting bridge on $MT_IF (forwarding $FILTER_BASE / $FILTER_MASK, -r $INJECT_COPIES, $RATE_DESC $DATA_ARGS $STATS_ARGS $CAPTURE_ARGS)"
 "$BRIDGE_BIN" "$HUB_SOCK" "$MT_IF" -c "$CHANNEL" \
-    -b "$FILTER_BASE" -m "$FILTER_MASK" -r "$INJECT_COPIES" $RATE_ARGS $DATA_ARGS $STATS_ARGS -v \
+    -b "$FILTER_BASE" -m "$FILTER_MASK" -r "$INJECT_COPIES" $RATE_ARGS $DATA_ARGS $STATS_ARGS $CAPTURE_ARGS $VERBOSE_ARGS \
     > "$RUN_DIR/bridge.log" 2>&1 &
 sleep 1
 
