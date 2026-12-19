@@ -861,6 +861,20 @@ static void vwifi_ath9k_process_tx_queue(VwifiAth9kState *s, int qnum)
      */
     uint16_t agg_seqnos[VWIFI_ATH9K_MAX_AGGR];
     int      agg_n = 0;
+    /*
+     * The last descriptor this walk touched. Real QCU hardware keeps its
+     * pointer on it after the queue drains, and on the next TXE re-reads
+     * its link to find frames the driver appended - which is why ath9k
+     * holds that last descriptor back ("holding descriptor") instead of
+     * freeing it. Driver-side, TXDP is only written when the queue was
+     * empty; every other frame is linked onto the tail and kicked with a
+     * bare TXE. Walking from the stale TXDP instead (as this model used
+     * to) runs through descriptors the driver has since recycled, can end
+     * before the new tail, and leaves frames unsent until ath9k's
+     * tx-hang watchdog resets the chip and drops the queue (seen as "TX
+     * Path Hang" and "tx failed", capping TCP at ~6 Mbit/s).
+     */
+    uint32_t last_desc = 0;
 
     if (desc_addr == 0) {
         return;
@@ -902,6 +916,7 @@ static void vwifi_ath9k_process_tx_queue(VwifiAth9kState *s, int qnum)
                          &ds_txstatus9, 4) != 0) {
             break;
         }
+        last_desc = desc_addr;
         if (le32_to_cpu(ds_txstatus9) & AR_TxDone) {
             /*
              * Already processed — skip to the next descriptor.
@@ -1291,6 +1306,15 @@ static void vwifi_ath9k_process_tx_queue(VwifiAth9kState *s, int qnum)
     if (count > 0) {
         s->isr_s0 |= (1 << qnum);
         vwifi_ath9k_raise_irq(s, AR_ISR_TXOK);
+    }
+
+    /* Park the queue pointer like the hardware does: on the next
+     * unprocessed descriptor if the walk stopped early, else on the
+     * last one (its link is followed on the next TXE). */
+    if (desc_addr != 0) {
+        s->tx_queues[qnum].txdp = desc_addr;
+    } else if (last_desc != 0) {
+        s->tx_queues[qnum].txdp = last_desc;
     }
 
     s->tx_queues[qnum].enabled = false;
