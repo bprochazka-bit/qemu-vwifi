@@ -188,8 +188,16 @@ say "=> both decoy vifs correct; bssidmask $FILTER_MASK covers $FILTER_BASE..$BS
 say "Configuring MT7921U ($MT_IF): monitor on ch $CHANNEL"
 ip link set "$MT_IF" down
 iw dev "$MT_IF" set type monitor
+# The out-of-tree Realtek driver (88XXau) accepts the nl80211 mode change
+# but keeps an Ethernet link type, so nothing captures or injects 802.11.
+# Its wireless-extensions path does switch to radiotap (ARPHRD 803).
+if [ "$(cat /sys/class/net/$MT_IF/type)" != 803 ] && command -v iwconfig >/dev/null; then
+  iwconfig "$MT_IF" mode monitor
+fi
 ip link set "$MT_IF" up
 iw dev "$MT_IF" set channel "$CHANNEL"
+[ "$(cat /sys/class/net/$MT_IF/type)" = 803 ] \
+  || say "WARNING: $MT_IF is not a radiotap interface (type $(cat /sys/class/net/$MT_IF/type)); capture/inject will fail"
 iw dev "$MT_IF" info | grep -E "type|channel|addr" | sed 's/^/    /'
 
 # ----------------------------------------------------------------------------

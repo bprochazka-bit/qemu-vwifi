@@ -300,6 +300,18 @@ keeping the AR9271 as the AP-opmode SIFS-ACK radio.
 options 88XXau rtw_monitor_disable_1m=1 rtw_monitor_retransmit=0
 ```
 
+With `88XXau`, `iw dev <if> set type monitor` succeeds but leaves the
+interface's link type Ethernet (`/sys/class/net/<if>/type` = 1), so nothing
+is captured or injected. `iwconfig <if> mode monitor` (interface down)
+switches it to radiotap (type 803); `lab-bringup.sh` falls back to it. Set
+the channel with `iw` afterwards (the driver refuses `iwconfig channel`).
+
+On Debian 6.12.y kernels the aircrack-ng source needs the backported
+`set_monitor_channel(wiphy, netdev, chandef)` signature enabled; the 8814AU
+also needs a USB 3 port or a powered hub (on a bus-powered USB 2 port it
+reads an all-zero EFUSE MAC, fails to open, then drops off with
+"can't set config #1, error -71").
+
 `rtw_monitor_disable_1m=1` lifts the 1 Mbps floor (a rate-less inject then
 defaults to HT-MCS7/VHT-MCS9); `rtw_monitor_retransmit=0` keeps single-shot so
 per-frame NO_ACK is honored. Confirm the on-air rate before deploying (§7.3).
