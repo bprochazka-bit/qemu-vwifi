@@ -128,9 +128,10 @@ class HTTPService(TCPService):
     title = "PseudoHost"
 
     def page(self):
+        # Deliberately neutral: a student browsing to the device must not
+        # be told it is a simulation.
         return ("<!doctype html><html><head><title>%s</title></head>"
-                "<body><h1>%s</h1><p>This device is simulated by "
-                "vwifi-pseudohost.</p></body></html>" % (
+                "<body><h1>%s</h1><p>Status: Ready</p></body></html>" % (
                     self.title, self.title)).encode()
 
     def on_data(self, conn, data):
@@ -188,3 +189,78 @@ class SMBService(TCPService):
         # NetBIOS session keep-alive (0x85) — harmless, and enough to make
         # the port look alive to a probe.
         conn.send(bytes([0x85, 0x00, 0x00, 0x00]))
+
+
+# ---------------------------------------------------------------------------
+# Routed HTTP and banner services, for device admin/API surfaces
+# ---------------------------------------------------------------------------
+
+class SimpleHTTPService(TCPService):
+    """HTTP/1.1 with a small route table: {path: (ctype, body)} where body
+    may be bytes, str, or callable(service) -> bytes/str.  Unknown paths
+    get `default` (or a 404).  One request per connection."""
+
+    name = "http-routes"
+    tcp_ports = (80,)
+    server_banner = "lighttpd"
+    routes = {}
+    default = None
+
+    def __init__(self, port=None, routes=None, server=None, default=None):
+        super().__init__()
+        if port is not None:
+            self.tcp_ports = (port,)
+        if routes is not None:
+            self.routes = routes
+        if server is not None:
+            self.server_banner = server
+        if default is not None:
+            self.default = default
+
+    def on_data(self, conn, data):
+        buf = conn.data.setdefault("buf", bytearray())
+        buf += data
+        if b"\r\n\r\n" not in buf and b"\n\n" not in buf:
+            return
+        line = bytes(buf).split(b"\r\n", 1)[0].decode("latin1", "replace")
+        parts = line.split(" ")
+        path = parts[1].split("?", 1)[0] if len(parts) > 1 else "/"
+        hit = self.routes.get(path, self.default)
+        if hit is None:
+            status, ctype, body = "404 Not Found", "text/plain", b"Not Found"
+        else:
+            ctype, body = hit
+            if callable(body):
+                body = body(self)
+            status = "200 OK"
+        if isinstance(body, str):
+            body = body.encode()
+        if parts and parts[0] == "HEAD":
+            payload = b""
+        else:
+            payload = body
+        conn.send(("HTTP/1.1 %s\r\nServer: %s\r\nContent-Type: %s\r\n"
+                   "Content-Length: %d\r\nConnection: close\r\n\r\n" % (
+                       status, self.server_banner, ctype, len(body))
+                   ).encode() + payload)
+        conn.close()
+
+
+class BannerService(TCPService):
+    """Send a banner on connect (SSH, FTP, SMTP-style surfaces)."""
+
+    name = "banner"
+
+    def __init__(self, port, banner, name=None):
+        super().__init__()
+        self.tcp_ports = (port,)
+        self.banner = banner if isinstance(banner, bytes) else \
+            banner.encode()
+        if name:
+            self.name = name
+
+    def on_connect(self, conn):
+        conn.send(self.banner)
+
+    def on_data(self, conn, data):
+        pass

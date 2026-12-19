@@ -1,0 +1,9 @@
+PREFIX ?= /usr/local
+
+install:
+	install -D -m 0755 fakenet.py $(DESTDIR)$(PREFIX)/lib/fakenet/fakenet.py
+	install -D -m 0755 fakenet-ctl $(DESTDIR)$(PREFIX)/sbin/fakenet-ctl
+	install -D -m 0644 fakenet.service $(DESTDIR)/etc/systemd/system/fakenet.service
+	[ -e $(DESTDIR)/etc/fakenet/fakenet.json ] || install -D -m 0644 fakenet.json.example $(DESTDIR)/etc/fakenet/fakenet.json
+
+.PHONY: install

@@ -78,6 +78,10 @@ class SipPhoneService(Service):
         return out
 
 
+class PolycomSipService(SipPhoneService):
+    user_agent = "PolycomVVX-VVX_450-UA/6.4.6.2554"
+
+
 class VoIPPhone(PseudoHost):
     persona = "voip-phone"
     os_ttl = 64                                # embedded Linux SIP stack
@@ -89,3 +93,28 @@ class VoIPPhone(PseudoHost):
 
 def _ip(b):
     return ".".join(str(x) for x in b)
+
+
+class PolycomVVX(VoIPPhone):
+    """A Polycom VVX on RingCentral: provisions from pp.ringcentral.com,
+    registers over UDP 5090, and carries RTP during calls."""
+    persona = "polycom-vvx"
+    hostname = "SEP-FRONTDESK"
+    mac_oui = bytes.fromhex("64167f")          # Polycom
+    dhcp_vendor_class = "Polycom-VVX450"
+    dhcp_params = "embedded"
+    user_agent = "PolycomVVX-VVX_450-UA/6.4.6.2554"
+    traffic = ["polycom-ringcentral"]
+
+    @staticmethod
+    def _web():
+        from ..netservices import HTTPService
+
+        class PolycomWeb(HTTPService):
+            name = "polycom-web"
+            tcp_ports = (80, 443)
+            server_banner = "Polycom SoundPoint IP Telephone HTTPd"
+            title = "Polycom VVX 450 - Web Configuration Utility"
+        return PolycomWeb()
+
+    services = [PolycomSipService, lambda: PolycomVVX._web()]

@@ -85,7 +85,11 @@ class Service:
 
     def log(self, msg):
         if self.host:
-            self.host.log("svc[%s]: %s" % (self.name, msg))
+            slog = getattr(self.host, "_slog", None)
+            if slog:
+                slog("svc[%s]: %s" % (self.name, msg))
+            else:
+                self.host.log("svc[%s]: %s" % (self.name, msg))
 
     def dump(self, label, data):
         """Log a raw payload verbatim, but only under -v (verbose).
@@ -247,7 +251,7 @@ class HostnameBeaconService(Service):
         if now < self._next:
             return
         self._next = now + self.period
-        msg = b"pseudohost:" + self.host.hostname.encode()
+        msg = self.host.hostname.encode()
         self.stack.send_udp("255.255.255.255", self.port, msg,
                             src_port=self.port)
 

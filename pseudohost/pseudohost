@@ -35,10 +35,18 @@ def build_parser():
                    help="print a JSON descriptor of this device type's "
                         "configurable parameters and exit (used by tools "
                         "that build a UI or validate configs)")
-    p.add_argument("--sock", required=True,
-                   help="path to the vwifi-medium hub socket")
-    p.add_argument("--essid", required=True,
-                   help="network name (ESSID) to find and join")
+    p.add_argument("--sock", default=None,
+                   help="path to the vwifi-medium hub socket (Wi-Fi)")
+    p.add_argument("--essid", default=None,
+                   help="network name (ESSID) to find and join (Wi-Fi)")
+    p.add_argument("--wired", default=None, metavar="BRIDGE",
+                   help="attach to this Linux bridge (a wired virtual "
+                        "switch, e.g. a libvirt network's virbrN) through "
+                        "a TAP port instead of joining Wi-Fi; needs "
+                        "CAP_NET_ADMIN")
+    p.add_argument("--tap-name", default=None,
+                   help="with --wired: name of the TAP port (default: "
+                        "ph-<node-id>)")
     p.add_argument("--passphrase", default=None,
                    help="WPA2-PSK passphrase (omit for an open network)")
     p.add_argument("--profile", default="generic", choices=profile_names(),
@@ -56,6 +64,29 @@ def build_parser():
                    help="seconds to look for the ESSID before giving up")
     p.add_argument("--connect-timeout", type=float, default=20.0,
                    help="overall association timeout in seconds")
+    p.add_argument("--traffic", default=None,
+                   help="comma-separated traffic plans to run (default: "
+                        "the profile's own; 'none' to stay silent). "
+                        "See --list-traffic-plans")
+    p.add_argument("--traffic-file", action="append", default=None,
+                   help="JSON file of extra flows/plans (repeatable)")
+    p.add_argument("--traffic-scale", type=float, default=1.0,
+                   help="traffic rate multiplier: 2 = twice as chatty, "
+                        "0.5 = half (default 1)")
+    p.add_argument("--traffic-var", action="append", default=None,
+                   metavar="NAME=VALUE",
+                   help="values for {placeholders} in traffic plans, e.g. "
+                        "org_domain=example.com,org_tenant=contoso "
+                        "(comma-separated and/or repeatable)")
+    p.add_argument("--traffic-log", action="store_true",
+                   help="log every generated exchange (default: a summary "
+                        "every 10 minutes)")
+    p.add_argument("--list-traffic-plans", action="store_true",
+                   help="list the shipped traffic plans and exit")
+    p.add_argument("--no-reconnect", action="store_true",
+                   help="exit when the link drops instead of rejoining "
+                        "(rejoining is what makes a deauth produce a new "
+                        "four-way handshake)")
     p.add_argument("--ping", default=None,
                    help="after leasing, ping this IPv4 address once")
     p.add_argument("--duration", type=float, default=None,
@@ -95,7 +126,19 @@ def main(argv=None):
             extras={"profiles": _profiles_extra()}))
         return 0
 
-    args = build_parser().parse_args(argv)
+    if "--list-traffic-plans" in argv:
+        from vwifi_pseudohost.traffic_plans import PLANS
+        for name in sorted(PLANS):
+            n = sum(1 for f in PLANS[name] if not isinstance(f, str))
+            inc = [f for f in PLANS[name] if isinstance(f, str)]
+            print("%-22s %3d flows%s" % (name, n, ("  includes " +
+                  ", ".join(inc)) if inc else ""))
+        return 0
+
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.wired is None and (not args.sock or not args.essid):
+        parser.error("--sock and --essid are required (or use --wired)")
 
     profile = get_profile(args.profile)
     if profile is None:
@@ -109,7 +152,35 @@ def main(argv=None):
     host = profile(args.sock, args.essid, passphrase=args.passphrase,
                    node_id=args.node_id, hostname=args.hostname, mac=args.mac,
                    scan_time=args.scan_time, log=log, print_dir=args.print_dir,
-                   verbose=args.verbose)
+                   verbose=args.verbose, wired=args.wired,
+                   tap_name=args.tap_name,
+                   reconnect=not args.no_reconnect)
+
+    plans = list(getattr(profile, "traffic", ()) or ())
+    if args.traffic is not None:
+        plans = [p.strip() for p in args.traffic.split(",") if p.strip()]
+    if plans == ["none"]:
+        plans = []
+    args.traffic_file = [f for f in (args.traffic_file or [])
+                         if f and f != "[]"]
+    args.traffic_var = args.traffic_var or []
+    if plans or args.traffic_file:
+        from vwifi_pseudohost.traffic import TrafficEngine, load_flows
+        try:
+            flows = load_flows(plans, args.traffic_file)
+        except (ValueError, OSError) as e:
+            print("traffic: %s" % e, file=sys.stderr)
+            return 2
+        tvars = {}
+        for item in args.traffic_var:
+            for kv in item.split(","):          # "a=1,b=2" or repeated flags
+                k, _, v = kv.partition("=")
+                if k.strip():
+                    tvars[k.strip()] = v.strip()
+        host.add_service(TrafficEngine(flows, scale=args.traffic_scale,
+                                       variables=tvars,
+                                       log_each=args.traffic_log,
+                                       seed=host.node_id))
 
     stop = {"flag": False}
 
@@ -127,7 +198,8 @@ def main(argv=None):
                   file=sys.stderr)
             return 1
         if not connected:
-            print("failed to join '%s'" % args.essid, file=sys.stderr)
+            print("failed to join '%s'" % (args.wired or args.essid),
+                  file=sys.stderr)
             return 1
 
         # Run until we have a lease (or the connect window closes), then

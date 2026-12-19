@@ -104,7 +104,9 @@ class Station:
 
         Returns True once associated (and keyed, for WPA2), else False.
         """
-        self.client.send_hello()
+        if not getattr(self, "_hello_sent", False):
+            self.client.send_hello()               # once per hub connection
+            self._hello_sent = True
         self.client.set_channel(0)                 # broadcast: hear everything
         deadline = time.time() + timeout
         self._enter_scan()
@@ -129,8 +131,9 @@ class Station:
                 self._on_rx(rx)
                 if self.state in (ST_RUN, ST_FAILED):
                     return
-        except ConnectionError as e:
+        except (ConnectionError, OSError) as e:
             self.log("medium: %s" % e)
+            self.client.close()            # host reconnects to the hub
             self.state = ST_FAILED
 
     # ------------------------------------------------------------ scan
@@ -222,8 +225,26 @@ class Station:
             self.seq.next(), protected=bool(self.passphrase)))
 
     def _on_mgmt(self, subtype, frame):
-        # Only frames addressed to us matter.
-        if bytes(frame[4:10]) != self.mac:
+        ra = bytes(frame[4:10])
+        # Deauth/disassoc: a real station honours them whether they are
+        # unicast to it or broadcast by its AP (no 802.11w here), and only
+        # if they come from the BSS it is in.  This is what lets a
+        # deauth attack force a fresh four-way handshake for capture.
+        if subtype in (dot11.STYPE_DEAUTH, dot11.STYPE_DISASSOC):
+            if (ra == self.mac or ra == dot11.BROADCAST) and \
+                    self.bssid is not None and \
+                    bytes(frame[16:22]) == self.bssid and \
+                    self.state != ST_SCANNING:
+                reason = frame[24] | (frame[25] << 8) if len(frame) >= 26 \
+                    else 0
+                self.log("link: %s by %s (reason %d)" % (
+                    "deauthenticated" if subtype == dot11.STYPE_DEAUTH
+                    else "disassociated", dot11.mac_str(frame[10:16]),
+                    reason))
+                self.state = ST_FAILED
+            return
+        # Everything else: only frames addressed to us matter.
+        if ra != self.mac:
             return
         if subtype == dot11.STYPE_AUTH and self.state == ST_AUTH:
             status = frame[28] | (frame[29] << 8)
@@ -244,9 +265,6 @@ class Station:
                 self._start_handshake()
             else:
                 self._connected()
-        elif subtype == dot11.STYPE_DEAUTH:
-            self.log("link: deauthenticated by AP")
-            self.state = ST_FAILED
 
     def _start_handshake(self):
         self.state = ST_HANDSHAKE
@@ -260,6 +278,18 @@ class Station:
 
     # ------------------------------------------------------------ data
     def _on_data(self, frame):
+        # The medium is a shared channel: every peer hears every frame.
+        # Accept only what a real NIC's address filter would pass up -
+        # unicast to us, or group-addressed from our own BSS.  Without
+        # this, stations handshaking at the same time answer each
+        # other's EAPOL (wrong ANonce, msg3 MIC failures, reason-15
+        # deauths), and an open BSS's broadcasts leak into a WPA2 one.
+        if len(frame) < 24 or self.bssid is None:
+            return
+        ra = bytes(frame[4:10])
+        if ra != self.mac:
+            if not (ra[0] & 0x01) or bytes(frame[10:16]) != self.bssid:
+                return
         # Decrypt if protected and we hold keys.
         if frame[1] & dot11.FC1_PROTECTED:
             aes = self._rx_key_for(frame)
@@ -316,20 +346,54 @@ class Station:
         """Service the medium once (for use inside a host's event loop)."""
         import select
 
+        if self.client.sock is None:
+            self.state = ST_FAILED
+            return
         r, _, _ = select.select([self.client], [], [], timeout)
         if not r:
             return
         try:
             for rx in self.client.recv_frames():
                 self._on_rx(rx)
-        except ConnectionError as e:
+        except (ConnectionError, OSError) as e:
             self.log("medium: %s" % e)
+            self.client.close()            # host reconnects to the hub
             self.state = ST_FAILED
 
     def deauth(self, reason=3):
         if self.bssid:
             self._tx_mgmt(dot11.build_deauth(self.mac, self.bssid, reason,
                                              self.seq.next()))
+
+    def reset(self):
+        """Forget the association so connect() can run again from scratch.
+
+        Keys, the supplicant and the chosen BSS are dropped; the PMK (a
+        function of passphrase and SSID only) is kept, which is what a
+        real supplicant caches too.  A reconnect therefore runs a fresh
+        four-way handshake with new nonces - capturable on the air.
+        """
+        self.state = ST_IDLE
+        self.bssid = None
+        self.channel_freq = 0
+        self.keys = KeySet()
+        self.sup = None
+        self._bss_seen = {}
+
+    def probe_for(self, ssids):
+        """Send directed probe requests for remembered networks (the
+        preferred network list), on the current channel.  Devices that do
+        this leak where they have been - a classic survey finding."""
+        for s in ssids:
+            b = s.encode() if isinstance(s, str) else bytes(s)
+            probe = dot11.build_probe_req(self.mac, b, self.seq.next())
+            self.client.send_frame(probe, self.mac, tsf_us=_now_us())
+
+    def close(self):
+        self.client.close()
+
+    def fileno(self):
+        return self.client.fileno()
 
 
 def random_mac():

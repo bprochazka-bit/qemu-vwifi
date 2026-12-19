@@ -1,0 +1,139 @@
+#!/bin/bash
+#
+# fakenet-ctl - build/tear down the fakenet namespace and its plumbing
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+#   fakenet-ctl up        create namespace, veths, addresses, nft rules
+#   fakenet-ctl down      remove all of it
+#   fakenet-ctl mode fake|real   switch and restart fakenet.service
+#   fakenet-ctl status    show mode, addresses, rules, recent log
+#
+# Settings come from /etc/fakenet/fakenet.json (see fakenet.json.example):
+#   bridge      the lab WAN bridge to plug into        (virbr-brkwan)
+#   listen_cidr fakenet's "ISP gateway" address/prefix (203.0.113.1/29)
+#   mode        fake (offline, default) | real (route to the uplink)
+#   sink_ip     address local zones resolve to in real mode
+#
+# fake: every TCP/UDP flow arriving from the lab is redirected to the
+#       fakenet daemon in the namespace (nothing leaves the laptop).
+# real: flows are routed out through a host veth and masqueraded onto the
+#       host's default route; only sink_ip is answered locally.
+set -euo pipefail
+
+CONF=${FAKENET_CONF:-/etc/fakenet/fakenet.json}
+NS=fakenet
+HOST_UP=fn-host      # host end of the uplink veth (real mode)
+NS_UP=fn-up
+BR_END=fn-br         # host end plugged into the lab WAN bridge
+NS_WAN=fn-wan
+UP_NET=10.255.255.0/30
+UP_HOST=10.255.255.1
+UP_NS=10.255.255.2
+
+cfg() { python3 -c "import json,sys;c=json.load(open('$CONF'));print(c.get('$1','$2'))" 2>/dev/null || echo "$2"; }
+
+BRIDGE=$(cfg bridge virbr-brkwan)
+LISTEN=$(cfg listen_cidr 203.0.113.1/29)
+MODE=$(cfg mode fake)
+SINK=$(cfg sink_ip 198.51.100.10)
+
+nsx() { ip netns exec "$NS" "$@"; }
+
+up() {
+    [ -d "/sys/class/net/$BRIDGE/bridge" ] || { echo "bridge $BRIDGE missing (start its libvirt network)" >&2; exit 1; }
+    down quiet || true
+    ip netns add "$NS"
+    nsx ip link set lo up
+    ip link add "$BR_END" type veth peer name "$NS_WAN" netns "$NS"
+    ip link set "$BR_END" master "$BRIDGE" up
+    nsx ip addr add "$LISTEN" dev "$NS_WAN"
+    nsx ip link set "$NS_WAN" up
+    nsx ip addr add "$SINK/32" dev lo
+    if [ "$MODE" = real ]; then
+        ip link add "$HOST_UP" type veth peer name "$NS_UP" netns "$NS"
+        ip addr add "$UP_HOST/30" dev "$HOST_UP"
+        ip link set "$HOST_UP" up
+        nsx ip addr add "$UP_NS/30" dev "$NS_UP"
+        nsx ip link set "$NS_UP" up
+        nsx ip route add default via "$UP_HOST"
+        nsx sysctl -qw net.ipv4.ip_forward=1
+        sysctl -qw net.ipv4.ip_forward=1
+        nft -f - <<NFT
+table ip fakenet_host
+delete table ip fakenet_host
+table ip fakenet_host {
+    chain post { type nat hook postrouting priority srcnat; ip saddr $UP_NET oifname != "$HOST_UP" masquerade; }
+    chain fwd { type filter hook forward priority -10; iifname "$HOST_UP" accept; oifname "$HOST_UP" ct state established,related accept; }
+}
+NFT
+    fi
+    # Rules inside the namespace.
+    if [ "$MODE" = real ]; then
+        MATCH="ip daddr $SINK"
+        DNSREDIR=""
+        EXTRA="chain post { type nat hook postrouting priority srcnat; oifname \"$NS_UP\" masquerade; }"
+    else
+        MATCH=""
+        EXTRA=""
+        # DNS to any resolver (devices that hardcode 8.8.8.8) lands here.
+        DNSREDIR="iifname \"$NS_WAN\" udp dport 53 ip daddr != ${LISTEN%/*} redirect to :53
+        iifname \"$NS_WAN\" tcp dport 53 ip daddr != ${LISTEN%/*} redirect to :53"
+    fi
+    nsx nft -f - <<NFT
+table ip fakenet {
+    chain pre {
+        type nat hook prerouting priority dstnat;
+        $DNSREDIR
+        iifname "$NS_WAN" udp dport 53 accept
+        iifname "$NS_WAN" tcp dport 53 ip daddr ${LISTEN%/*} accept
+        iifname "$NS_WAN" $MATCH tcp dport 1-65535 redirect to :10000
+        iifname "$NS_WAN" $MATCH udp dport 123 redirect to :10123
+        iifname "$NS_WAN" $MATCH udp dport { 5060, 5090, 5099 } redirect to :10060
+        iifname "$NS_WAN" $MATCH udp dport 1-65535 redirect to :10999
+    }
+    $EXTRA
+}
+NFT
+    echo "fakenet: up (mode=$MODE, $LISTEN on $BRIDGE)"
+}
+
+down() {
+    ip link del "$BR_END" 2>/dev/null || true
+    ip link del "$HOST_UP" 2>/dev/null || true
+    nft delete table ip fakenet_host 2>/dev/null || true
+    ip netns del "$NS" 2>/dev/null || true
+    [ "${1:-}" = quiet ] || echo "fakenet: down"
+}
+
+mode() {
+    case "${1:-}" in fake|real) ;; *) echo "usage: fakenet-ctl mode fake|real" >&2; exit 2;; esac
+    python3 - "$CONF" "$1" <<'PY'
+import json, sys
+p, m = sys.argv[1], sys.argv[2]
+c = json.load(open(p))
+c["mode"] = m
+json.dump(c, open(p, "w"), indent=2)
+PY
+    systemctl restart fakenet.service
+    echo "fakenet: mode=$1"
+}
+
+status() {
+    echo "mode: $MODE   bridge: $BRIDGE   listen: $LISTEN"
+    if ip netns list | grep -qw "$NS"; then
+        nsx ip -br addr
+        nsx nft list table ip fakenet 2>/dev/null | grep -E "redirect|masq" || true
+    else
+        echo "namespace not present"
+    fi
+    tail -n 15 /var/log/fakenet/fakenet.log 2>/dev/null || true
+}
+
+case "${1:-}" in
+    up) up ;;
+    down) down ;;
+    mode) shift; mode "$@" ;;
+    status) status ;;
+    *) echo "usage: fakenet-ctl up|down|mode fake|real|status" >&2; exit 2 ;;
+esac

@@ -20,6 +20,7 @@
 import collections
 import os
 import struct
+import time
 
 from . import netstack
 
@@ -50,6 +51,15 @@ WINDOW = 64240
 # looks like it "completed" while the peer got nothing usable.
 MSS = 1400
 
+# Retransmission.  The air is lossless, but a client connection now runs
+# through a router VM to a far-end server, and a student's deauth can drop
+# a frame mid-stream; a stack that never retransmits simply hangs.  Keep it
+# simple: one RTO per connection, doubled per retry, give up after a few.
+RTO_INITIAL = 1.0
+RTO_MAX = 16.0
+MAX_RETRIES = 6
+IDLE_TIMEOUT = 300.0          # drop connections silent this long
+
 
 def _u32(x):
     return x & 0xFFFFFFFF
@@ -74,18 +84,63 @@ class TCPConn:
         self.rcv_nxt = 0
         self.service = None
         self.data = {}          # opaque per-connection scratch for services
+        # In-flight segments that consume sequence space, oldest first:
+        # [seq, seq_end, flags, payload, sent_at, tries]
+        self._unacked = collections.deque()
+        self.rto = RTO_INITIAL
+        self.last_activity = time.monotonic()
 
     @property
     def key(self):
         return (self.remote_ip, self.remote_port, self.local_port)
 
     # -- outbound ----------------------------------------------------------
-    def _segment(self, flags, payload=b""):
+    def _segment(self, flags, payload=b"", seq=None, options=b""):
+        seq = self.snd_nxt if seq is None else seq
         seg = _build_segment(self.local_port, self.remote_port,
-                             self.snd_nxt, self.rcv_nxt, flags, payload,
-                             self.local_ip, self.remote_ip)
+                             seq, self.rcv_nxt, flags, payload,
+                             self.local_ip, self.remote_ip, options)
         self.stack.send_ip(self.remote_ip, netstack.IPPROTO_TCP, seg,
                            src_ip=self.local_ip)
+        # Anything that consumes sequence space is tracked until ACKed.
+        span = len(payload) + (1 if flags & (SYN | FIN) else 0)
+        if span and (seq == self.snd_nxt):
+            self._unacked.append([seq, _u32(seq + span), flags, payload,
+                                  time.monotonic(), 0, options])
+
+    def _on_ack(self, ack):
+        """Retire in-flight segments covered by a cumulative ACK."""
+        progressed = False
+        while self._unacked and _seq_le(self._unacked[0][1], ack):
+            self._unacked.popleft()
+            progressed = True
+        if progressed:
+            self.rto = RTO_INITIAL
+            if self._unacked:
+                self._unacked[0][4] = time.monotonic()
+
+    def _retransmit_due(self, now):
+        """Resend the oldest unacked segment if its timer fired.
+        Returns False once the connection should be abandoned."""
+        if not self._unacked:
+            return True
+        e = self._unacked[0]
+        if now - e[4] < self.rto:
+            return True
+        if e[5] >= MAX_RETRIES:
+            return False
+        e[5] += 1
+        e[4] = now
+        self.rto = min(self.rto * 2, RTO_MAX)
+        flags = e[2]
+        if not (flags & SYN) or self.state != SYN_SENT:
+            flags |= ACK
+        seg = _build_segment(self.local_port, self.remote_port, e[0],
+                             self.rcv_nxt, flags, e[3], self.local_ip,
+                             self.remote_ip, e[6])
+        self.stack.send_ip(self.remote_ip, netstack.IPPROTO_TCP, seg,
+                           src_ip=self.local_ip)
+        return True
 
     def send(self, data):
         """Send application data to the peer, split into MSS-sized segments.
@@ -158,9 +213,31 @@ class TCPStack:
         conn.service = handler
         conn.state = SYN_SENT
         self.conns[conn.key] = conn
-        conn._segment(SYN)                      # SYN, seq = iss
+        conn._segment(SYN, options=_mss_option())   # SYN, seq = iss
         conn.snd_nxt = _u32(conn.snd_nxt + 1)
         return conn
+
+    def tick(self):
+        """Run retransmission and idle timers; call from the host loop."""
+        now = time.monotonic()
+        for conn in list(self.conns.values()):
+            if not conn._retransmit_due(now):
+                self.log("tcp: %s:%d unreachable after %d retries" % (
+                    netstack.ip_str(conn.remote_ip), conn.remote_port,
+                    MAX_RETRIES))
+                self._fail(conn, "timeout")
+            elif now - conn.last_activity > IDLE_TIMEOUT and \
+                    not conn._unacked:
+                self._fail(conn, "idle")
+
+    def _fail(self, conn, reason):
+        self._drop(conn)
+        fn = getattr(conn.service, "on_error", None)
+        if fn:
+            try:
+                fn(conn, reason)
+            except Exception as e:                      # noqa: BLE001
+                self.log("tcp: on_error raised: %s" % e)
 
     def _next_ephemeral(self):
         for _ in range(16384):
@@ -202,8 +279,9 @@ class TCPStack:
                                flags, len(payload))
             return
 
+        conn.last_activity = time.monotonic()
         if flags & RST:
-            self._drop(conn)
+            self._fail(conn, "reset")
             return
         self._deliver(conn, seq, ack, flags, payload)
 
@@ -212,7 +290,7 @@ class TCPStack:
         conn.rcv_nxt = _u32(seq + 1)
         conn.state = SYN_RCVD
         conn.service = self.listeners[lport]
-        conn._segment(SYN | ACK)
+        conn._segment(SYN | ACK, options=_mss_option())
         conn.snd_nxt = _u32(conn.snd_nxt + 1)
         self.conns[conn.key] = conn
 
@@ -222,6 +300,7 @@ class TCPStack:
             # handshake and hand the connection to the client handler.
             if (flags & SYN) and (flags & ACK) and ack == conn.snd_nxt:
                 conn.snd_una = ack
+                conn._on_ack(ack)
                 conn.rcv_nxt = _u32(seq + 1)
                 conn.state = ESTABLISHED
                 conn._ack()
@@ -233,6 +312,7 @@ class TCPStack:
         if conn.state == SYN_RCVD:
             if (flags & ACK) and ack == conn.snd_nxt:
                 conn.snd_una = ack
+                conn._on_ack(ack)
                 conn.state = ESTABLISHED
                 self._call(conn, "on_connect")
             # A client that sends data with the handshake ACK falls
@@ -242,6 +322,7 @@ class TCPStack:
 
         if flags & ACK:
             conn.snd_una = ack
+            conn._on_ack(ack)
 
         if payload:
             if seq == conn.rcv_nxt:
@@ -252,7 +333,8 @@ class TCPStack:
                 conn._ack()                    # out of order: re-ACK, drop
 
         if flags & FIN:
-            if seq == conn.rcv_nxt or True:
+            fin_seq = _u32(seq + len(payload))
+            if fin_seq == conn.rcv_nxt or not payload:
                 conn.rcv_nxt = _u32(conn.rcv_nxt + 1)
                 conn._ack()
                 if conn.state == ESTABLISHED:
@@ -298,9 +380,22 @@ class TCPStack:
                            src_ip=local_ip)
 
 
-def _build_segment(sport, dport, seq, ack, flags, payload, src_ip, dst_ip):
+def _seq_le(a, b):
+    """a <= b in 32-bit sequence space."""
+    return ((b - a) & 0xFFFFFFFF) < 0x80000000
+
+
+def _mss_option():
+    return struct.pack(">BBH", 2, 4, MSS)
+
+
+def _build_segment(sport, dport, seq, ack, flags, payload, src_ip, dst_ip,
+                   options=b""):
+    if len(options) % 4:
+        options += b"\x01" * (4 - len(options) % 4)      # NOP pad
     hdr = struct.pack(">HHIIHHHH", sport, dport, _u32(seq), _u32(ack),
-                      (5 << 12) | flags, WINDOW, 0, 0)
+                      ((5 + len(options) // 4) << 12) | flags, WINDOW, 0, 0)
+    hdr += options
     seg = hdr + payload
     pseudo = (src_ip + dst_ip + bytes([0, netstack.IPPROTO_TCP])
               + struct.pack(">H", len(seg)))

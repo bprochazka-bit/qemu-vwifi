@@ -93,6 +93,11 @@ def _mfp_mdns():
 class HPMultifunction(PseudoHost):
     persona = "hp-mfp"
     os_ttl = 255                               # embedded print/scan stack
+    dhcp_vendor_class = "Hewlett-Packard OfficeJet"
+    dhcp_params = "embedded"
+    user_agent = "HP-ChaiSOE/1.0"
+    # Outbound chatter (ePrint cloud, scan-to-email, scan-to-folder) is
+    # site-specific, so it is opt-in: --traffic hp-mfp.
     hostname = "HP-OfficeJet-PH01"
     mac_oui = bytes([0x02, 0x60, 0xB0])        # HP-like locally-administered
     icmp = True

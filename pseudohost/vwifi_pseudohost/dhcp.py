@@ -32,15 +32,34 @@ OPT_LEASE = 51
 OPT_MSGTYPE = 53
 OPT_SERVER_ID = 54
 OPT_PARAM_LIST = 55
+OPT_VENDOR_CLASS = 60
 OPT_CLIENT_ID = 61
+OPT_MAX_MSG = 57
+OPT_RENEW_T1 = 58
 OPT_END = 255
+
+# Parameter-request lists as real clients send them: option 55 (with 60)
+# is the classic passive DHCP OS fingerprint (Fingerbank, p0f-dhcp,
+# Zeek), so a persona should send its OS's list, not a generic one.
+PARAM_LISTS = {
+    "default": [1, 3, 6, 51],
+    "windows": [1, 3, 6, 15, 31, 33, 43, 44, 46, 47, 119, 121, 249, 252],
+    "macos-ios": [1, 121, 3, 6, 15, 108, 114, 119, 252],
+    "android": [1, 3, 6, 15, 26, 28, 51, 58, 59, 43, 114, 108],
+    "linux": [1, 28, 2, 3, 15, 6, 119, 12, 44, 47, 26, 121, 42],
+    "embedded": [1, 3, 6, 12, 15, 28, 42],
+}
 
 
 class DHCPClient:
-    def __init__(self, stack, hostname="pseudohost", log=None):
+    def __init__(self, stack, hostname="pseudohost", log=None,
+                 vendor_class=None, param_list=None):
         self.stack = stack
         self.hostname = hostname
         self.log = log or (lambda *a: None)
+        self.vendor_class = vendor_class          # option 60, e.g. MSFT 5.0
+        self.param_list = list(param_list or PARAM_LISTS["default"])
+        self._reboot_ip = None                    # INIT-REBOOT target
         self.xid = struct.unpack(">I", os.urandom(4))[0]
         self.state = "init"
         self.offer = None
@@ -54,26 +73,60 @@ class DHCPClient:
         self.state = "selecting"
         self._send_discover()
 
+    def restart(self):
+        """After a reconnect: ask for the previous address back
+        (INIT-REBOOT, RFC 2131 4.3.2) the way a real client does on
+        rejoining a network, falling back to DISCOVER on a NAK/timeout."""
+        prev = self.lease["ip"] if self.lease else None
+        self.xid = struct.unpack(">I", os.urandom(4))[0]
+        if prev:
+            self._reboot_ip = prev
+            self.state = "rebooting"
+            self._reboot_tries = 0
+            self._send_request()
+        else:
+            self.start()
+
     def bound(self):
         return self.state == "bound"
 
     def tick(self):
-        """Retransmit the current request if it's been too long."""
-        if self.state in ("bound", "init"):
+        """Retransmit the current request if it's been too long, and
+        renew a bound lease at T1."""
+        now = time.time()
+        if self.state == "bound":
+            l = self.lease
+            t1 = l.get("t1") or l["lease_secs"] / 2.0
+            if now - l["obtained"] > t1 and now - self._t_last > 30.0:
+                self.state = "renewing"
+                self._send_request()
             return
-        if time.time() - self._t_last > 2.0:
+        if self.state == "init":
+            return
+        if now - self._t_last > 2.0:
             if self.state == "selecting":
                 self._send_discover()
             elif self.state == "requesting":
                 self._send_request()
+            elif self.state == "rebooting":
+                self._reboot_tries += 1
+                if self._reboot_tries > 2:
+                    self.start()
+                else:
+                    self._send_request()
+            elif self.state == "renewing":
+                # unanswered renewal: keep the lease, try again later
+                self.state = "bound"
 
     # ---- packet build ----------------------------------------------------
-    def _base(self, msgtype, options):
-        # BOOTP header.  broadcast flag set so the server replies to bcast.
+    def _base(self, msgtype, options, ciaddr=None):
+        # BOOTP header.  broadcast flag set so the server replies to bcast
+        # (except a ciaddr renewal, which is answered unicast).
         chaddr = bytes(self.stack.mac) + bytes(10)
+        flags = 0 if ciaddr else 0x8000
         hdr = struct.pack(">BBBBIHH4s4s4s4s16s64s128s",
-                          1, 1, 6, 0, self.xid, 0, 0x8000,
-                          bytes(4), bytes(4), bytes(4), bytes(4),
+                          1, 1, 6, 0, self.xid, 0, flags,
+                          ciaddr or bytes(4), bytes(4), bytes(4), bytes(4),
                           chaddr, bytes(64), bytes(128))
         opts = bytearray(MAGIC_COOKIE)
         opts += bytes([OPT_MSGTYPE, 1, msgtype])
@@ -81,8 +134,13 @@ class DHCPClient:
         opts += bytes([OPT_CLIENT_ID, len(cid)]) + cid
         hn = self.hostname.encode()[:63]
         opts += bytes([OPT_HOSTNAME, len(hn)]) + hn
-        opts += bytes([OPT_PARAM_LIST, 4, OPT_SUBNET, OPT_ROUTER,
-                       OPT_DNS, OPT_LEASE])
+        if msgtype in (DISCOVER, REQUEST):
+            opts += bytes([OPT_MAX_MSG, 2, 0x05, 0xDC])
+        if self.vendor_class:
+            vc = self.vendor_class.encode()[:255]
+            opts += bytes([OPT_VENDOR_CLASS, len(vc)]) + vc
+        opts += bytes([OPT_PARAM_LIST, len(self.param_list)]) + \
+            bytes(self.param_list)
         opts += options
         opts += bytes([OPT_END])
         return hdr + bytes(opts)
@@ -95,9 +153,21 @@ class DHCPClient:
 
     def _send_request(self):
         self._t_last = time.time()
-        req_ip = self.offer["ip"]
-        opts = bytes([OPT_REQ_IP, 4]) + req_ip
-        opts += bytes([OPT_SERVER_ID, 4]) + self._server_id
+        if self.state == "rebooting":
+            req_ip = self._reboot_ip              # no server id: INIT-REBOOT
+            opts = bytes([OPT_REQ_IP, 4]) + req_ip
+        elif self.state == "renewing":
+            req_ip = self.lease["ip"]             # ciaddr renewal, unicast
+            pkt = self._base(REQUEST, b"", ciaddr=req_ip)
+            self.log("dhcp: RENEW %s" % netstack.ip_str(req_ip))
+            self.stack.send_udp(self.lease["server"] or "255.255.255.255",
+                                DHCP_SERVER_PORT, pkt,
+                                src_port=DHCP_CLIENT_PORT)
+            return
+        else:
+            req_ip = self.offer["ip"]
+            opts = bytes([OPT_REQ_IP, 4]) + req_ip
+            opts += bytes([OPT_SERVER_ID, 4]) + self._server_id
         pkt = self._base(REQUEST, opts)
         self.log("dhcp: REQUEST %s" % netstack.ip_str(req_ip))
         self._broadcast(pkt)
@@ -127,7 +197,10 @@ class DHCPClient:
                 netstack.ip_str(yiaddr),
                 netstack.ip_str(self._server_id)))
             self._send_request()
-        elif mtype == ACK and self.state == "requesting":
+        elif mtype == ACK and self.state in ("requesting", "rebooting",
+                                             "renewing"):
+            if not self._server_id or self.state == "rebooting":
+                self._server_id = opts.get(OPT_SERVER_ID, bytes(4))
             self._bind(yiaddr, opts)
         elif mtype == NAK:
             self.log("dhcp: NAK — restarting")
@@ -148,6 +221,9 @@ class DHCPClient:
             "server": self._server_id, "lease_secs": lease_secs,
             "obtained": time.time(),
         }
+        t1 = opts.get(OPT_RENEW_T1)
+        if t1 and len(t1) == 4:
+            self.lease["t1"] = struct.unpack(">I", t1)[0]
         self.state = "bound"
         self.stack.configure(ip, mask, gw, dns1)
         self.log("dhcp: bound %s (lease %ds)" % (

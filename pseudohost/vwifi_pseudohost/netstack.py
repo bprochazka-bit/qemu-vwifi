@@ -136,6 +136,20 @@ class NetStack:
         """handler(src_ip, src_port, dst_ip, dst_port, payload)."""
         self._udp_handlers[port] = handler
 
+    def unregister_udp(self, port):
+        self._udp_handlers.pop(port, None)
+
+    def bind_ephemeral_udp(self, handler):
+        """Register handler on a free ephemeral port (49152-65535) and
+        return the port: the client side of a UDP exchange (DNS, NTP)."""
+        import random
+        for _ in range(64):
+            port = random.randint(49152, 65535)
+            if port not in self._udp_handlers:
+                self._udp_handlers[port] = handler
+                return port
+        raise OSError("no free ephemeral UDP port")
+
     def attach_tcp(self, tcp_stack):
         """Attach a TCPStack; TCP segments for us are handed to it."""
         self._tcp = tcp_stack
@@ -176,8 +190,14 @@ class NetStack:
             return
         mac = self._arp_lookup(nexthop)
         if mac is None:
+            if len(self._pending_tx) >= 256:       # nexthop never answers
+                self._pending_tx.pop(0)
+            already = any(n == nexthop for n, _ in self._pending_tx)
             self._pending_tx.append((nexthop, pkt))
-            self._send_arp_request(nexthop)
+            if not already or time.time() - getattr(
+                    self, "_last_arp_req", 0) > 1.0:
+                self._last_arp_req = time.time()
+                self._send_arp_request(nexthop)
             return
         self.send_eth(mac, ETH_P_IP, pkt)
 
@@ -269,6 +289,13 @@ class NetStack:
     def _on_ip(self, src_mac, p):
         if len(p) < 20 or (p[0] >> 4) != 4:
             return
+        # Trim to the IP total length: Ethernet pads short frames to 60
+        # bytes, and that padding must not be read as transport payload
+        # (a bare TCP ACK would otherwise arrive carrying 6 bytes of
+        # "data").  The air never pads, so this only bites on wired links.
+        total = (p[2] << 8) | p[3]
+        if 20 <= total < len(p):
+            p = p[:total]
         ihl = (p[0] & 0x0F) * 4
         proto = p[9]
         src = bytes(p[12:16])
@@ -325,7 +352,8 @@ class NetStack:
             return
         sport = (body[0] << 8) | body[1]
         dport = (body[2] << 8) | body[3]
-        payload = body[8:]
+        ulen = (body[4] << 8) | body[5]
+        payload = body[8:ulen] if 8 <= ulen <= len(body) else body[8:]
         h = self._udp_handlers.get(dport)
         if h:
             h(src, sport, dst, dport, payload)

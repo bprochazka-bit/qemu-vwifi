@@ -267,6 +267,8 @@ class PseudoAP:
 
     # ---- data / EAPOL ---------------------------------------------------
     def _on_data(self, frame):
+        if len(frame) < 24 or bytes(frame[4:10]) != self.bssid:
+            return                          # ToDS for another BSS (shared air)
         ta = bytes(frame[10:16])            # addr2 = transmitter (STA)
         sta = self.stations.get(ta)
         if frame[1] & dot11.FC1_PROTECTED:

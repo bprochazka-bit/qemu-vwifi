@@ -11,10 +11,16 @@
 #
 # The registry at the bottom lets the CLI pick a profile by name.
 #
-from .workstation import LinuxWorkstation, WindowsWorkstation
+from .workstation import (LinuxWorkstation, WindowsWorkstation,
+                          LenovoLaptop, EscrowStation)
+from .apple import IPhone, IPhoneFrontDesk, IPad
+from .android import AndroidPhone, AndroidKiosk
+from .roku import RokuPlayer
+from .jura import JuraCoffee
+from .kiosk import UbuntuKiosk
 from .printer import NetworkPrinter
 from .nas import NAS
-from .voip import VoIPPhone
+from .voip import VoIPPhone, PolycomVVX
 from .chromecast import Chromecast
 from .hp_mfp import HPMultifunction
 from .bambu import BambuLabPrinter
@@ -41,6 +47,17 @@ PROFILES = {
     "bambu": BambuLabPrinter,
     "smart-screen": SmartScreen,
     "pos": POSTerminal,
+    "lenovo-laptop": LenovoLaptop,
+    "escrow-station": EscrowStation,
+    "iphone": IPhone,
+    "iphone-frontdesk": IPhoneFrontDesk,
+    "ipad": IPad,
+    "android-phone": AndroidPhone,
+    "android-kiosk": AndroidKiosk,
+    "roku": RokuPlayer,
+    "jura": JuraCoffee,
+    "ubuntu-kiosk": UbuntuKiosk,
+    "polycom-vvx": PolycomVVX,
 }
 
 

@@ -1,0 +1,12 @@
+{
+  "bridge": "virbr-brkwan",
+  "listen_cidr": "203.0.113.1/29",
+  "listen_ip": "203.0.113.1",
+  "mode": "fake",
+  "sink_ip": "198.51.100.10",
+  "upstream_dns": ["1.1.1.1", "8.8.8.8"],
+  "local_zones": ["harborviewrealty.com", "joe-cloud.jura.com"],
+  "records": {
+    "listings.harborviewrealty.com": "198.51.100.10"
+  }
+}
