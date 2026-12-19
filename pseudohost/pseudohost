@@ -109,8 +109,16 @@ def _profiles_extra():
             "name": name,
             "persona": getattr(cls, "persona", name),
             "hostname": getattr(cls, "hostname", ""),
+            "traffic": ",".join(getattr(cls, "traffic", None) or []),
         })
     return out
+
+
+def _traffic_plans_extra():
+    """Name each shipped traffic plan (and each profile's default) so a UI
+    can list what --traffic accepts."""
+    from vwifi_pseudohost.traffic_plans import PLANS
+    return sorted(PLANS)
 
 
 def main(argv=None):
@@ -123,7 +131,8 @@ def main(argv=None):
         print(introspect.dump_descriptor(
             build_parser(), device_type="wifi-host",
             binary="vwifi-pseudohost",
-            extras={"profiles": _profiles_extra()}))
+            extras={"profiles": _profiles_extra(),
+                    "traffic_plans": _traffic_plans_extra()}))
         return 0
 
     if "--list-traffic-plans" in argv:
