@@ -140,7 +140,34 @@ static uint64_t stats_inject_acked;     /* unicast frames sent expecting an ACK 
  */
 #define AIR_STA_MAX     128
 #define AIR_STA_TTL_MS  60000
-static struct { uint8_t mac[6]; uint64_t seen_ms; } air_sta[AIR_STA_MAX];
+struct air_sta_ent {
+    uint8_t  mac[6];
+    uint64_t seen_ms;
+    /* -T rate control (see sta_pick_mcs) */
+    int      rssi_x16;          /* EWMA of uplink signal, dBm * 16 */
+    int      have_rssi;
+    int      mcs;               /* current choice, -1 = none yet */
+    int      sig_mcs;           /* what the signal alone allows, -1 = none */
+    int      penalty;           /* MCS steps subtracted after failures */
+    uint64_t penalty_until;
+    uint64_t tx_ok, tx_fail;
+};
+static struct air_sta_ent air_sta[AIR_STA_MAX];
+
+/*
+ * -T <max>: per-station HT MCS for -U frames. The bridge has two signals:
+ * the station's uplink signal strength (every frame it sends), and the
+ * radio's TX-status report for every injected frame - mac80211 hands it
+ * back to the monitor socket with a radiotap TX_FLAGS field whose FAIL bit
+ * means the card's 15 tries were all unanswered. (mt76 reports no retry
+ * count, so a frame that needed retries looks the same as a clean one.)
+ * The MCS follows the signal with 2 dB of hysteresis upward; each failed
+ * frame knocks it down two steps for 10 s, recovering one step per 10 s.
+ */
+static int rate_max_mcs = -1;
+#define RATE_UP_HYST_DB    2
+#define RATE_PENALTY_MS    10000
+static const int rate_thr_dbm[8] = { -128, -82, -79, -75, -72, -68, -65, -62 };
 
 /*
  * -U downlink queue. With hardware retries the radio delivers almost every
@@ -252,6 +279,8 @@ static void sigusr1_handler(int sig)
 /* Print a one-line throughput report: per-interval deltas plus cumulative
  * totals. Called on the -S timer and on SIGUSR1. `elapsed_ms` is the wall
  * time since the previous report (0 => print cumulative only, no rates). */
+static uint64_t now_ms(void);
+
 static void stats_report(double elapsed_ms)
 {
     static uint64_t p_hp, p_ph, p_hpb, p_hpab, p_phb, p_deno, p_deag, p_derr, p_echo, p_ba;
@@ -311,6 +340,19 @@ static void stats_report(double elapsed_ms)
                 (unsigned long long)stats_txq_drop_age,
                 (unsigned long long)stats_txq_drop_noq,
                 (unsigned long long)stats_txq_eagain);
+    if (ack_unicast) {
+        uint64_t now = now_ms();
+        for (int i = 0; i < AIR_STA_MAX; i++) {
+            struct air_sta_ent *e = &air_sta[i];
+            if (!e->seen_ms || now - e->seen_ms > AIR_STA_TTL_MS)
+                continue;
+            fprintf(stderr, "bridge: station %02x:%02x:%02x:%02x:%02x:%02x | "
+                    "signal %d dBm | MCS %d (penalty %d) | tx ok %llu failed %llu\n",
+                    e->mac[0], e->mac[1], e->mac[2], e->mac[3], e->mac[4], e->mac[5],
+                    e->have_rssi ? e->rssi_x16 / 16 : 0, e->mcs, e->penalty,
+                    (unsigned long long)e->tx_ok, (unsigned long long)e->tx_fail);
+        }
+    }
 
     p_hp = stats_hub_to_phys; p_ph = stats_phys_to_hub;
     p_hpb = stats_hp_bytes;   p_hpab = stats_hp_air_bytes; p_phb = stats_ph_bytes;
@@ -585,12 +627,25 @@ static uint64_t now_ms(void)
 
 /* True if (addr & mask) == (key & mask) -- the same match the hardware
  * bssidmask uses. Lets the relevance filter accept a prefix-aligned set. */
-static void air_sta_seen(const uint8_t *mac, uint64_t now)
+static void air_sta_seen(const uint8_t *mac, uint64_t now, int have_sig,
+                         int sig_dbm)
 {
     int free_i = -1, oldest_i = 0;
     for (int i = 0; i < AIR_STA_MAX; i++) {
         if (air_sta[i].seen_ms && memcmp(air_sta[i].mac, mac, 6) == 0) {
+            if (now - air_sta[i].seen_ms > AIR_STA_TTL_MS) {   /* came back */
+                air_sta[i].have_rssi = 0;
+                air_sta[i].penalty = 0;
+                air_sta[i].sig_mcs = -1;
+            }
             air_sta[i].seen_ms = now;
+            if (have_sig && sig_dbm < 0 && sig_dbm > -110) {
+                if (!air_sta[i].have_rssi)
+                    air_sta[i].rssi_x16 = sig_dbm * 16;
+                else   /* EWMA, weight 1/8 */
+                    air_sta[i].rssi_x16 += (sig_dbm * 16 - air_sta[i].rssi_x16) / 8;
+                air_sta[i].have_rssi = 1;
+            }
             return;
         }
         if (!air_sta[i].seen_ms || now - air_sta[i].seen_ms > AIR_STA_TTL_MS) {
@@ -600,21 +655,80 @@ static void air_sta_seen(const uint8_t *mac, uint64_t now)
         }
     }
     int k = free_i >= 0 ? free_i : oldest_i;
+    memset(&air_sta[k], 0, sizeof(air_sta[k]));
     memcpy(air_sta[k].mac, mac, 6);
     air_sta[k].seen_ms = now;
+    air_sta[k].mcs = -1;
+    air_sta[k].sig_mcs = -1;
+    if (have_sig && sig_dbm < 0 && sig_dbm > -110) {
+        air_sta[k].rssi_x16 = sig_dbm * 16;
+        air_sta[k].have_rssi = 1;
+    }
     if (ack_unicast)
         fprintf(stderr, "bridge: air station %02x:%02x:%02x:%02x:%02x:%02x: "
                 "unicast to it now expects an ACK\n",
                 mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 }
 
-static int air_sta_known(const uint8_t *mac, uint64_t now)
+static struct air_sta_ent *air_sta_find(const uint8_t *mac, uint64_t now)
 {
     for (int i = 0; i < AIR_STA_MAX; i++)
         if (air_sta[i].seen_ms && now - air_sta[i].seen_ms <= AIR_STA_TTL_MS &&
             memcmp(air_sta[i].mac, mac, 6) == 0)
-            return 1;
-    return 0;
+            return &air_sta[i];
+    return NULL;
+}
+
+/* Choose (and remember) the MCS for frames to station e. */
+static int sta_pick_mcs(struct air_sta_ent *e, uint64_t now)
+{
+    if (e->penalty && now >= e->penalty_until) {     /* recover a step */
+        e->penalty--;
+        e->penalty_until = now + RATE_PENALTY_MS;
+    }
+    if (!e->have_rssi)
+        return inject_mcs < rate_max_mcs ? inject_mcs : rate_max_mcs;
+
+    int rssi = e->rssi_x16 / 16;
+    int target = 0;
+    for (int m = 7; m > 0; m--)
+        if (rssi >= rate_thr_dbm[m]) { target = m; break; }
+    /* hysteresis: going up needs a margin over that MCS's threshold */
+    if (e->sig_mcs >= 0 && target > e->sig_mcs) {
+        int m = target;
+        while (m > e->sig_mcs && rssi < rate_thr_dbm[m] + RATE_UP_HYST_DB)
+            m--;
+        target = m;
+    }
+    e->sig_mcs = target;
+    int mcs = target - e->penalty;
+    if (mcs < 0) mcs = 0;
+    if (mcs > rate_max_mcs) mcs = rate_max_mcs;
+    if (mcs != e->mcs) {
+        fprintf(stderr, "bridge: rate %02x:%02x:%02x:%02x:%02x:%02x: MCS %d -> %d "
+                "(signal %d dBm, penalty %d)\n",
+                e->mac[0], e->mac[1], e->mac[2], e->mac[3], e->mac[4], e->mac[5],
+                e->mcs, mcs, rssi, e->penalty);
+        e->mcs = mcs;
+    }
+    return mcs;
+}
+
+/* TX-status report for a frame we injected to station ra. */
+static void sta_tx_status(const uint8_t *ra, int failed, uint64_t now)
+{
+    struct air_sta_ent *e = air_sta_find(ra, now);
+    if (!e)
+        return;
+    if (!failed) {
+        e->tx_ok++;
+        return;
+    }
+    e->tx_fail++;
+    if (rate_max_mcs >= 0 && e->penalty < 7) {
+        e->penalty = e->penalty + 2 > 7 ? 7 : e->penalty + 2;
+        e->penalty_until = now + RATE_PENALTY_MS;
+    }
 }
 
 static int addr_in_range(const uint8_t *addr, const uint8_t *key,
@@ -1359,9 +1473,13 @@ static void process_hub_message(const uint8_t *payload, uint32_t payload_len)
 
     /* Build injection buffer: radiotap header (per injection mode) + frame. */
     /* Addr1 group bit: broadcast/multicast frames are never ACKed. */
-    int acked = ack_unicast && frame_len >= 10 && !(frame[4] & 0x01) &&
-                air_sta_known(frame + 4, now_ms());
+    struct air_sta_ent *sta = NULL;
+    if (ack_unicast && frame_len >= 10 && !(frame[4] & 0x01))
+        sta = air_sta_find(frame + 4, now_ms());
+    int acked = sta != NULL;
     rtap_len = build_inject_rtap(inject_buf, hdr->rate_code, !acked);
+    if (acked && rate_max_mcs >= 0)          /* -T: per-station MCS */
+        inject_buf[12] = (uint8_t)sta_pick_mcs(sta, now_ms());
     memcpy(inject_buf + rtap_len, frame, frame_len);
 
     /* Redundant injection combats the single-shot NO_ACK downlink (no L2
@@ -1596,6 +1714,20 @@ static void handle_phys_data(void)
     frame = buf + rt_len;
     frame_len = (size_t)nread - rt_len;
 
+    /* TX-status report for a frame we injected (mac80211 returns these to
+     * monitor sockets): its radiotap carries TX_FLAGS (bit 15) and no
+     * receive fields (bits 0-14). Account it to the station; never forward. */
+    if (ack_unicast && (size_t)nread >= 10 && frame_len >= 16) {
+        uint32_t present = (uint32_t)buf[4] | ((uint32_t)buf[5] << 8) |
+                           ((uint32_t)buf[6] << 16) | ((uint32_t)buf[7] << 24);
+        if ((present & (1u << 15)) && !(present & 0x7fffu)) {
+            uint16_t txf = (uint16_t)(buf[8] | (buf[9] << 8));
+            if (!(frame[4] & 0x01))
+                sta_tx_status(frame + 4, txf & 0x0001, now_ms());
+            return;
+        }
+    }
+
     /* Strip FCS if radiotap FLAGS says it's included */
     if (rt_info.has_flags && (rt_info.flags & RT_FLAGS_FCS)) {
         if (frame_len < 4)
@@ -1689,7 +1821,8 @@ static void handle_phys_data(void)
         if (addr_in_range(frame + 4, key, filter_mask) &&
             !addr_in_range(frame + 10, key, filter_mask) &&
             !(frame[10] & 0x01))
-            air_sta_seen(frame + 10, now_ms());
+            air_sta_seen(frame + 10, now_ms(), rt_info.has_signal,
+                         rt_info.signal_dbm);
     }
 
     /* Extract frame control to determine frame type */
@@ -1880,6 +2013,11 @@ static void usage(const char *prog)
         "                   in its own-address table); elsewhere every frame\n"
         "                   is retried to the limit. -r/-D then apply to\n"
         "                   group-addressed frames only.\n"
+        "  -T <max>         With -U and -M on a single card: pick each air\n"
+        "                   station's HT MCS (0..max) from its signal\n"
+        "                   strength, stepping down after failed frames\n"
+        "                   (radio TX-status). -M stays the rate for group\n"
+        "                   frames and simulated clients.\n"
         "  -A               Forward ALL captured frames (disable the relevance\n"
         "                   filter; only for sniffing -- floods the hub on a\n"
         "                   busy channel)\n"
@@ -1930,7 +2068,7 @@ int main(int argc, char *argv[])
     /* Reset getopt to start scanning from argv[3] */
     optind = 3;
 
-    while ((opt = getopt(argc, argv, "c:w:s:n:b:m:r:R:M:D:S:C:LAKUavh")) != -1) {
+    while ((opt = getopt(argc, argv, "c:w:s:n:b:m:r:R:M:D:S:C:T:LAKUavh")) != -1) {
         switch (opt) {
         case 'b': {
             unsigned int m[6];
@@ -2025,6 +2163,13 @@ int main(int argc, char *argv[])
         case 'U':
             ack_unicast = 1;
             break;
+        case 'T':
+            rate_max_mcs = atoi(optarg);
+            if (rate_max_mcs < 0 || rate_max_mcs > 7) {
+                fprintf(stderr, "bridge: -T must be 0..7: %s\n", optarg);
+                return 1;
+            }
+            break;
         case 'K':
             forward_blockack = 1;
             block_ampdu = 0;   /* observing BlockAcks requires a live BA session */
@@ -2045,6 +2190,12 @@ int main(int argc, char *argv[])
             usage(argv[0]);
             return 1;
         }
+    }
+
+    if (rate_max_mcs >= 0 && (!ack_unicast || inject_mcs < 0 || cap_ifname)) {
+        fprintf(stderr, "bridge: -T needs -U and -M, and no -C (TX status comes "
+                "back on the injecting radio); rate control off\n");
+        rate_max_mcs = -1;
     }
 
     if (channel_num == 0) {
@@ -2080,6 +2231,9 @@ int main(int argc, char *argv[])
     if (ack_unicast)
         fprintf(stderr, "bridge: unicast injected expecting an ACK (hardware "
                 "retries, one copy); copies apply to group frames only\n");
+    if (rate_max_mcs >= 0)
+        fprintf(stderr, "bridge: per-station rate control up to MCS %d "
+                "(signal + TX status)\n", rate_max_mcs);
 
     /* Compute channel/bandwidth configuration */
     if (compute_channel_config() < 0)
