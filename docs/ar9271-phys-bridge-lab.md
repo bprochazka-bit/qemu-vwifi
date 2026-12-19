@@ -265,8 +265,9 @@ lab-capture`), ping loss fell from 20–30 % to 0–4 % and the 10–20 s HTTP
 stalls went away.
 
 In that mode every injected frame comes back over the air, so echo
-suppression changes: the hash ignores the FC retry bit (copies 2+) and the
-beacon/probe-response timestamp (the inject radio stamps its own TSF), and an
+suppression changes: the hash ignores the FC retry bit (copies 2+), the
+beacon/probe-response timestamp (the inject radio stamps its own TSF) and the
+sequence number (rtl88xxau assigns its own to every injected frame), and an
 entry stays live for 500 ms instead of being retired on its first match.
 `echoes` in the `-S` report should then roughly equal `hub->phys`.
 
