@@ -297,6 +297,88 @@ Because both sides share the same crypto, 802.11 and medium code, a
 associates one to the other across an in-process hub and pulls a DHCP
 lease across the encrypted link.
 
+## Traffic generation — devices that talk, not just answer
+
+Services make a pseudo-host *answer* like the device it impersonates.
+The traffic engine (`traffic.py`) makes it *talk* like it: the DNS
+lookups, connectivity checks, push-channel keepalives, telemetry uploads,
+update checks, discovery multicasts and LAN printing a real device
+originates on its own.  To a passive observer that stream is most of
+what identifies a device.
+
+A device runs one or more **traffic plans**.  A plan is plain data — a
+list of flows, each an action plus a schedule — so describing a new
+device's chatter needs no code:
+
+```json
+{"kind": "https", "host": "settings-win.data.microsoft.com",
+ "path": "/settings/v3.0/wsd/muse", "every": [1500, 2100]}
+```
+
+| Flow kind | What goes on the wire |
+|---|---|
+| `dns` | A / AAAA / SRV lookups to the leased resolver |
+| `http`, `https` | a real HTTP/1.1 exchange; HTTPS is real TLS (Python `ssl` over the pseudo TCP stack, with SNI and ALPN) |
+| `tls_session` | a long-lived TLS channel with periodic pings (APNs 5223, FCM 5228, EWS) that reconnects when dropped |
+| `ntp` | an NTPv4 client request |
+| `udp`, `tcp` | raw payloads (`{"hex"}`, `{"text"}`, `{"bytes": n}`) |
+| `mdns_query`, `ssdp_search`, `llmnr`, `nbns`, `wsd_probe` | LAN discovery chatter |
+| `snmp_get`, `print_raw` (9100), `ipp_print` (631), `smb_negotiate` | office LAN traffic to printers and shares |
+| `smtp` | submission with stored credentials, STARTTLS or (deliberately) cleartext |
+| `sip_register`, `rtp` | VoIP registration and call media |
+| `quic` | a QUIC v1 Initial-shaped datagram (browsers try QUIC first) |
+| `reconnect` | leave and rejoin the network, a fresh four-way handshake each time |
+| `probe_pnl` | directed probe requests for remembered SSIDs |
+
+Schedule keys (seconds, `[lo, hi]` = uniform random): `start` (first run
+after the lease), `every`, `burst` / `gap` (several actions per run),
+`prob`.  `host` may be a list (one picked per run); strings take
+`{hostname} {mac} {ip} {org_domain} {org_tenant} {n} ...` placeholders.
+
+Shipped plans (`--list-traffic-plans`) cover the Windows, iOS and Android
+baselines and specific devices (Lenovo laptop, escrow workstation,
+iPhone/iPad, Android phone and kiosk, Roku, Samsung ACR, JURA, Ubuntu
+kiosk, HP MFP, Polycom on RingCentral).  Profiles name their default
+plans; the CLI overrides:
+
+```bash
+./pseudohost ... --profile iphone                  # profile's own plans
+./pseudohost ... --traffic windows-baseline,windows-office-lan
+./pseudohost ... --traffic none                    # silent
+./pseudohost ... --traffic-file site.json          # extra plans/flows
+./pseudohost ... --traffic-scale 5 --traffic-log   # 5x as chatty, log all
+./pseudohost ... --traffic-var org_domain=example.com,org_tenant=contoso
+```
+
+Fingerprints line up with the traffic: profiles set the DHCP vendor class
+(option 60) and parameter-request list (option 55) of their OS, a vendor
+OUI or a per-SSID private MAC (`mac_policy = "private"`), the OS TTL, and
+whether they answer ping.
+
+## Wired devices
+
+The netstack does not care what carries its Ethernet frames.  With
+`--wired <bridge>` a pseudo-host plugs into a Linux bridge (a libvirt
+network's `virbrN`, the LAN side of a router VM) through a TAP port
+instead of joining Wi-Fi; everything above the link is unchanged:
+
+```bash
+sudo ./pseudohost --wired virbr-brklan --profile polycom-vvx \
+                  --mac 64:16:7f:2a:90:0c
+```
+
+The TAP port is created on start and disappears on exit.  It needs
+CAP_NET_ADMIN, which the Nyxus `nyxus-sim@` unit grants.
+
+## Reconnects and handshakes
+
+A station that is deauthenticated or disassociated (unicast or broadcast,
+from its own BSS) now rejoins with backoff instead of exiting, running a
+new four-way handshake and an INIT-REBOOT DHCP request, as real clients
+do.  The `reconnect` flow makes phones and laptops do it on their own
+schedule too, so a passive capture collects handshakes without a deauth
+attack.  `--no-reconnect` restores the old exit-on-loss behaviour.
+
 ## Layout
 
 ```
@@ -323,7 +405,11 @@ pseudohost/
     ipp.py            IPP Everywhere server (driverless add + print, 631)
     snmp.py           minimal SNMP agent (printer identity, UDP 161)
     services.py       Service / UDPService / TCPService base + registry
-    netservices.py    LPD, HTTP, NAS/SMB (TCP-backed services)
+    netservices.py    LPD, HTTP, NAS/SMB, routed HTTP, banners
+    link.py           WiredLink: a TAP port on a Linux bridge
+    dnsclient.py      async stub resolver (A/AAAA/SRV)
+    traffic.py        the traffic engine: flows, schedules, TLS clients
+    traffic_plans.py  shipped plans (OS baselines, device classes)
     host.py           PseudoHost — the inheritable base class
     profiles/         one subclass per device kind
   tests/              stdlib unittest; run.sh runs them all

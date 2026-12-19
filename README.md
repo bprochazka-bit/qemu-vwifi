@@ -200,6 +200,7 @@ guest survive a hub restart.
 | Build the vwifi-virt device | [`devices/vwifi/README.md`](devices/vwifi/README.md) |
 | Write or build a guest driver | [`drivers/README.md`](drivers/README.md) |
 | Populate the medium with virtual hosts (no VM) — workstations, printers, a NAS | [`pseudohost/README.md`](pseudohost/README.md) |
+| Give a lab an offline "internet" (DNS, HTTPS with minted certs, NTP, SMTP, SIP) | [`fakenet/README.md`](fakenet/README.md) |
 | Change anything on the wire | [`abi/README.md`](abi/README.md) |
 | Watch a medium in a browser | [`medium/controller/README.md`](medium/controller/README.md) |
 
