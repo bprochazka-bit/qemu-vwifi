@@ -76,7 +76,11 @@ need_root() { [ "$(id -u)" = 0 ] || die "run with sudo"; }
 
 teardown() {
     say "Tearing down..."
-    pkill -f "vwifi-phys-bridge .*$MT_IF" 2>/dev/null || true
+    # Stop every bridge on this hub socket, not just one on $MT_IF: if the
+    # inject radio changed since the last start (e.g. Realtek replugged), an
+    # old bridge would survive, and two bridges sharing the capture vif
+    # forward each other's injections back into the medium in a loop.
+    pkill -f "^[^ ]*vwifi-phys-bridge $HUB_SOCK " 2>/dev/null || true
     pkill -f "hostapd .*$RUN_DIR/hostapd" 2>/dev/null || true
     pkill -f "tcpdump -i $MT_IF"          2>/dev/null || true
     sleep 1
@@ -108,7 +112,7 @@ mkdir -p "$RUN_DIR"
 say "Releasing $AR9271_IF from NetworkManager/wpa_supplicant (if present)"
 nmcli device set "$AR9271_IF" managed no 2>/dev/null || true
 pkill -f "wpa_supplicant.*$AR9271_IF" 2>/dev/null || true
-teardown_quiet() { pkill -f "vwifi-phys-bridge .*$MT_IF" 2>/dev/null || true
+teardown_quiet() { pkill -f "^[^ ]*vwifi-phys-bridge $HUB_SOCK " 2>/dev/null || true
                    pkill -f "hostapd .*$RUN_DIR/hostapd" 2>/dev/null || true
                    pkill -f "tcpdump -i $MT_IF" 2>/dev/null || true
                    iw dev lab-decoy-b del 2>/dev/null || true
@@ -272,7 +276,7 @@ say "Starting bridge on $MT_IF (forwarding $FILTER_BASE / $FILTER_MASK, -r $INJE
     > "$RUN_DIR/bridge.log" 2>&1 &
 sleep 1
 
-if ! pgrep -f "vwifi-phys-bridge .*$MT_IF" >/dev/null; then
+if ! pgrep -f "^[^ ]*vwifi-phys-bridge $HUB_SOCK " >/dev/null; then
     warn "bridge exited — last log lines:"; tail -n 20 "$RUN_DIR/bridge.log" >&2
 fi
 

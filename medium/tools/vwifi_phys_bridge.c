@@ -534,15 +534,21 @@ static int addr_in_range(const uint8_t *addr, const uint8_t *key,
 }
 
 /* Hash a frame with the FC retry bit masked: injected copies 2+ carry it,
- * and must still match the recorded original. */
+ * and must still match the recorded original. Fields the inject radio
+ * rewrites (timestamp, sequence number) are left out too. */
 static uint32_t frame_hash(const uint8_t *frame, size_t len)
 {
     uint32_t h = 0x811C9DC5;
     /* Beacon (0x80) / probe response (0x50): the radio stamps its own TSF
      * into the 8-byte timestamp at TX, so the echo differs there. */
     int tsf = len >= 32 && (frame[0] == 0x80 || frame[0] == 0x50);
+    /* Sequence control (bytes 22-23, mgmt/data): rtl88xxau assigns its own
+     * sequence number to every injected frame. */
+    int seq = len >= 24 && ((frame[0] >> 2) & 0x3) != 1;
     for (size_t i = 0; i < len; i++) {
         if (tsf && i >= 24 && i < 32)
+            continue;
+        if (seq && (i == 22 || i == 23))
             continue;
         h ^= (i == 1) ? (uint8_t)(frame[i] & ~0x08) : frame[i];
         h *= 0x01000193;
