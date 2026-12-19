@@ -117,6 +117,57 @@ static int inject_copies = 1;
  * single-shot). >1 masks the NO_ACK downlink's air loss from TCP at the cost
  * of airtime -- only worth it on a fast inject radio (Realtek) with headroom. */
 static int data_copies = 1;
+/*
+ * -U: inject UNICAST frames expecting an ACK (no NO_ACK flag), one copy, and
+ * let the radio's hardware retransmit until the station ACKs. Only correct
+ * when the injecting radio itself recognises ACKs addressed to the BSSID,
+ * i.e. it owns the BSSID - an MT7921 with the BSSIDs written into its
+ * own-address table (a Nyxus "slots" single-card bridge). Measured there:
+ * an ACKed frame goes out once, an unanswered one ~15 times. On any other
+ * radio every frame would be retried to the limit (see the NO_ACK note at
+ * build_inject_rtap). Group-addressed frames stay NO_ACK with the usual
+ * copies; nobody ACKs those.
+ */
+static int ack_unicast = 0;
+static uint64_t stats_inject_acked;     /* unicast frames sent expecting an ACK */
+
+/*
+ * Stations heard on the AIR (transmitter of an uplink frame to one of our
+ * BSSIDs). -U applies only to frames for these: the AP also talks to
+ * stations that exist only on the hub (simulated clients), and their
+ * frames, injected so the air carries the whole network, would never be
+ * ACKed - each would burn ~15 hardware retries and stall the queue.
+ */
+#define AIR_STA_MAX     128
+#define AIR_STA_TTL_MS  60000
+static struct { uint8_t mac[6]; uint64_t seen_ms; } air_sta[AIR_STA_MAX];
+
+/*
+ * -U downlink queue. With hardware retries the radio delivers almost every
+ * frame, so TCP keeps it saturated, and a plain FIFO (the kernel's) makes
+ * every station wait behind the busiest one's backlog - and a blocking
+ * write() stalls the bridge's capture side too, dropping uplink frames.
+ * Instead: one bounded queue per receiver address (group frames share one),
+ * served round-robin a frame at a time, fed to a deliberately small kernel
+ * send buffer with non-blocking writes. Frames older than TXQ_MAX_AGE_MS or
+ * pushed out of a full queue are dropped from the head, which is the
+ * congestion signal TCP needs.
+ */
+#define TXQ_N           32       /* distinct receivers queued at once */
+#define TXQ_LEN         64       /* frames per receiver */
+#define TXQ_MAX_AGE_MS  200
+#define TXQ_SNDBUF      24576    /* kernel doubles it: ~20 full frames */
+struct txq_ent { uint8_t *buf; uint16_t len, rtap_len; uint64_t t_ms; };
+static struct txq {
+    uint8_t  ra[6];
+    int      used;
+    unsigned head, count;
+    struct txq_ent ent[TXQ_LEN];
+} txqs[TXQ_N];
+static unsigned txq_rr;                 /* round-robin cursor */
+static unsigned txq_total;              /* frames queued across all queues */
+static uint64_t stats_txq_drop_full, stats_txq_drop_age, stats_txq_drop_noq;
+static uint64_t stats_txq_eagain;
 
 /* -R <mbps>: fixed injected-downlink rate, in radiotap 500 kbps units.
  * 0 (default) = "auto": reproduce the rate the VM chose (the medium header's
@@ -251,6 +302,15 @@ static void stats_report(double elapsed_ms)
             (unsigned long long)stats_ba_forwarded,
             (unsigned long long)stats_addba_blocked);
     }
+
+    if (ack_unicast)
+        fprintf(stderr, "bridge: txq (cumulative) | queued now %u | acked-unicast "
+                "%llu | dropped full=%llu age=%llu noq=%llu | waits %llu\n",
+                txq_total, (unsigned long long)stats_inject_acked,
+                (unsigned long long)stats_txq_drop_full,
+                (unsigned long long)stats_txq_drop_age,
+                (unsigned long long)stats_txq_drop_noq,
+                (unsigned long long)stats_txq_eagain);
 
     p_hp = stats_hub_to_phys; p_ph = stats_phys_to_hub;
     p_hpb = stats_hp_bytes;   p_hpab = stats_hp_air_bytes; p_phb = stats_ph_bytes;
@@ -525,6 +585,38 @@ static uint64_t now_ms(void)
 
 /* True if (addr & mask) == (key & mask) -- the same match the hardware
  * bssidmask uses. Lets the relevance filter accept a prefix-aligned set. */
+static void air_sta_seen(const uint8_t *mac, uint64_t now)
+{
+    int free_i = -1, oldest_i = 0;
+    for (int i = 0; i < AIR_STA_MAX; i++) {
+        if (air_sta[i].seen_ms && memcmp(air_sta[i].mac, mac, 6) == 0) {
+            air_sta[i].seen_ms = now;
+            return;
+        }
+        if (!air_sta[i].seen_ms || now - air_sta[i].seen_ms > AIR_STA_TTL_MS) {
+            if (free_i < 0) free_i = i;
+        } else if (air_sta[i].seen_ms < air_sta[oldest_i].seen_ms) {
+            oldest_i = i;
+        }
+    }
+    int k = free_i >= 0 ? free_i : oldest_i;
+    memcpy(air_sta[k].mac, mac, 6);
+    air_sta[k].seen_ms = now;
+    if (ack_unicast)
+        fprintf(stderr, "bridge: air station %02x:%02x:%02x:%02x:%02x:%02x: "
+                "unicast to it now expects an ACK\n",
+                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
+
+static int air_sta_known(const uint8_t *mac, uint64_t now)
+{
+    for (int i = 0; i < AIR_STA_MAX; i++)
+        if (air_sta[i].seen_ms && now - air_sta[i].seen_ms <= AIR_STA_TTL_MS &&
+            memcmp(air_sta[i].mac, mac, 6) == 0)
+            return 1;
+    return 0;
+}
+
 static int addr_in_range(const uint8_t *addr, const uint8_t *key,
                          const uint8_t *mask)
 {
@@ -759,6 +851,18 @@ static int open_raw_socket(const char *iface)
         perror("bridge: bind(AF_PACKET)");
         close(fd);
         return -1;
+    }
+
+    if (ack_unicast) {
+        /* Keep the kernel/driver queue short so the bridge's per-station
+         * queues decide the order (see TXQ_*), and give the capture side
+         * room for uplink bursts while the radio is busy. FORCE needs
+         * CAP_NET_ADMIN; fall back to the capped plain option. */
+        int sndbuf = TXQ_SNDBUF, rcvbuf = 4 << 20;
+        if (setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf)) < 0)
+            fprintf(stderr, "bridge: SO_SNDBUF: %s\n", strerror(errno));
+        if (setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &rcvbuf, sizeof(rcvbuf)) < 0)
+            setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
     }
 
     /* Read our own MAC (== the AP BSSID) for the relevance filter. */
@@ -1032,9 +1136,21 @@ static size_t parse_radiotap(const uint8_t *buf, size_t len,
  */
 #define RADIOTAP_TX_FLAG_NOACK 0x0008
 #define INJECT_MAX_RTAP        13   /* largest header (HT MCS variant) */
+static int build_inject_rtap_noack(uint8_t *buf, uint8_t medium_rate_code);
 
 /* Build the injection radiotap header into buf; return its byte length. */
-static int build_inject_rtap(uint8_t *buf, uint8_t medium_rate_code)
+static int build_inject_rtap(uint8_t *buf, uint8_t medium_rate_code, int noack)
+{
+    int n = build_inject_rtap_noack(buf, medium_rate_code);
+    if (!noack) {
+        /* clear F_TX_NOACK in tx_flags (offset 8 for MCS/rate-less, 10 legacy) */
+        int off = (inject_mcs >= 0 || inject_rateless) ? 8 : 10;
+        buf[off] &= (uint8_t)~RADIOTAP_TX_FLAG_NOACK;
+    }
+    return n;
+}
+
+static int build_inject_rtap_noack(uint8_t *buf, uint8_t medium_rate_code)
 {
     if (inject_mcs >= 0) {                 /* HT MCS: TX_FLAGS(15) + MCS(19) */
         static const uint8_t h[13] = {
@@ -1072,6 +1188,97 @@ static int build_inject_rtap(uint8_t *buf, uint8_t medium_rate_code)
  * Process a single hub message (payload after the 4-byte length prefix).
  * Validates, filters by channel, and injects the frame.
  */
+static void txq_free_head(struct txq *q)
+{
+    free(q->ent[q->head].buf);
+    q->ent[q->head].buf = NULL;
+    q->head = (q->head + 1) % TXQ_LEN;
+    q->count--;
+    txq_total--;
+    if (!q->count)
+        q->used = 0;
+}
+
+/* Queue one ready-to-write injection buffer (radiotap + frame) for RA. */
+static void txq_push(const uint8_t *ra, const uint8_t *buf, int rtap_len,
+                     size_t len)
+{
+    static const uint8_t group[6] = { 0x01, 0, 0, 0, 0, 0 };
+    const uint8_t *key = (ra[0] & 0x01) ? group : ra;
+    struct txq *q = NULL, *free_q = NULL;
+
+    for (int i = 0; i < TXQ_N; i++) {
+        if (txqs[i].used && memcmp(txqs[i].ra, key, 6) == 0) { q = &txqs[i]; break; }
+        if (!txqs[i].used && !free_q) free_q = &txqs[i];
+    }
+    if (!q) {
+        if (!free_q) { stats_txq_drop_noq++; return; }
+        q = free_q;
+        memcpy(q->ra, key, 6);
+        q->used = 1;
+        q->head = q->count = 0;
+    }
+    if (q->count == TXQ_LEN) {          /* full: drop the oldest */
+        txq_free_head(q);
+        stats_txq_drop_full++;
+        q->used = 1;                    /* still ours: count is TXQ_LEN-1 */
+    }
+    uint8_t *copy = malloc(len);
+    if (!copy) { stats_txq_drop_noq++; return; }
+    memcpy(copy, buf, len);
+    struct txq_ent *e = &q->ent[(q->head + q->count) % TXQ_LEN];
+    e->buf = copy; e->len = (uint16_t)len; e->rtap_len = (uint16_t)rtap_len;
+    e->t_ms = now_ms();
+    q->count++;
+    txq_total++;
+}
+
+/* Write queued frames round-robin until the kernel's send buffer is full.
+ * Returns 1 if frames remain (the caller then polls for POLLOUT). */
+static int txq_flush(void)
+{
+    uint64_t now = now_ms();
+    while (txq_total && raw_fd >= 0 && !raw_needs_reopen) {
+        struct txq *q = NULL;
+        unsigned qi = 0;
+        for (unsigned i = 0; i < TXQ_N; i++) {
+            qi = (txq_rr + i) % TXQ_N;
+            if (txqs[qi].used && txqs[qi].count) { q = &txqs[qi]; break; }
+        }
+        if (!q)
+            break;
+        struct txq_ent *e = &q->ent[q->head];
+        if (now - e->t_ms > TXQ_MAX_AGE_MS) {   /* stale: TCP has moved on */
+            txq_free_head(q);
+            stats_txq_drop_age++;
+            continue;
+        }
+        ssize_t n = send(raw_fd, e->buf, e->len, MSG_DONTWAIT);
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            stats_txq_eagain++;
+            txq_rr = qi;                /* this queue goes first next time */
+            return 1;
+        }
+        stats_inject_writes++;
+        if (n < 0) {
+            if (errno == ENOBUFS) {
+                stats_drop_enobufs++;
+            } else {
+                stats_drop_err++;
+                fprintf(stderr, "bridge: inject send: %s\n", strerror(errno));
+                if (errno == ENETDOWN || errno == ENXIO || errno == ENODEV)
+                    raw_needs_reopen = 1;
+            }
+        } else {
+            echo_record(e->buf + e->rtap_len, e->len - e->rtap_len);
+            stats_hp_air_bytes += e->len - e->rtap_len;
+        }
+        txq_free_head(q);
+        txq_rr = (qi + 1) % TXQ_N;      /* next receiver's turn */
+    }
+    return txq_total != 0;
+}
+
 static int is_ba_action_frame(const uint8_t *frame, size_t frame_len);
 
 static void process_hub_message(const uint8_t *payload, uint32_t payload_len)
@@ -1146,11 +1353,15 @@ static void process_hub_message(const uint8_t *payload, uint32_t payload_len)
         return;
     }
 
-    /* Record echo hash before injection */
-    echo_record(frame, frame_len);
+    /* Record echo hash before injection (the -U queue records at send) */
+    if (!ack_unicast)
+        echo_record(frame, frame_len);
 
     /* Build injection buffer: radiotap header (per injection mode) + frame. */
-    rtap_len = build_inject_rtap(inject_buf, hdr->rate_code);
+    /* Addr1 group bit: broadcast/multicast frames are never ACKed. */
+    int acked = ack_unicast && frame_len >= 10 && !(frame[4] & 0x01) &&
+                air_sta_known(frame + 4, now_ms());
+    rtap_len = build_inject_rtap(inject_buf, hdr->rate_code, !acked);
     memcpy(inject_buf + rtap_len, frame, frame_len);
 
     /* Redundant injection combats the single-shot NO_ACK downlink (no L2
@@ -1170,6 +1381,25 @@ static void process_hub_message(const uint8_t *payload, uint32_t payload_len)
             copies = 1;
         else if (ftype == 2 && protected_f)           /* encrypted user data */
             copies = data_copies;
+        if (acked) {                                  /* hardware retransmits */
+            copies = 1;
+            stats_inject_acked++;
+        }
+    }
+
+    if (ack_unicast) {
+        /* Queued path: per-receiver queues, written as the radio drains. */
+        for (int c = 0; c < copies; c++) {
+            if (c == 1)
+                inject_buf[rtap_len + 1] |= 0x08;  /* FC retry bit */
+            static const uint8_t bcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+            txq_push(frame_len >= 10 ? frame + 4 : bcast, inject_buf, rtap_len,
+                     rtap_len + frame_len);
+        }
+        stats_hub_to_phys++;
+        stats_hp_bytes += frame_len;
+        txq_flush();
+        return;
     }
 
     int any_ok = 0;
@@ -1451,6 +1681,17 @@ static void handle_phys_data(void)
         return;
     }
 
+    /* Remember who is really on the air: the transmitter of a unicast
+     * frame to one of our BSSIDs that isn't itself one of our BSSIDs. */
+    if (frame_len >= 16 && !(frame[4] & 0x01) &&
+        ((frame[0] >> 2) & 0x3) != 1) {
+        const uint8_t *key = have_filter_bssid ? filter_bssid : own_mac;
+        if (addr_in_range(frame + 4, key, filter_mask) &&
+            !addr_in_range(frame + 10, key, filter_mask) &&
+            !(frame[10] & 0x01))
+            air_sta_seen(frame + 10, now_ms());
+    }
+
     /* Extract frame control to determine frame type */
     memcpy(&fc, frame, 2);
 
@@ -1633,6 +1874,12 @@ static void usage(const char *prog)
         "                   per-direction fps/Mbps and inject drop counters\n"
         "                   (enobufs/eagain = silent downlink loss). SIGUSR1\n"
         "                   dumps on demand. 0 = off (default).\n"
+        "  -U               Inject unicast frames expecting an ACK (one copy,\n"
+        "                   hardware retries) instead of NO_ACK copies. ONLY\n"
+        "                   for a radio that owns the BSSIDs (MT7921 with them\n"
+        "                   in its own-address table); elsewhere every frame\n"
+        "                   is retried to the limit. -r/-D then apply to\n"
+        "                   group-addressed frames only.\n"
         "  -A               Forward ALL captured frames (disable the relevance\n"
         "                   filter; only for sniffing -- floods the hub on a\n"
         "                   busy channel)\n"
@@ -1683,7 +1930,7 @@ int main(int argc, char *argv[])
     /* Reset getopt to start scanning from argv[3] */
     optind = 3;
 
-    while ((opt = getopt(argc, argv, "c:w:s:n:b:m:r:R:M:D:S:C:LAKavh")) != -1) {
+    while ((opt = getopt(argc, argv, "c:w:s:n:b:m:r:R:M:D:S:C:LAKUavh")) != -1) {
         switch (opt) {
         case 'b': {
             unsigned int m[6];
@@ -1775,6 +2022,9 @@ int main(int argc, char *argv[])
         case 'A':
             forward_all = 1;
             break;
+        case 'U':
+            ack_unicast = 1;
+            break;
         case 'K':
             forward_blockack = 1;
             block_ampdu = 0;   /* observing BlockAcks requires a live BA session */
@@ -1827,6 +2077,9 @@ int main(int argc, char *argv[])
     else
         fprintf(stderr, "bridge: inject rate=auto (echo VM legacy rate) "
                 "copies=%d data-copies=%d\n", inject_copies, data_copies);
+    if (ack_unicast)
+        fprintf(stderr, "bridge: unicast injected expecting an ACK (hardware "
+                "retries, one copy); copies apply to group frames only\n");
 
     /* Compute channel/bandwidth configuration */
     if (compute_channel_config() < 0)
@@ -1881,7 +2134,7 @@ int main(int argc, char *argv[])
 
     /* Main poll loop */
     {
-        struct pollfd pfds[2];
+        struct pollfd pfds[3];
         struct timespec last_report;
         pfds[1].fd = hub_fd;   pfds[1].events = POLLIN;
         clock_gettime(CLOCK_MONOTONIC, &last_report);
@@ -1916,8 +2169,18 @@ int main(int argc, char *argv[])
             pfds[0].events = POLLIN;
             pfds[0].revents = 0;
             pfds[1].revents = 0;
+            /* -U queue waiting on the radio: wake when the send buffer drains
+             * (raw_fd is pfds[0] in single-card mode, else a third entry). */
+            int npfd = 2;
+            int want_out = ack_unicast && txq_total && raw_fd >= 0;
+            if (want_out && pfds[0].fd == raw_fd) {
+                pfds[0].events |= POLLOUT;
+            } else if (want_out) {
+                pfds[2].fd = raw_fd; pfds[2].events = POLLOUT; pfds[2].revents = 0;
+                npfd = 3;
+            }
 
-            int nready = poll(pfds, 2, 1000);
+            int nready = poll(pfds, npfd, want_out ? 50 : 1000);
             if (nready < 0) {
                 if (errno == EINTR)
                     continue;
@@ -1932,6 +2195,11 @@ int main(int argc, char *argv[])
             /* Physical -> hub */
             if (pfds[0].revents & POLLIN)
                 handle_phys_data();
+
+            /* Queued downlink: send what the radio has room for (also on the
+             * 50 ms timeout, so stale frames age out without new traffic). */
+            if (ack_unicast && txq_total)
+                txq_flush();
 
             /* Capture interface error (flap): reopen on the next iteration. */
             if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL))
