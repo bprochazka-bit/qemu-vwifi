@@ -236,7 +236,7 @@ class PseudoAP:
                                                 self.seq.next()))
         elif subtype == dot11.STYPE_ASSOC_REQ:
             self._assoc(sa)
-        elif subtype == dot11.STYPE_DEAUTH:
+        elif subtype in (dot11.STYPE_DEAUTH, dot11.STYPE_DISASSOC):
             self.stations.pop(sa, None)
 
     def _probe_matches(self, frame):
@@ -252,6 +252,16 @@ class PseudoAP:
             sta = _STA(sta_mac, self._next_aid)
             self._next_aid += 1
             self.stations[sta_mac] = sta
+        else:
+            # A (re)association starts over: the old PTK and PN must go, or
+            # the new handshake never installs its key and every frame from
+            # the station fails to decrypt.  A client kicked by a one-way
+            # (AP->STA only) deauth comes back like this without ever
+            # telling us it left.
+            sta.auth = None
+            sta.ptk_aes = None
+            sta.tx_pn = bytes(6)
+            sta.keyed = False
         self._tx_mgmt(dot11.build_assoc_resp(self.bssid, sta_mac, sta.aid,
                                              self.seq.next()))
         self._slog("assoc: %s (aid %d)" % (dot11.mac_str(sta_mac), sta.aid))

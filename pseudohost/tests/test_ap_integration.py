@@ -102,6 +102,36 @@ class TestWPA2AP(unittest.TestCase):
         finally:
             hub.stop()
 
+    def test_silent_reassociation_rekeys(self):
+        # A station knocked off by a one-way (AP->STA) deauth never tells
+        # the AP it left; when it comes back with the same MAC the AP must
+        # drop the old PTK and key it afresh, or its traffic never decrypts.
+        hub = PyHub()
+        hub.start()
+        mac = "02:11:22:33:44:55"
+        try:
+            with _APThread(hub, essid="PseudoSecure", channel=11,
+                           encryption="wpa2", passphrase="hunter2hunter2",
+                           bssid="02:de:ad:be:ef:01") as ap:
+                h1 = PseudoHost(hub.sock_path, "PseudoSecure",
+                                passphrase="hunter2hunter2", mac=mac,
+                                node_id="it-h-re1", log=lambda m: None)
+                self.assertTrue(h1.start(connect_timeout=10.0))
+                self.assertTrue(_lease(h1))
+                old = ap.stations[h1.station.mac].ptk_aes
+                h1.client.close()            # vanish without a deauth
+                h2 = PseudoHost(hub.sock_path, "PseudoSecure",
+                                passphrase="hunter2hunter2", mac=mac,
+                                node_id="it-h-re2", log=lambda m: None)
+                self.assertTrue(h2.start(connect_timeout=10.0))
+                self.assertTrue(_lease(h2), "no lease after reassociation")
+                sta = ap.stations[h2.station.mac]
+                self.assertTrue(sta.keyed)
+                self.assertIsNot(sta.ptk_aes, old)
+                h2.close()
+        finally:
+            hub.stop()
+
     def test_wrong_passphrase_does_not_associate(self):
         hub = PyHub()
         hub.start()
