@@ -513,6 +513,37 @@ Harborview-Office, 20 MB HTTP download from the wired LAN, witness RTL8814AU:
 | MT7921AU patched, `-M 4` | **MCS 4** (beacons, mgmt, unicast data) | **5.7–7.1 Mbit/s** |
 | RTL8814AU, `-M 4` | MCS 4 | 4.1–4.8 Mbit/s |
 
+**Stress comparison (2026-12-19).** Each radio got two passes in ABBA order
+(Realtek, MT, MT, Realtek), about 4.5 min per pass. Bridge `-r 3 -D 2 -C
+lab-capture`, two real clients (Agent AR9271 + MT7921U) on Harborview-Office,
+iperf3 server on the wired LAN. Each cell shows pass 1 / pass 2:
+
+| Test | RTL8814AU | MT7921AU (patched) |
+|---|---|---|
+| Idle ping loss (200 × 0.1 s) | 7.5 / 7.5 % | 4.0 / 2.5 % |
+| Idle ping avg RTT | 14 / 84 ms (spikes to 1.4 s) | 8 / 6 ms |
+| TCP down, 1 client, 4 streams | 5.3 / 4.8 Mbit/s | 5.7 / 6.2 Mbit/s |
+| TCP up, 1 client | 6.5 / 5.1 Mbit/s | 6.3 / 5.7 Mbit/s |
+| TCP down, 2 clients, sum | 5.3 / 5.6 Mbit/s | 4.1 / 5.8 Mbit/s |
+| Ping under that load, avg / max | 79/262, 91/1707 ms | 80/1213, 50/181 ms |
+| UDP down 5 Mbit/s, loss | 2.3 / 3.0 % | 13.6 / 2.0 % |
+| UDP down 10 Mbit/s, delivered | 6.3 / 7.6 Mbit/s | 5.8 / 5.5 Mbit/s |
+| **UDP down 20 Mbit/s, delivered** | **12.7 / 10.5 Mbit/s** | **6.1 / 6.4 Mbit/s** |
+| TCP down at MCS 7 | 5.6 / 5.8 Mbit/s | 5.4 / 7.1 Mbit/s |
+| Inject drops, USB resets, driver errors | none | none |
+
+- TCP to one client was slightly better on the MT7921AU (about +18%), with
+  lower idle loss and latency.
+- When overloaded, the Realtek moves about twice the traffic (UDP 20 Mbit/s
+  offered): ~11.6 vs ~6.3 Mbit/s delivered. So it has more headroom for many
+  clients at once. The MT7921AU's ceiling of about 6.3 Mbit/s is not an
+  inject drop (enobufs/eagain stay 0), so the frames are lost after the
+  driver accepts them.
+- MCS 7 brought no reliable gain on either radio, with 3–5× more TCP
+  retransmits. Stay at MCS 4.
+- Re-run with `scenario/stress-inject-radios.sh` (brokerage scenario files).
+
+
 ---
 
 ## 8. Component map
