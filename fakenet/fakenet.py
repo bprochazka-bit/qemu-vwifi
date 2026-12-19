@@ -293,6 +293,7 @@ class CertAuthority:
             self.ca_key = serialization.load_pem_private_key(f.read(), None)
         with open(self.ca_cert_path, "rb") as f:
             self.ca_cert = x509.load_pem_x509_certificate(f.read())
+        self._ensure_ca_ski()
         self.leaf_key = ec.generate_private_key(ec.SECP256R1())
         self.key_pem_path = os.path.join(state_dir, "leaf", "key.pem")
         with open(self.key_pem_path, "wb") as f:
@@ -314,6 +315,35 @@ class CertAuthority:
             if name:
                 sslsock.context = ca.context_for(name)
         self.front.sni_callback = _sni
+
+    def _ensure_ca_ski(self):
+        """Strict verifiers (OpenSSL's X509_STRICT, the default for Python
+        3.13's ssl) reject a CA without a Subject Key Identifier. CAs made
+        by older fakenet lack it: re-issue the same CA (same key, name and
+        validity) with one, so clients that already trust it still do."""
+        x509 = self.x509
+        try:
+            self.ca_cert.extensions.get_extension_for_class(
+                x509.SubjectKeyIdentifier)
+            return
+        except x509.ExtensionNotFound:
+            pass
+        old = self.ca_cert
+        b = (x509.CertificateBuilder().subject_name(old.subject)
+             .issuer_name(old.subject).public_key(self.ca_key.public_key())
+             .serial_number(old.serial_number)
+             .not_valid_before(old.not_valid_before_utc)
+             .not_valid_after(old.not_valid_after_utc))
+        for ext in old.extensions:
+            b = b.add_extension(ext.value, critical=ext.critical)
+        b = b.add_extension(x509.SubjectKeyIdentifier.from_public_key(
+            self.ca_key.public_key()), critical=False)
+        self.ca_cert = b.sign(self.ca_key, self.hashes.SHA384())
+        os.replace(self.ca_cert_path, self.ca_cert_path + ".pre-ski")
+        with open(self.ca_cert_path, "wb") as f:
+            f.write(self.ca_cert.public_bytes(self.ser.Encoding.PEM))
+        log("CA re-issued with a Subject Key Identifier (same key); "
+                 "old copy kept as ca.pem.pre-ski")
 
     def _make_ca(self):
         x509, NameOID = self.x509, self.NameOID
@@ -337,6 +367,8 @@ class CertAuthority:
                     key_encipherment=False, data_encipherment=False,
                     key_agreement=False, encipher_only=False,
                     decipher_only=False), critical=True)
+                .add_extension(x509.SubjectKeyIdentifier.from_public_key(
+                    key.public_key()), critical=False)
                 .sign(key, self.hashes.SHA384()))
         with open(self.ca_key_path, "wb") as f:
             f.write(key.private_bytes(self.ser.Encoding.PEM,
@@ -371,6 +403,11 @@ class CertAuthority:
                     .add_extension(x509.ExtendedKeyUsage(
                         [x509.oid.ExtendedKeyUsageOID.SERVER_AUTH]),
                         critical=False)
+                    .add_extension(
+                        x509.AuthorityKeyIdentifier.from_issuer_public_key(
+                            self.ca_key.public_key()), critical=False)
+                    .add_extension(x509.SubjectKeyIdentifier.from_public_key(
+                        self.leaf_key.public_key()), critical=False)
                     .sign(self.ca_key, self.hashes.SHA256()))
             safe = hashlib.sha1(sni.encode()).hexdigest()
             path = os.path.join(self.dir, "leaf", safe + ".pem")
@@ -425,6 +462,10 @@ def http_response(host, path, method, headers):
         body, ct = b"NetworkManager is online\n", "text/plain"
     elif p == "/success.txt":
         body, ct = b"success\n", "text/plain"
+    elif p == "/canonical.html" and host == "detectportal.firefox.com":
+        # Firefox's captive-portal probe compares this body exactly.
+        body = (b'<meta http-equiv="refresh" content="0;url=https://'
+                b'support.mozilla.org/kb/captive-portal"/>')
     elif "ocsp" in host or headers.get("content-type", "").startswith(
             "application/ocsp"):
         body, ct = os.urandom(random.randint(300, 1500)), \

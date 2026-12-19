@@ -24,7 +24,12 @@ sudo fakenet-ctl mode real               # or: fake
 ```
 
 Trust `/var/lib/fakenet/ca.pem` inside lab VMs and HTTPS browsing works
-offline without certificate warnings.
+offline without certificate warnings. The CA has a Subject Key Identifier
+and every leaf has an Authority Key Identifier, which strict verifiers
+such as OpenSSL `X509_STRICT` (the default in Python 3.13) require. A CA
+made by an older fakenet without the SKI is re-issued once at startup,
+with the same key and name, so existing trust keeps working. The old copy
+is kept as `ca.pem.pre-ski`.
 
 Configuration (`fakenet.json.example`): `bridge` (the lab WAN bridge),
 `listen_cidr` / `listen_ip` (the ISP gateway the lab router points at),
