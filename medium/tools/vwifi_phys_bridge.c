@@ -255,7 +255,8 @@ static uint64_t stats_drop_enobufs;     /* injects dropped: driver TX queue full
 static uint64_t stats_drop_eagain;      /* injects dropped: socket would block */
 static uint64_t stats_drop_err;         /* injects dropped: other write() error */
 static uint64_t stats_ba_forwarded;     /* -K: BlockAcks forwarded to the hub */
-static uint64_t stats_addba_blocked;    /* A-MPDU (ADDBA/DELBA) frames dropped */
+static uint64_t stats_addba_blocked;
+static uint64_t stats_addba_declined;   /* ADDBA Requests answered "declined" */    /* A-MPDU (ADDBA/DELBA) frames dropped */
 
 static int stats_interval;              /* -S <sec>: periodic report (0 = off) */
 static volatile sig_atomic_t stats_dump_now;  /* set by SIGUSR1 */
@@ -306,7 +307,8 @@ static void stats_report(double elapsed_ms)
         fprintf(stderr,
             "bridge: stats %.1fs | hub->phys %.0f fps %.2f Mbps%s "
             "drop(enobufs=%llu eagain=%llu err=%llu) | "
-            "phys->hub %.0f fps %.2f Mbps | echoes %llu | ba=%llu addba-blk=%llu\n",
+            "phys->hub %.0f fps %.2f Mbps | echoes %llu | ba=%llu addba-blk=%llu "
+            "declined=%llu\n",
             s,
             d_hp / s, good, airbuf,
             (unsigned long long)d_deno, (unsigned long long)d_deag,
@@ -314,7 +316,8 @@ static void stats_report(double elapsed_ms)
             d_ph / s, (d_phb * 8.0) / (s * 1e6),
             (unsigned long long)d_echo,
             (unsigned long long)(stats_ba_forwarded - p_ba),
-            (unsigned long long)stats_addba_blocked);
+            (unsigned long long)stats_addba_blocked,
+            (unsigned long long)stats_addba_declined);
     } else {
         fprintf(stderr,
             "bridge: stats (cumulative) | hub->phys %llu frames %llu bytes "
@@ -1393,6 +1396,85 @@ static int txq_flush(void)
     return txq_total != 0;
 }
 
+/*
+ * A-MPDU setup on a bridged link is refused (see block_ampdu), but silently
+ * dropping the ADDBA Request leaves the requester waiting ~1 s for a reply
+ * with that traffic class's queue held - with an HT AP that stalled the
+ * bridged station every few seconds. So answer each request for a station
+ * on the air with an ADDBA Response "request declined" (status 37) from the
+ * other side: the requester gives up at once, and mac80211 stops asking
+ * after its retry limit. (Action frames are unprotected: no PMF here.)
+ */
+static int ba_bypass;           /* let our own decline through the block */
+
+static void process_hub_message(const uint8_t *payload, uint32_t payload_len);
+
+static void fill_hub_hdr(struct vwifi_frame_hdr *h, size_t frame_len,
+                         const uint8_t *tx_mac)
+{
+    memset(h, 0, sizeof(*h));
+    h->magic   = VWIFI_MAGIC;
+    h->version = VWIFI_VERSION;
+    h->frame_len = (uint16_t)frame_len;
+    memcpy(h->tx_mac, tx_mac, 6);
+    h->rate_code = VWIFI_DEFAULT_RATE;
+    h->rssi = VWIFI_DEFAULT_RSSI;
+    h->channel_freq      = chan_cfg.channel_freq;
+    h->channel_flags     = chan_cfg.channel_flags;
+    h->channel_bond_freq = chan_cfg.channel_bond_freq;
+    h->center_freq1      = chan_cfg.center_freq1;
+    h->center_freq2      = chan_cfg.center_freq2;
+}
+
+/* req is an ADDBA Request seen going one way; send the decline the other
+ * way: back to the hub (request came from the hub) or onto the air. */
+static void addba_decline(const uint8_t *req, size_t len, int reply_to_air)
+{
+    if (len < 33 || req[24] != 3 || req[25] != 0)   /* Block Ack / ADDBA Req */
+        return;
+    const uint8_t *key = have_filter_bssid ? filter_bssid : own_mac;
+    const uint8_t *ra = req + 4, *ta = req + 10;
+    uint64_t now = now_ms();
+    if (reply_to_air) {         /* station -> our AP */
+        if (!addr_in_range(ra, key, filter_mask) || !air_sta_find(ta, now))
+            return;
+    } else {                    /* our AP -> station on the air */
+        if (!addr_in_range(ta, key, filter_mask) || !air_sta_find(ra, now))
+            return;
+    }
+
+    uint8_t resp[33];
+    resp[0] = 0xd0; resp[1] = 0x00;              /* mgmt / Action */
+    resp[2] = resp[3] = 0;                       /* duration */
+    memcpy(resp + 4,  ta, 6);                    /* to the requester */
+    memcpy(resp + 10, ra, 6);                    /* from its peer */
+    memcpy(resp + 16, req + 16, 6);              /* BSSID */
+    resp[22] = resp[23] = 0;                     /* seq (set by injector) */
+    resp[24] = 3;                                /* category Block Ack */
+    resp[25] = 1;                                /* ADDBA Response */
+    resp[26] = req[26];                          /* dialog token */
+    resp[27] = 37; resp[28] = 0;                 /* status: request declined */
+    resp[29] = req[27]; resp[30] = req[28];      /* BA parameter set */
+    resp[31] = resp[32] = 0;                     /* timeout */
+
+    uint8_t msg[4 + sizeof(struct vwifi_frame_hdr) + sizeof(resp)];
+    struct vwifi_frame_hdr h;
+    fill_hub_hdr(&h, sizeof(resp), resp + 10);
+    memcpy(msg + 4, &h, sizeof(h));
+    memcpy(msg + 4 + sizeof(h), resp, sizeof(resp));
+    stats_addba_declined++;
+    if (reply_to_air) {
+        ba_bypass = 1;
+        process_hub_message(msg + 4, (uint32_t)(sizeof(h) + sizeof(resp)));
+        ba_bypass = 0;
+    } else {
+        uint32_t be = htonl((uint32_t)(sizeof(h) + sizeof(resp)));
+        memcpy(msg, &be, 4);
+        if (write_all(hub_fd, msg, sizeof(msg)) < 0)
+            fprintf(stderr, "bridge: ADDBA decline to hub: %s\n", strerror(errno));
+    }
+}
+
 static int is_ba_action_frame(const uint8_t *frame, size_t frame_len);
 
 static void process_hub_message(const uint8_t *payload, uint32_t payload_len)
@@ -1460,10 +1542,12 @@ static void process_hub_message(const uint8_t *payload, uint32_t payload_len)
      * path can carry (aggregated downlink decodes as acked=0/64). The AP's
      * mac80211 gets no ADDBA Response and falls back to non-aggregated TX.
      * See block_ampdu. */
-    if (block_ampdu && is_ba_action_frame(frame, frame_len)) {
+    if (block_ampdu && !ba_bypass && is_ba_action_frame(frame, frame_len)) {
         stats_addba_blocked++;
-        fprintf(stderr, "bridge: hub->phys: blocked A-MPDU setup "
-                "(ADDBA/DELBA) -> forcing non-aggregated (-a to allow)\n");
+        addba_decline(frame, frame_len, 0);
+        if (verbose)
+            fprintf(stderr, "bridge: hub->phys: blocked A-MPDU setup "
+                    "(ADDBA/DELBA) -> forcing non-aggregated (-a to allow)\n");
         return;
     }
 
@@ -1748,8 +1832,10 @@ static void handle_phys_data(void)
      * The AP then gets no ADDBA Response and falls back to non-aggregated. */
     if (block_ampdu && is_ba_action_frame(frame, frame_len)) {
         stats_addba_blocked++;
-        fprintf(stderr, "bridge: phys->hub: blocked A-MPDU setup "
-                "(ADDBA/DELBA) -> forcing non-aggregated (-a to allow)\n");
+        addba_decline(frame, frame_len, 1);
+        if (verbose)
+            fprintf(stderr, "bridge: phys->hub: blocked A-MPDU setup "
+                    "(ADDBA/DELBA) -> forcing non-aggregated (-a to allow)\n");
         return;
     }
 

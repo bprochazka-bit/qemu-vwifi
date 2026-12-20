@@ -403,6 +403,11 @@ injection. Raising MCS or `-D` will not move them.
 - Joinable APs must be **legacy / no Block-Ack / no RTS-CTS** (`ieee80211n=0`,
   `wmm_enabled=0`, `htmode=NONE`); those extras are additional SIFS responses the
   bridge doesn't generate. APs serving only *virtual* clients can stay HT/VHT/HE.
+  *Exception (2026-12-19):* a single-card MT7921 bridge (BSSIDs in the card's
+  own-address slots, `-U`) runs fine with an **HT20 + WMM** AP. A-MPDU stays
+  off: the bridge answers every ADDBA Request between an air station and the AP
+  with "declined" (status 37) instead of dropping it, which matters - a dropped
+  request left the requester's queue held ~1 s per attempt (pings to 900 ms).
 - **Downlink loss isn't retransmitted at L2** (NO_ACK); rely on a clean channel,
   separated radios, and upper-layer retries.
 - **USB radios flap** under sustained load; the bridge self-heals (reopens the
