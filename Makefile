@@ -353,8 +353,13 @@ qemu-clean: check-qemu-src
 .PHONY: test test-medium test-devices test-pseudohost
 test: test-medium test-devices test-pseudohost
 
-test-medium: $(BUILD)/vwifi-medium
+test-medium: $(BUILD)/vwifi-medium $(BUILD)/test-bridge-rate
 	VWIFI_MEDIUM=$(BUILD)/vwifi-medium python3 medium/tests/harness.py
+	$(BUILD)/test-bridge-rate
+
+# The bridge's rate control, with its main() renamed (see the source).
+$(BUILD)/test-bridge-rate: medium/tests/bridge_rate.c medium/tools/vwifi_phys_bridge.c $(ABI)/vwifi.h | $(BUILD)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ $<
 
 test-devices:
 	$(MAKE) -C devices/vwifi test

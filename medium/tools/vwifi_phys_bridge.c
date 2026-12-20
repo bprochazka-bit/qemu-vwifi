@@ -149,8 +149,16 @@ struct air_sta_ent {
     int      mcs;               /* current choice, -1 = none yet */
     int      sig_mcs;           /* what the signal alone allows, -1 = none */
     int      penalty;           /* MCS steps subtracted after failures */
-    uint64_t penalty_until;
+    uint64_t penalty_until;     /* no recovery step before this */
     uint64_t tx_ok, tx_fail;
+    /* failure-rate window (see sta_tx_status) */
+    uint64_t win_start;
+    uint32_t win_ok, win_fail;
+    uint32_t fail_run;          /* consecutive failures */
+    uint64_t quiet_until;       /* frames queued before a drop: not counted */
+    /* rates that just failed: not tried again before bad_until[m] */
+    uint64_t bad_until[8];
+    uint32_t hold_ms[8];
 };
 static struct air_sta_ent air_sta[AIR_STA_MAX];
 
@@ -174,12 +182,38 @@ static uint64_t stats_forged_ignored;   /* air frames in a hub MAC's name */
  * back to the monitor socket with a radiotap TX_FLAGS field whose FAIL bit
  * means the card's 15 tries were all unanswered. (mt76 reports no retry
  * count, so a frame that needed retries looks the same as a clean one.)
- * The MCS follows the signal with 2 dB of hysteresis upward; each failed
- * frame knocks it down two steps for 10 s, recovering one step per 10 s.
+ * The MCS follows the signal with 2 dB of hysteresis upward. Failures
+ * lower it only as a rate: over windows of at least RATE_WIN_MS and
+ * RATE_WIN_MIN frames, RATE_FAIL_PCT% or more failed costs one step; a
+ * run of RATE_FAIL_RUN failures with nothing delivered costs two at once
+ * (a station that has gone). One step comes back per RATE_RECOVER_MS
+ * without a bad window.
+ *
+ * It used to be two steps for every single failure, recovering one per
+ * 10 s. A walk test with a phone (2026-12-20) showed why that was wrong:
+ * about 1 frame in 4,000 fails at any MCS and any signal -- MCS 0 at
+ * -42 dBm included -- so slowing down never stops them, and the penalty
+ * sat at 5-7 for the whole walk. Back beside the adapter at -30 dBm the
+ * phone got half its starting download.
+ *
+ * Recovery alone made the rate swing at the edge of a rate (a second walk,
+ * 30 ft through a wall at -58 dBm): MCS 6-7 failed in bursts, the burst
+ * rule took it to 0, and 2 s steps took it straight back up to fail
+ * again. So a rate that caused a drop, and every rate above it, is held
+ * off for hold_ms (RATE_HOLD_MS, doubling to RATE_HOLD_MAX_MS if it fails
+ * again soon after); and for RATE_QUIET_MS after a drop, failures of
+ * frames already queued at the old rate are not counted again.
  */
 static int rate_max_mcs = -1;
 #define RATE_UP_HYST_DB    2
-#define RATE_PENALTY_MS    10000
+#define RATE_WIN_MS        500
+#define RATE_WIN_MIN       20
+#define RATE_FAIL_PCT      5
+#define RATE_FAIL_RUN      8
+#define RATE_RECOVER_MS    2000
+#define RATE_QUIET_MS      300
+#define RATE_HOLD_MS       5000
+#define RATE_HOLD_MAX_MS   40000
 static const int rate_thr_dbm[8] = { -128, -82, -79, -75, -72, -68, -65, -62 };
 
 /*
@@ -655,6 +689,12 @@ static void air_sta_seen(const uint8_t *mac, uint64_t now, int have_sig,
                 air_sta[i].have_rssi = 0;
                 air_sta[i].penalty = 0;
                 air_sta[i].sig_mcs = -1;
+                air_sta[i].win_start = 0;
+                air_sta[i].win_ok = air_sta[i].win_fail = 0;
+                air_sta[i].fail_run = 0;
+                air_sta[i].quiet_until = 0;
+                memset(air_sta[i].bad_until, 0, sizeof(air_sta[i].bad_until));
+                memset(air_sta[i].hold_ms, 0, sizeof(air_sta[i].hold_ms));
             }
             air_sta[i].seen_ms = now;
             if (have_sig && sig_dbm < 0 && sig_dbm > -110) {
@@ -738,7 +778,7 @@ static int sta_pick_mcs(struct air_sta_ent *e, uint64_t now)
 {
     if (e->penalty && now >= e->penalty_until) {     /* recover a step */
         e->penalty--;
-        e->penalty_until = now + RATE_PENALTY_MS;
+        e->penalty_until = now + RATE_RECOVER_MS;
     }
     if (!e->have_rssi)
         return inject_mcs < rate_max_mcs ? inject_mcs : rate_max_mcs;
@@ -758,12 +798,17 @@ static int sta_pick_mcs(struct air_sta_ent *e, uint64_t now)
     int mcs = target - e->penalty;
     if (mcs < 0) mcs = 0;
     if (mcs > rate_max_mcs) mcs = rate_max_mcs;
+    while (mcs > 0 && now < e->bad_until[mcs])       /* just failed there */
+        mcs--;
     if (mcs != e->mcs) {
         fprintf(stderr, "bridge: rate %02x:%02x:%02x:%02x:%02x:%02x: MCS %d -> %d "
                 "(signal %d dBm, penalty %d)\n",
                 e->mac[0], e->mac[1], e->mac[2], e->mac[3], e->mac[4], e->mac[5],
                 e->mcs, mcs, rssi, e->penalty);
         e->mcs = mcs;
+        /* a window measures one rate: "clean at m" must mean at m */
+        e->win_ok = e->win_fail = 0;
+        e->win_start = now;
     }
     return mcs;
 }
@@ -774,15 +819,60 @@ static void sta_tx_status(const uint8_t *ra, int failed, uint64_t now)
     struct air_sta_ent *e = air_sta_find(ra, now);
     if (!e)
         return;
-    if (!failed) {
+    if (failed) {
+        e->tx_fail++;
+        e->win_fail++;
+        e->fail_run++;
+    } else {
         e->tx_ok++;
+        e->win_ok++;
+        e->fail_run = 0;
+    }
+    if (rate_max_mcs < 0)
+        return;
+    if (now < e->quiet_until) {      /* sent at the old rate: already judged */
+        e->fail_run = 0;
         return;
     }
-    e->tx_fail++;
-    if (rate_max_mcs >= 0 && e->penalty < 7) {
-        e->penalty = e->penalty + 2 > 7 ? 7 : e->penalty + 2;
-        e->penalty_until = now + RATE_PENALTY_MS;
+    if (!e->win_start)
+        e->win_start = now;
+
+    int bump = 0;
+    if (e->fail_run >= RATE_FAIL_RUN) {          /* nothing is getting through */
+        bump = 2;
+        e->fail_run = 0;
+    } else {
+        uint32_t n = e->win_ok + e->win_fail;
+        if (now - e->win_start < RATE_WIN_MS || n < RATE_WIN_MIN)
+            return;                              /* window still open */
+        if (e->win_fail * 100 >= n * RATE_FAIL_PCT)
+            bump = 1;
     }
+    uint32_t n = e->win_ok + e->win_fail;
+    e->win_ok = e->win_fail = 0;
+    e->win_start = now;
+    int m = e->mcs;
+    if (m < 0 || m > 7)
+        return;
+    if (!bump) {
+        if (n >= RATE_WIN_MIN)                /* a clean window at m */
+            e->hold_ms[m] = 0;
+        return;
+    }
+    e->penalty = e->penalty + bump > 7 ? 7 : e->penalty + bump;
+    e->penalty_until = now + RATE_RECOVER_MS;
+    e->quiet_until = now + RATE_QUIET_MS;
+    e->fail_run = 0;
+    /* hold this rate and those above it; a repeat soon after doubles it */
+    uint32_t h = e->hold_ms[m];
+    if (!h || now > e->bad_until[m] + 2 * (uint64_t)h)
+        h = RATE_HOLD_MS;
+    else
+        h = 2 * h > RATE_HOLD_MAX_MS ? RATE_HOLD_MAX_MS : 2 * h;
+    e->hold_ms[m] = h;
+    for (int k = m; k < 8; k++)
+        if (e->bad_until[k] < now + h)
+            e->bad_until[k] = now + h;
 }
 
 static int addr_in_range(const uint8_t *addr, const uint8_t *key,
