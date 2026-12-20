@@ -6,20 +6,69 @@ WPA2, and passes traffic.
 
 ## Status, honestly
 
+Tested end to end on 2026-12-20 (1.0.4), in a Debian 13 guest
+(kernel 6.12.122) on the Harborview exercise's medium, against an
+OpenWrt ath9k AP:
+
 | | |
 |---|---|
-| Compiles | **Yes** — clean at `W=1` against kernel 6.8 headers |
-| Loads in a guest | Fixed after a first attempt failed — see below. Bound-and-working is still unconfirmed |
-| Reviewed | Yes — an adversarial pass found 15 issues; the real ones are fixed |
-| STA mode: scan, connect, WPA2 (CCMP), data | Implemented |
-| Monitor mode + radiotap RX | Implemented |
-| Raw frame injection | Implemented |
+| Compiles | Clean at `W=1` against 6.12; DKMS build tested (`make dkms-check`) |
+| Loads, binds, `wlan0` | Yes, at boot through DKMS |
+| Scan | Both SSIDs, RSN and rates parsed |
+| WPA2-PSK (CCMP) via NetworkManager | 20/20 connect/disconnect cycles, DHCP, 0% ping loss, signal reported |
+| Open network + captive portal | Yes |
+| Recovery | AP deauth: back in ~2 s. Hub restart: ~3 s. `rmmod`/`modprobe` while connected: 5/5 |
+| Monitor mode + radiotap RX | Yes; follows `iw set channel` |
+| Injection | `aireplay-ng -9`: 30/30; airodump-ng sees APs and stations |
+| Throughput (TCP, iperf3) | ~20 Mbit/s up, ~24 down: the device is legacy-only (54 Mbit/s PHY, no 802.11n) |
+| Soak | 60 min: connected throughout, no kernel warnings, but 5% ping loss to background scans (fixed below). 20 min after the fix: 0 of 6,000 pings lost, no warnings, no disconnects, iperf3 18 Mbit/s, QEMU 5% CPU |
 | SoftAP | Not implemented — the device supports it, the driver does not |
 
-Treat "compiles" as what it is. Every ring interaction is written
-against the device's actual implementation rather than guessed at, and
-a review pass caught three memory-safety bugs before anyone ran it —
-but the first `insmod` is still the first time any of it executes.
+Not yet run on other kernels. The cfg80211 op signatures that changed in
+6.13-6.16 are detected from the headers at build time (see the Makefile),
+so Ubuntu/Fedora kernels should build, but that is untested.
+
+### Things the first real run caught (2026-12-20)
+
+Each would have stopped a student. None showed until the driver ran.
+
+- **It did not compile on Debian 13.** Debian's 6.12.122 carries the
+  6.13 form of `set_monitor_channel` (a `net_device` argument). A
+  `LINUX_VERSION_CODE` test cannot see backports, so the Makefile greps
+  the kernel's own `cfg80211.h` for each changed op instead.
+- **Taking the interface down mid-scan crashed the kernel.** cfg80211
+  completes and frees an outstanding scan itself at NETDEV_DOWN (with a
+  WARN); the driver still held the request, and the device's late
+  SCAN_COMPLETE completed it again: `kernel BUG at
+  net/wireless/core.h`, NetworkManager hung. `ndo_stop` and the new
+  `.abort_scan` now end our scan first (`vwifi_scan_abort`).
+- **1 connect in 10 failed** with a WARN in `__cfg80211_connect_result`
+  (`bss_not_found`): NetworkManager connects from scans older than
+  cfg80211's 30 s BSS expiry, and the driver passed no BSS. `.connect`
+  now holds a reference to the target BSS until the result.
+- **`rmmod` while connected WARNed** in `_cfg80211_unregister_wdev`:
+  the device's DISCONNECTED event arrives after `remove()` has stopped
+  event processing. `.disconnect` now reports the disconnect itself (as
+  brcmfmac does) and the later event is ignored. A DISCONNECTED during a
+  connect is now reported as that connect's failure, and one while idle
+  (the device confirms every DISCONNECT) is dropped.
+- **Monitor mode never captured.** Three causes: the driver did not
+  record the new `iftype` (WARN in `cfg80211_change_iface`, `iw` still
+  said "managed"); it had no `.get_channel`, so aireplay-ng refused with
+  "channel -1"; and the hub filtered the monitor by the channel it last
+  *transmitted* on, which for a silent monitor is wherever the last scan
+  ended. The device now sends the hub a header-only channel
+  announcement when it tunes in monitor mode (`abi/vwifi.h`).
+- **A steady 5% of pings were lost**, hour after hour, where ath9k in
+  the same guest lost none. With no way to read the link's signal,
+  wpa_supplicant background-scans every 30 s, and each sweep (~1.6 s)
+  took the radio off the AP's channel without telling the AP. Two
+  fixes: the device now dozes through the sweep (a Null frame with the
+  PM bit, so the AP buffers, and a wake-up after), and the driver
+  reports the signal (`get_station`) and connection-quality events
+  (`.set_cqm_rssi_config`, from the RSSI of the AP's frames), so
+  bgscan only scans every few minutes on a strong link. Check it with
+  `iw dev wlan0 link`: a `signal:` line means the second fix is in.
 
 ### Things the first load attempt caught
 

@@ -12,21 +12,22 @@ for a guest wastes an afternoon.
 | | Linux guest | Windows guest |
 |---|---|---|
 | **`vwifi-ath9k`** | **Proven.** Stock `ath9k` binds, you get a real `wlan0` | No usable in-box driver |
-| **`vwifi-virt`** | Driver compiles, **not yet run** — plus a no-driver probe | Driver written, **never compiled** |
+| **`vwifi-virt`** | **Tested** (2026-12-20): STA/WPA2, monitor, injection; legacy rates only | **Working** (August 2026): STA, WPA2 |
 
 So:
 
 - **For a known-good Wi-Fi VM, use `vwifi-ath9k` with a Linux guest.**
   That is the path with mileage on it, and it exercises the whole stack:
   hub, medium protocol, channel model, association, encryption.
-- **`vwifi-virt` now has a Linux driver**
-  ([`../drivers/vwifi/linux/`](../drivers/vwifi/linux/)) that builds
-  clean but has never been loaded. Bringing it up is Part 4 below —
-  expect to debug it, and use `vwifi-probe` to tell device faults from
-  driver faults.
-- **The Windows driver is still the open work item.** It has never been
-  through a compiler. Expect to fix member names on the first build —
-  see [`../drivers/vwifi/windows/README.md`](../drivers/vwifi/windows/README.md).
+- **`vwifi-virt` has a tested Linux driver**
+  ([`../drivers/vwifi/linux/`](../drivers/vwifi/linux/)), out of tree
+  (DKMS). Part 4 below. Choose it over ath9k only for a reason: it
+  needs the module built into every guest, has no AP mode, and the
+  device is legacy-only (~24 Mbit/s TCP against ath9k's ~40-60 on the
+  same medium).
+- **The Windows driver works** (WPA2 station) and is the only Wi-Fi
+  path for a Windows guest — see
+  [`../drivers/vwifi/windows/README.md`](../drivers/vwifi/windows/README.md).
 
 ---
 
@@ -233,9 +234,10 @@ sudo wpa_supplicant -B -i wlan0 -c /tmp/wpa.conf
 iw dev wlan0 link
 ```
 
-This driver has never been run. If it misbehaves, `vwifi-probe` still
-works alongside it and tells you whether the device is healthy —
-see [`../drivers/vwifi/linux/README.md`](../drivers/vwifi/linux/README.md).
+If it misbehaves, `vwifi-probe` tells you whether the device is healthy
+(unbind the driver first: it maps BAR0 itself) — see
+[`../drivers/vwifi/linux/README.md`](../drivers/vwifi/linux/README.md)
+for what has been tested and what the first run caught.
 
 ---
 

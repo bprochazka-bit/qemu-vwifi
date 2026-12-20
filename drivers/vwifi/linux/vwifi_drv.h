@@ -28,7 +28,7 @@
 
 /* Must match PACKAGE_VERSION in dkms.conf. dkms-install.sh refuses to
  * stage the driver if the two disagree. */
-#define VWIFI_DRV_VERSION "1.0.3"
+#define VWIFI_DRV_VERSION "1.0.4"
 
 /*
  * Ring sizes. All must be powers of two — the device masks indices
@@ -140,6 +140,37 @@ struct vwifi_priv {
 	/* Connection state, for cfg80211_connect_result / _disconnected. */
 	bool			 connected;
 	u8			 bssid[ETH_ALEN];
+	/*
+	 * A connect cfg80211 is waiting on: set by .connect, cleared by the
+	 * result, by .disconnect (cfg80211 then considers the attempt
+	 * abandoned) or by a DISCONNECTED that arrives first. A result with
+	 * this clear is stale and must not reach cfg80211. conn_bss is a
+	 * reference to the target BSS taken at .connect, so the entry
+	 * cannot expire from cfg80211's table before the result names it;
+	 * conn_freq and conn_ssid let us recreate it if there was none.
+	 * All three only change under ring_lock; put the BSS outside it.
+	 */
+	/*
+	 * Signal of our AP, from the RSSI of the data frames it sends us,
+	 * for get_station and connection-quality (CQM) events. Without
+	 * either, wpa_supplicant's background scan cannot tell a strong
+	 * link from a weak one and sweeps every 30 s. cqm_state: 0 unknown,
+	 * 1 above the threshold, -1 below.
+	 */
+	s8			 signal;
+	bool			 have_signal;
+	s32			 cqm_thold;
+	u32			 cqm_hyst;
+	int			 cqm_state;
+	/* Channels for .get_channel: the monitor's, and the BSS's while
+	 * associated. 0 = unknown. */
+	u32			 monitor_freq;
+	u32			 assoc_freq;
+	bool			 connecting;
+	struct cfg80211_bss	*conn_bss;
+	u32			 conn_freq;
+	u8			 conn_ssid[IEEE80211_MAX_SSID_LEN];
+	u8			 conn_ssid_len;
 
 	/* Advertised TX power, in dBm. The medium models path loss from
 	 * node positions and per-node TX power set on the hub's control
@@ -182,6 +213,8 @@ void vwifi_rings_arm(struct vwifi_priv *p);
 const struct cfg80211_ops *vwifi_cfg80211_ops_get(void);
 struct cfg80211_scan_request *vwifi_scan_claim(struct vwifi_priv *p);
 void vwifi_scan_timeout_fn(struct work_struct *work);
+void vwifi_scan_abort(struct vwifi_priv *p);
+void vwifi_signal_update(struct vwifi_priv *p, s8 rssi);
 int  vwifi_cfg80211_init(struct vwifi_priv *p);
 void vwifi_cfg80211_deinit(struct vwifi_priv *p);
 void vwifi_handle_event(struct vwifi_priv *p, u16 event,

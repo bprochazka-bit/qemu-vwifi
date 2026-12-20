@@ -30,6 +30,9 @@ static int vwifi_ndo_open(struct net_device *ndev)
 
 static int vwifi_ndo_stop(struct net_device *ndev)
 {
+	/* Before NETDEV_DOWN, which requires no scan of ours outstanding:
+	 * see vwifi_scan_abort(). */
+	vwifi_scan_abort(ndev_priv(ndev));
 	netif_stop_queue(ndev);
 	return 0;
 }
@@ -153,6 +156,10 @@ void vwifi_rx_frame(struct vwifi_priv *p, const struct vwifi_rx_desc *desc,
 		ndev->stats.rx_length_errors++;
 		return;
 	}
+
+	/* Station traffic comes only from our AP: its RSSI is the link's. */
+	if (desc->rssi)
+		vwifi_signal_update(p, (s8)desc->rssi);
 
 	skb = netdev_alloc_skb(ndev, desc->frame_len + NET_IP_ALIGN);
 	if (!skb) {

@@ -45,6 +45,25 @@ vwifi-y := vwifi_main.o vwifi_cfg80211.o vwifi_net.o vwifi_monitor.o
 # otherwise, which makes this line inert outside a kbuild pass.
 ccflags-y += $(addprefix -I,$(wildcard $(src)/../../../abi))
 
+# cfg80211_ops signatures change between kernels, and distributions
+# backport those changes: Debian's 6.12.122 has the 6.13 form of
+# set_monitor_channel. A LINUX_VERSION_CODE test gets that wrong, so ask
+# the headers being built against. Each probe reads the op's declaration
+# (it spans a few lines) and defines a macro when the newer argument is
+# there. Recursively expanded like the line above: the greps run only in
+# a kbuild pass, where $(srctree) names the kernel tree (for Debian's
+# split headers, the -common directory that has include/net/).
+# (Parentheses through variables: make counts bare ones inside $(shell).)
+VWIFI_CFG80211_H = $(srctree)/include/net/cfg80211.h
+vwifi_lp := (
+vwifi_rp := )
+vwifi_op_has = $(shell grep -F -A3 '$(vwifi_lp)*$(1)$(vwifi_rp)$(vwifi_lp)' $(VWIFI_CFG80211_H) | sed '/;/q' | grep -q '$(2)' && echo -D$(3))
+ccflags-y += $(call vwifi_op_has,set_monitor_channel,struct net_device,VWIFI_MONCHAN_NETDEV)
+ccflags-y += $(call vwifi_op_has,set_tx_power,int radio_idx,VWIFI_TXPOWER_RADIO_IDX)
+ccflags-y += $(call vwifi_op_has,get_tx_power,int radio_idx,VWIFI_GET_TXPOWER_RADIO_IDX)
+ccflags-y += $(call vwifi_op_has,get_tx_power,link_id,VWIFI_GET_TXPOWER_LINK_ID)
+ccflags-y += $(call vwifi_op_has,get_channel,link_id,VWIFI_GET_CHANNEL_LINK_ID)
+
 # Recursively expanded on purpose: the shell runs only if something
 # actually expands KDIR, never during a kbuild pass over this file.
 KDIR ?= /lib/modules/$(shell uname -r)/build

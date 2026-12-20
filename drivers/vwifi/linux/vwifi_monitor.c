@@ -361,6 +361,13 @@ int vwifi_monitor_set_mode(struct vwifi_priv *p, bool monitor)
 
 	p->ndev->type = monitor ? ARPHRD_IEEE80211_RADIOTAP : ARPHRD_ETHER;
 	p->monitor = monitor;
+	/* A monitor has no link to wait for: carrier on, or the interface
+	 * reads "operstate down" to anything that checks. A station gets
+	 * carrier from its association instead. */
+	if (monitor)
+		netif_carrier_on(p->ndev);
+	else
+		netif_carrier_off(p->ndev);
 
 	dev_info(p->dev, "%s mode\n", monitor ? "monitor" : "station");
 	return 0;
