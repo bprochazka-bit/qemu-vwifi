@@ -150,6 +150,10 @@ struct vwifi_scan {
 
     /* Channel to restore when the scan finishes. */
     struct vwifi_channel saved_channel;
+
+    /* We told the AP we were dozing before leaving its channel (a Null
+     * frame with the PM bit), and owe it a wake-up when we are back. */
+    bool     ps_hold;
 };
 
 /* ============================================================
@@ -418,6 +422,7 @@ static void medium_send_frame(struct vwifi_dev *d, const uint8_t *frame,
                               uint16_t channel_freq, uint64_t tsf_us,
                               bool inject);
 static void conn_timeout(struct vwifi_dev *d);
+static void sta_send_null_pm(struct vwifi_dev *d, bool pm);
 static bool conn_rx_mgmt(struct vwifi_dev *d,
                          const uint8_t *frame, uint16_t frame_len);
 static bool sta_is_our_data_frame(const struct vwifi_dev *d,
@@ -1537,6 +1542,13 @@ static void scan_finish(struct vwifi_dev *d, int32_t status)
     /* Restore the pre-scan channel. */
     d->channel = d->scan.saved_channel;
 
+    /* Back on the AP's channel: wake, and it releases what it held. */
+    if (d->scan.ps_hold) {
+        d->scan.ps_hold = false;
+        if (d->conn.state == VWIFI_CONN_ASSOCIATED)
+            sta_send_null_pm(d, false);
+    }
+
     VWIFI_TRACE(d, "scan complete (status %d), restored %u MHz",
                 st, d->channel.primary_freq);
 
@@ -1748,6 +1760,13 @@ static int32_t op_scan(struct vwifi_dev *d, const void *in_buf, uint32_t in_len)
     d->scan.cur_channel   = 0;
     d->scan.state         = VWIFI_SCAN_DWELL;
 
+    /* Associated: doze before leaving the AP's channel (see
+     * sta_send_null_pm), so what it sends meanwhile waits for us. */
+    if (d->conn.state == VWIFI_CONN_ASSOCIATED) {
+        sta_send_null_pm(d, true);
+        d->scan.ps_hold = true;
+    }
+
     VWIFI_TRACE(d, "scan start: %u channels, dwell %u ms, %u ssids",
                 d->scan.num_channels, d->scan.dwell_ms, d->scan.num_ssids);
 
@@ -1801,6 +1820,33 @@ static uint16_t mgmt_hdr(struct vwifi_dev *d, uint8_t *buf, uint8_t subtype,
     memcpy(buf + 16, bssid, 6);            /* addr3 = BSSID */
     put_le16(buf + 22, (uint16_t)(d->seq_num++ << 4));   /* seq ctrl */
     return IEEE80211_MGMT_HDR_LEN;
+}
+
+/*
+ * A Null data frame to our AP, ToDS, PM bit as given. With PM set the AP
+ * buffers what it has for us instead of sending it into a channel we
+ * have left; clearing it makes the AP release the buffer. This is what
+ * any real station does around an off-channel scan while associated.
+ *
+ * Without it every scan was a blackout. NetworkManager's wpa_supplicant
+ * background-scans every 30 s when the driver cannot monitor signal
+ * strength, the sweep takes ~1.6 s, and a ping running alongside lost
+ * 5% of its replies all hour while ath9k in the same guest lost none.
+ */
+static void sta_send_null_pm(struct vwifi_dev *d, bool pm)
+{
+    uint8_t f[IEEE80211_MGMT_HDR_LEN];
+
+    memset(f, 0, sizeof(f));
+    f[0] = 0x48;                          /* type data, subtype Null */
+    f[1] = 0x01 | (pm ? 0x10 : 0);        /* ToDS, PwrMgt */
+    memcpy(f + 4,  d->conn.bssid, 6);     /* addr1 = BSSID (RA) */
+    memcpy(f + 10, d->sta_mac, 6);        /* addr2 = us (TA) */
+    memcpy(f + 16, d->conn.bssid, 6);     /* addr3 = BSSID */
+    put_le16(f + 22, (uint16_t)(d->seq_num++ << 4));
+    medium_send_frame(d, f, sizeof(f), 0, d->conn.channel_freq,
+                      d->ops->now_us(d->be), false);
+    VWIFI_TRACE(d, "null frame to the AP, PM=%d", pm);
 }
 
 static void conn_send_auth_req(struct vwifi_dev *d)
@@ -3172,6 +3218,18 @@ static void process_tx_ring(struct vwifi_dev *d)
                                             pre80211 ? "802.11" : "802.3");
                                 d->drops++;
                             } else {
+                                /* Dozing through a scan: every frame we
+                                 * send has to say so. mac80211 takes a
+                                 * data frame with PM clear as "awake",
+                                 * releases its buffer and sends the
+                                 * rest into a channel we have left --
+                                 * which is what happened to a ping
+                                 * running through the first version of
+                                 * sta_send_null_pm. (Outside CCMP's AAD,
+                                 * which masks the bit.) */
+                                if (d->scan.ps_hold)
+                                    frame80211[1] |= 0x10;
+
                                 /* Encrypt unless this is EAPOL (the
                                  * handshake must run in the clear) or
                                  * no key is installed yet. */
@@ -3198,9 +3256,19 @@ static void process_tx_ring(struct vwifi_dev *d)
                                     VWIFI_TRACE(d, "tx: EAPOL frame, sending unencrypted");
                                 }
 
+                                /* On the AP's channel even mid-scan: the
+                                 * radio is "away" only for receiving
+                                 * (the AP holds that for us, see
+                                 * sta_send_null_pm); a real stack would
+                                 * defer this frame until it is back, and
+                                 * sending it home now is the same thing
+                                 * a few ms early -- where stamping the
+                                 * scan's channel lost it outright. */
                                 medium_send_frame(d, frame80211, len,
                                                   desc.rate_code,
-                                                  desc.channel_freq,
+                                                  desc.channel_freq ?
+                                                      desc.channel_freq :
+                                                      d->conn.channel_freq,
                                                   d->ops->now_us(d->be), false);
                             }
                         }

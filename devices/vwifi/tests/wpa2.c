@@ -371,6 +371,51 @@ int main(void)
     }
     printf("  scan allowed once the pairwise key is installed: PASS\n");
 
+    /* ---- 4c. Power save around the sweep. Before leaving the AP's
+     * channel the station says it is dozing (Null, PM=1), so the AP holds
+     * its frames; back home it wakes (Null, PM=0). Data sent mid-sweep
+     * goes on the AP's channel, not the one being scanned. */
+    {
+        struct vwifi_scan_req sr = { 0 };
+        const struct vwifi_frame_hdr *h;
+        const uint8_t *f;
+
+        sr.channel_mask_24 = 0x3FFE;
+        sr.dwell_ms        = 100;
+        mock_backend_clear_events(g_mock);
+        assert(ctrl_send(VWIFI_OP_SCAN, &sr, sizeof(sr)) == 0);
+        arm_all_rsp_slots();
+        h = NULL;
+        for (size_t i = 0; i < mock_backend_event_count(g_mock); i++) {
+            const struct mock_event *e = &mock_backend_events(g_mock)[i];
+            if (e->kind == MOCK_EV_MEDIUM_TX) { h = (const void *)(e->medium_buf + 4); break; }
+        }
+        assert(h);                                   /* the first frame out */
+        f = (const uint8_t *)h + MEDIUM_HDR_LEN;
+        assert(h->frame_len == 24 && f[0] == 0x48 && f[1] == 0x11);
+        assert(memcmp(f + 4, AP_MAC, 6) == 0 && h->channel_freq == 2437);
+        printf("  scan while associated: Null PM=1 to the AP first, on its channel: PASS\n");
+
+        uint8_t ip[20] = { 0x45 };
+        tx_8023(PEER_MAC, 0x0800, ip, sizeof(ip));
+        uint16_t flen;
+        assert(last_tx_frame(&flen));
+        const struct mock_event *ev =
+            &mock_backend_events(g_mock)[mock_backend_event_count(g_mock) - 1];
+        h = (const void *)(ev->medium_buf + 4);
+        assert(h->channel_freq == 2437);
+        f = (const uint8_t *)h + MEDIUM_HDR_LEN;
+        assert(f[1] & 0x10);          /* still dozing: PM set on data too */
+        printf("  data sent mid-scan: on the AP's channel, PM bit set: PASS\n");
+
+        mock_backend_clear_events(g_mock);
+        assert(ctrl_send(VWIFI_OP_SCAN_ABORT, NULL, 0) == 0);
+        arm_all_rsp_slots();
+        f = last_tx_frame(&flen);
+        assert(f && flen == 24 && f[0] == 0x48 && f[1] == 0x01);
+        printf("  scan end: Null PM=0 wakes the AP's buffer: PASS\n");
+    }
+
     /* ---- 5. Data after keys is CCMP-encrypted and the AP can
      *          decrypt it back to the exact original payload ---- */
     tx_8023(PEER_MAC, 0x0800, data, 32);
