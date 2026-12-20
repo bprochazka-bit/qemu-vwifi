@@ -155,6 +155,19 @@ struct air_sta_ent {
 static struct air_sta_ent air_sta[AIR_STA_MAX];
 
 /*
+ * MACs that transmit on the hub (the VM AP, VM and simulated clients). An
+ * attacker on the air forges frames in their names - aireplay-ng -0 sends
+ * station->AP deauths as the victim - and learning such a MAC as an air
+ * station would make every frame to that virtual client wait for an ACK
+ * nobody on the air sends (15 retries each, for a minute). So a MAC heard
+ * on the hub is never an air station.
+ */
+#define HUB_STA_MAX     256
+#define HUB_STA_TTL_MS  300000
+static struct { uint8_t mac[6]; uint64_t seen_ms; } hub_sta[HUB_STA_MAX];
+static uint64_t stats_forged_ignored;   /* air frames in a hub MAC's name */
+
+/*
  * -T <max>: per-station HT MCS for -U frames. The bridge has two signals:
  * the station's uplink signal strength (every frame it sends), and the
  * radio's TX-status report for every injected frame - mac80211 hands it
@@ -337,12 +350,14 @@ static void stats_report(double elapsed_ms)
 
     if (ack_unicast)
         fprintf(stderr, "bridge: txq (cumulative) | queued now %u | acked-unicast "
-                "%llu | dropped full=%llu age=%llu noq=%llu | waits %llu\n",
+                "%llu | dropped full=%llu age=%llu noq=%llu | waits %llu | "
+                "forged-as-virtual %llu\n",
                 txq_total, (unsigned long long)stats_inject_acked,
                 (unsigned long long)stats_txq_drop_full,
                 (unsigned long long)stats_txq_drop_age,
                 (unsigned long long)stats_txq_drop_noq,
-                (unsigned long long)stats_txq_eagain);
+                (unsigned long long)stats_txq_eagain,
+                (unsigned long long)stats_forged_ignored);
     if (ack_unicast) {
         uint64_t now = now_ms();
         for (int i = 0; i < AIR_STA_MAX; i++) {
@@ -680,6 +695,42 @@ static struct air_sta_ent *air_sta_find(const uint8_t *mac, uint64_t now)
             memcmp(air_sta[i].mac, mac, 6) == 0)
             return &air_sta[i];
     return NULL;
+}
+
+static int hub_sta_known(const uint8_t *mac, uint64_t now)
+{
+    for (int i = 0; i < HUB_STA_MAX; i++)
+        if (hub_sta[i].seen_ms && now - hub_sta[i].seen_ms <= HUB_STA_TTL_MS &&
+            memcmp(hub_sta[i].mac, mac, 6) == 0)
+            return 1;
+    return 0;
+}
+
+static void hub_sta_seen(const uint8_t *mac, uint64_t now)
+{
+    int free_i = -1, oldest_i = 0;
+    for (int i = 0; i < HUB_STA_MAX; i++) {
+        if (hub_sta[i].seen_ms && memcmp(hub_sta[i].mac, mac, 6) == 0) {
+            hub_sta[i].seen_ms = now;
+            return;
+        }
+        if (!hub_sta[i].seen_ms || now - hub_sta[i].seen_ms > HUB_STA_TTL_MS) {
+            if (free_i < 0) free_i = i;
+        } else if (hub_sta[i].seen_ms < hub_sta[oldest_i].seen_ms) {
+            oldest_i = i;
+        }
+    }
+    int k = free_i >= 0 ? free_i : oldest_i;
+    memcpy(hub_sta[k].mac, mac, 6);
+    hub_sta[k].seen_ms = now;
+    /* learned as an air station from forged frames earlier? forget it */
+    struct air_sta_ent *e = air_sta_find(mac, now);
+    if (e) {
+        fprintf(stderr, "bridge: %02x:%02x:%02x:%02x:%02x:%02x transmits on the "
+                "hub: not an air station\n",
+                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+        e->seen_ms = 0;
+    }
 }
 
 /* Choose (and remember) the MCS for frames to station e. */
@@ -1536,6 +1587,11 @@ static void process_hub_message(const uint8_t *payload, uint32_t payload_len)
         return;
     }
 
+    /* Every transmitter on the hub is virtual (see hub_sta). Control frames
+     * other than those with a TA are skipped by the length/type test. */
+    if (frame_len >= 16 && ((frame[0] >> 2) & 0x3) != 1 && !(frame[10] & 0x01))
+        hub_sta_seen(frame + 10, now_ms());
+
     /* A-MPDU suppression (downlink ADDBA/DELBA AP->phone): drop the Block Ack
      * Action frames so the client never sets up a receive reorder buffer and
      * treats the downlink as non-aggregated -- the only mode the injection
@@ -1906,9 +1962,14 @@ static void handle_phys_data(void)
         const uint8_t *key = have_filter_bssid ? filter_bssid : own_mac;
         if (addr_in_range(frame + 4, key, filter_mask) &&
             !addr_in_range(frame + 10, key, filter_mask) &&
-            !(frame[10] & 0x01))
-            air_sta_seen(frame + 10, now_ms(), rt_info.has_signal,
-                         rt_info.signal_dbm);
+            !(frame[10] & 0x01)) {
+            uint64_t now = now_ms();
+            if (hub_sta_known(frame + 10, now))
+                stats_forged_ignored++;      /* forged in a virtual's name */
+            else
+                air_sta_seen(frame + 10, now, rt_info.has_signal,
+                             rt_info.signal_dbm);
+        }
     }
 
     /* Extract frame control to determine frame type */
