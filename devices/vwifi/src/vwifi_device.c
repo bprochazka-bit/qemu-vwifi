@@ -572,6 +572,23 @@ static bool frame_get_addr2(const uint8_t *frame, uint16_t frame_len,
     return true;
 }
 
+/*
+ * Tell the hub which channel we are on without putting anything on the
+ * air: a header with frame_len 0 (abi/vwifi.h). The hub filters what it
+ * delivers by the channel each peer last transmitted on, and in monitor
+ * mode we transmit nothing, so without this a retuned monitor captures
+ * only whatever channel the last scan happened to end on.
+ */
+static void medium_announce_channel(struct vwifi_dev *d)
+{
+    static const uint8_t none[1];
+
+    if (!d->channel.primary_freq) return;
+    medium_send_frame(d, none, 0, 0, 0, 0, false);
+    VWIFI_TRACE(d, "announced channel %u MHz to the hub",
+                d->channel.primary_freq);
+}
+
 static void medium_send_frame(struct vwifi_dev *d, const uint8_t *frame,
                               uint16_t frame_len, uint8_t rate_code,
                               uint16_t channel_freq, uint64_t tsf_us,
@@ -930,7 +947,11 @@ static void medium_process_rxbuf(struct vwifi_dev *d)
                 uint32_t hdr_size = (hdr->version >= 2)
                                     ? VWIFI_HDR_SIZE
                                     : VWIFI_HDR_SIZE_V1;
-                if (msg_len >= hdr_size + hdr->frame_len) {
+                /* frame_len 0 is a channel announcement meant for the
+                 * hub alone; one that reaches us (an older hub) is not
+                 * a frame. */
+                if (hdr->frame_len &&
+                    msg_len >= hdr_size + hdr->frame_len) {
                     medium_deliver_rx(d, hdr, msg + hdr_size, hdr->frame_len);
                 }
             }
@@ -2974,6 +2995,7 @@ static int32_t op_set_op_mode(struct vwifi_dev *d,
     if (m->mode > VWIFI_MODE_SOFTAP) return -1;
     VWIFI_TRACE(d, "op_mode %u -> %u", d->op_mode, m->mode);
     d->op_mode = m->mode;
+    if (d->op_mode == VWIFI_MODE_MONITOR) medium_announce_channel(d);
     return 0;
 }
 
@@ -2985,6 +3007,7 @@ static int32_t op_set_channel(struct vwifi_dev *d,
     d->channel = *c;
     VWIFI_TRACE(d, "channel -> %u MHz (flags 0x%04x)",
                 c->primary_freq, c->flags);
+    if (d->op_mode == VWIFI_MODE_MONITOR) medium_announce_channel(d);
     return 0;
 }
 

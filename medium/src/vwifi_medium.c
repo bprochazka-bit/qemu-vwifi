@@ -1367,6 +1367,37 @@ static void forward_message(int sender_idx, const uint8_t *msg,
     if (payload_len < MIN_HDR_SIZE)
         return;
 
+    /* A channel announcement: a v2 header with frame_len 0 and nothing
+     * after it. Channel filtering keys on the channel each peer last
+     * transmitted on, and a radio in monitor mode transmits nothing --
+     * so after it retunes, the hub would go on filtering it against the
+     * last channel it scanned and it would capture nothing. The device
+     * sends one of these when it tunes in monitor mode: record the
+     * channel, deliver it to nobody. (See abi/vwifi.h.) */
+    if (payload_len == VWIFI_HDR_SIZE) {
+        uint16_t flen;
+        memcpy(&flen, msg + 4 + HDR_OFF_FRAME_LEN, 2);
+        if (flen == 0) {
+            const uint8_t *h = msg + 4;
+            memcpy(&peers[sender_idx].channel_freq,      h + HDR_OFF_CHAN_FREQ, 2);
+            memcpy(&peers[sender_idx].channel_bond_freq, h + HDR_OFF_CHAN_BOND_FREQ, 2);
+            memcpy(&peers[sender_idx].channel_flags,     h + HDR_OFF_CHAN_FLAGS, 2);
+            memcpy(&peers[sender_idx].center_freq1,      h + HDR_OFF_CENTER_FREQ1, 2);
+            memcpy(&peers[sender_idx].center_freq2,      h + HDR_OFF_CENTER_FREQ2, 2);
+            /* And the node's displayed channel (LIST_PEERS, the Nyxus
+             * UI), which otherwise keeps showing the last scan channel. */
+            int ani = peer_node[sender_idx];
+            if (ani >= 0 && peers[sender_idx].channel_freq) {
+                nodes[ani].last_chan_freq      = peers[sender_idx].channel_freq;
+                nodes[ani].last_chan_bond_freq = peers[sender_idx].channel_bond_freq;
+                nodes[ani].last_chan_flags     = peers[sender_idx].channel_flags;
+                nodes[ani].last_center1        = peers[sender_idx].center_freq1;
+                nodes[ani].last_center2        = peers[sender_idx].center_freq2;
+            }
+            return;
+        }
+    }
+
     sender_is_bridge = peers[sender_idx].is_bridge;
 
     /* Work on a copy so we can modify TTL/RSSI without corrupting source */

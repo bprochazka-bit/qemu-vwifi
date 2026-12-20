@@ -1244,6 +1244,56 @@ def test_c1_channel_change_mid_stream(h: Harness):
         a.close(); b.close()
 
 
+def test_c1_channel_announcement(h: Harness):
+    h.section('C1: header-only channel announcement retunes a silent (monitor) peer')
+    h.restart_hub()
+    a = h.data_conn()   # transmitter on ch6
+    m = h.data_conn()   # monitor: transmits nothing after its last scan
+    c = h.data_conn()   # bystander on ch6
+    try:
+        mac_a = b'\x02\x00\x00\x00\x61\xaa'
+        mac_m = b'\x02\x00\x00\x00\x61\xbb'
+        mac_c = b'\x02\x00\x00\x00\x61\xcc'
+        m.sendall(make_hello('annmon'))
+        time.sleep(0.2)
+        _tune(a, mac_a, channel_freq=CH6, channel_flags=CHF_2GHZ | CHF_HT20)
+        _tune(c, mac_c, channel_freq=CH6, channel_flags=CHF_2GHZ | CHF_HT20)
+        # The monitor's last transmission was a probe on ch1.
+        _tune(m, mac_m, channel_freq=CH1, channel_flags=CHF_2GHZ | CHF_HT20)
+        _drain_all([a, m, c])
+
+        m1 = b'ANNOUNCE-PRE-' + os.urandom(16)
+        a.sendall(make_frame(mac_a, channel_freq=CH6,
+                             channel_flags=CHF_2GHZ | CHF_HT20,
+                             payload=m1.ljust(64, b'\x00')))
+        got1, _ = _recv_with_marker(m, m1, timeout=0.3)
+        h.expect(not got1, 'monitor still filtered as ch1 before announcing')
+        _drain_all([a, c], settle=0.2)   # c (ch6) rightly heard m1
+
+        # Retune: header only, frame_len 0, carrying ch6.
+        m.sendall(make_frame(mac_m, channel_freq=CH6,
+                             channel_flags=CHF_2GHZ | CHF_HT20, payload=b''))
+        for peer, name in ((a, 'transmitter'), (c, 'bystander')):
+            peer.settimeout(0.3)
+            try:
+                leaked = peer.recv(8192)
+            except socket.timeout:
+                leaked = b''
+            h.expect(leaked == b'', f'announcement is delivered to nobody ({name})',
+                     f'{name} received {len(leaked)} bytes')
+
+        m2 = b'ANNOUNCE-POST-' + os.urandom(16)
+        a.sendall(make_frame(mac_a, channel_freq=CH6,
+                             channel_flags=CHF_2GHZ | CHF_HT20,
+                             payload=m2.ljust(64, b'\x00')))
+        got2, _ = _recv_with_marker(m, m2, timeout=0.5)
+        h.expect(got2, 'monitor hears ch6 after announcing ch6')
+        line = _peer_line(h.ctl_cmd('LIST_PEERS'), 'annmon')
+        h.expect('chan=6 ' in line, 'LIST_PEERS shows the announced channel', line)
+    finally:
+        a.close(); m.close(); c.close()
+
+
 def test_h1h2_h7_node_recycling(h: Harness):
     h.section('H1+H2 / H7: node and peer recycling under churn')
     h.restart_hub()
@@ -1531,6 +1581,7 @@ TESTS = [
     test_c1_vht80_80_center2_mismatch_drops,
     test_m3_he_mcs_rate_thresholds,
     test_c1_channel_change_mid_stream,
+    test_c1_channel_announcement,
     # B: inter-hub bridge trunk must not be channel-filtered
     test_b_bridge_trunk_not_channel_filtered,
     # Physical bridge: real-radio links bypass the simulated physics

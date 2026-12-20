@@ -149,7 +149,13 @@ typedef __s8 int8_t;
 struct vwifi_frame_hdr {
     uint32_t    magic;              /* VWIFI_MAGIC */
     uint16_t    version;            /* VWIFI_VERSION */
-    uint16_t    frame_len;          /* Length of 802.11 frame following this header */
+    uint16_t    frame_len;          /* Length of 802.11 frame following this header.
+                                     * 0, with nothing after the header, is a channel
+                                     * announcement: the hub records the sender's
+                                     * channel fields and delivers it to nobody. A
+                                     * silent radio (monitor mode) sends one when it
+                                     * retunes, since the hub otherwise learns a peer's
+                                     * channel only from what it transmits. */
     uint8_t     tx_mac[6];          /* Transmitting device's MAC address */
     uint8_t     rate_code;          /* TX rate code (OFDM/CCK rate from ath9k_dma.h) */
     int8_t      rssi;               /* Simulated RSSI (dBm, default -30) */
