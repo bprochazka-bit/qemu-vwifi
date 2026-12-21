@@ -1,0 +1,6 @@
+# vwifi-mt76: emulated MT7612U USB Wi-Fi adapter
+# SPDX-License-Identifier: GPL-2.0-or-later
+config VWIFI_MT76
+    bool
+    default y
+    depends on USB

@@ -1,0 +1,1280 @@
+/*
+ * vwifi-mt76 — an emulated MediaTek MT7612U USB Wi-Fi adapter on the vwifi
+ * medium.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * Like vwifi-ath9k (an AR9285 for the stock ath9k driver), this device is
+ * meant to be indistinguishable from the real chip to the drivers that
+ * already exist for it: Linux's mt76x2u, and MediaTek's Windows driver. It
+ * enumerates as 0e8d:7612 with the real card's descriptors, answers the
+ * vendor register protocol from a register file seeded with a real card's
+ * power-on values (vwifi_mt76_seed.h, generated from a usbmon trace), takes
+ * the ROM patch and firmware download without running them, acknowledges
+ * MCU commands the way the firmware does, and moves 802.11 frames between
+ * the guest and a vwifi-medium hub.
+ *
+ * USB interface (order matters: mt76u assigns endpoints in descriptor order)
+ *   IN  0x84  RX frames            (mt76u in_ep[0], MT_EP_IN_PKT_RX)
+ *   IN  0x85  MCU responses        (in_ep[1], MT_EP_IN_CMD_RESP)
+ *   OUT 0x08  MCU commands + firmware download (out_ep[0], INBAND_CMD)
+ *   OUT 0x04..0x07  TX queues BE, BK, VI, VO
+ *   OUT 0x09  TX queue HCCA (management)
+ *
+ * Control (vendor) requests, register address = wValue << 16 | wIndex:
+ *   0x01 DEV_MODE     wValue 1 = MCU reset, 0x12 = start firmware (IVB)
+ *   0x02 WRITE / 0x42 WRITE_FCE   16-bit write of wValue at wIndex
+ *   0x06 MULTI_WRITE  data = N little-endian words from addr
+ *   0x07 MULTI_READ   N words from addr
+ *   0x09 READ_EEPROM  from the EEPROM image
+ *   0x46/0x47 WRITE_CFG / READ_CFG  the separate USB/CFG register space
+ *   class 0x01 with data: ROM patch "enable" / WMT reset
+ *
+ * Bulk formats (from mt76x02_usb_core.c / usb.c / mt76x02_mac.h):
+ *   TX:   [TXINFO u32: len 15:0, QSEL, DPORT, TYPE][TXWI 20 B][frame,
+ *         2-byte pad after a header whose length % 4 != 0][pad to 4][4 zero]
+ *   MCU:  [TXINFO u32: len, seq 19:16, cmd 26:20, port 29:27, type][payload]
+ *   resp: [RXFCE u32][payload][RXFCE u32]
+ *   RX:   [DMA hdr u32: len 15:0][RXWI 32 B][frame (no FCS)][pad][FCE u32]
+ *
+ * Every unicast frame the guest sends is reported as ACKed (as vwifi-ath9k
+ * does): the medium's propagation model is where loss lives.
+ *
+ * Usage:
+ *   -chardev socket,id=wm,path=/run/vwifi/foo.sock
+ *   -device vwifi-mt76,chardev=wm,node_id=vm-a[,macaddr=xx:..][,trace=on]
+ */
+
+#include "qemu/osdep.h"
+#include "qapi/error.h"
+#include "qemu/module.h"
+#include "qemu/log.h"
+#include "qemu/timer.h"
+#include "qemu/bswap.h"
+#include "qom/object.h"
+#include "chardev/char-fe.h"
+#include "hw/core/qdev-properties.h"
+#include "hw/core/qdev-properties-system.h"
+#include "hw/usb/usb.h"
+#include "migration/vmstate.h"
+#include "crypto/aes.h"
+#include "../../usb/desc.h"
+
+#include "vwifi.h"
+#include "vwifi_mt76_seed.h"
+#include "vwifi_ath9k_crypto.h"     /* the AES-CCM transform, shared */
+
+#define TYPE_VWIFI_MT76 "vwifi-mt76"
+OBJECT_DECLARE_SIMPLE_TYPE(VwifiMt76State, VWIFI_MT76)
+
+/* ------------------------------------------------------------------ */
+/*  Registers the model gives meaning to (mt76x02_regs.h & friends)   */
+/* ------------------------------------------------------------------ */
+#define REG_ASIC_VERSION        0x0000
+#define REG_WPDMA_GLO_CFG       0x0208
+#define   WPDMA_TX_BUSY         BIT(1)
+#define   WPDMA_RX_BUSY         BIT(3)
+#define REG_FCE_DMA_ADDR        0x0230
+#define REG_FCE_DMA_LEN         0x0234
+#define REG_MCU_CLOCK_CTL       0x0708
+#define REG_MCU_COM_REG0        0x0730
+#define REG_MAC_CSR0            0x1000
+#define REG_MAC_SYS_CTRL        0x1004
+#define   MAC_SYS_ENABLE_TX     BIT(2)
+#define   MAC_SYS_ENABLE_RX     BIT(3)
+#define REG_MAC_ADDR_DW0        0x1008
+#define REG_MAC_ADDR_DW1        0x100c
+#define REG_MAC_BSSID_DW0       0x1010
+#define REG_MAC_BSSID_DW1       0x1014
+#define REG_BEACON_TIME_CFG     0x1114
+#define REG_CH_IDLE             0x1130
+#define REG_CH_BUSY             0x1134
+#define REG_CH_EXT_BUSY         0x1138
+#define REG_ED_CCA_TIMER        0x1140
+#define REG_RX_FILTR_CFG        0x1400
+#define   RXF_CRC_ERR           BIT(0)
+#define   RXF_PROMISC           BIT(2)
+#define   RXF_OTHER_BSS         BIT(3)
+#define   RXF_MCAST             BIT(5)
+#define   RXF_BCAST             BIT(6)
+#define   RXF_ACK               BIT(10)
+#define   RXF_CTS               BIT(11)
+#define   RXF_RTS               BIT(12)
+#define   RXF_PSPOLL            BIT(13)
+#define   RXF_BA                BIT(14)
+#define   RXF_BAR               BIT(15)
+#define   RXF_CTRL_RSV          BIT(16)
+#define REG_MIB_FIRST           0x1700
+#define REG_MIB_LAST            0x177c
+#define REG_TX_STAT_FIFO        0x1718
+#define REG_TX_STAT_FIFO_EXT    0x1798
+#define REG_WCID_ADDR_BASE      0x1800
+#define REG_MAC_APC_BSSID_L(n)  (0x1090 + (n) * 8)
+
+/* Key tables (mt76x02_regs.h) */
+#define REG_WCID_KEY(n)         (0x8000 + (n) * 32)
+#define REG_WCID_IV(n)          (0xa000 + (n) * 8)
+#define REG_WCID_ATTR(n)        (0xa800 + (n) * 4)
+#define REG_SKEY(b, i)          (((b) & 8) ? 0xb400 + (4 * ((b) & 7) + (i)) * 32 \
+                                           : 0xac00 + (4 * (b) + (i)) * 32)
+#define REG_SKEY_MODE(b)        (((b) & 8) ? 0xb3f0 + ((((b) & 7) / 2) << 2) \
+                                           : 0xb000 + (((b) / 2) << 2))
+#define CIPHER_CCMP             4
+#define TXINFO_WIV              BIT(24)
+#define RXINFO_DECRYPT          BIT(16)
+#define RXINFO_PN_LEN(n)        ((uint32_t)(n) << 19)
+
+#define MAC_SPACE               0x10000      /* word-addressed MAC/BBP/SRAM */
+#define CFG_SPACE               0x10000
+
+/* MCU message fields */
+#define MCU_LEN(x)      ((x) & 0xffff)
+#define MCU_SEQ(x)      (((x) >> 16) & 0xf)
+#define MCU_CMD(x)      (((x) >> 20) & 0x7f)
+#define MCU_PORT(x)     (((x) >> 27) & 0x7)
+#define CMD_FUN_SET_OP          1
+#define CMD_BURST_WRITE         8
+#define CMD_READ_MODIFY_WRITE   9
+#define CMD_RANDOM_READ         10
+#define CMD_RANDOM_WRITE        12
+#define CMD_SWITCH_CHANNEL_OP   30
+
+/* RXWI */
+#define RXINFO_DATA             BIT(1)
+#define RXINFO_NULL             BIT(2)
+#define RXINFO_UNICAST          BIT(4)
+#define RXINFO_MULTICAST        BIT(5)
+#define RXINFO_BROADCAST        BIT(6)
+#define RXINFO_MYBSS            BIT(7)
+#define RXINFO_RSSI             BIT(13)
+#define RXINFO_PROBE_RESP       BIT(24)
+#define RXINFO_BEACON           BIT(25)
+
+/* PHY types in TXWI/RXWI rate words (bits 15:13) */
+#define PHY_CCK                 0
+#define PHY_OFDM                1
+#define PHY_HT                  2
+#define PHY_HT_GF               3
+#define PHY_VHT                 4
+
+#define EP_RX       4           /* IN  0x84 */
+#define EP_RESP     5           /* IN  0x85 */
+#define EP_CMD      8           /* OUT 0x08 */
+
+#define QLEN        256
+#define TXS_LEN     64
+#define RX_MSG_MAX  (4 + 32 + VWIFI_MAX_FRAME_SIZE + 4 + 4)
+#define MRX_SIZE    (8 * VWIFI_MSG_SLOT_SIZE)
+
+typedef struct Mt76Queue {
+    uint8_t  *buf[QLEN];
+    uint16_t  len[QLEN];
+    uint32_t  head, tail, off;
+    uint64_t  dropped;
+} Mt76Queue;
+
+struct VwifiMt76State {
+    USBDevice parent_obj;
+
+    /* properties */
+    CharFrontend chr;
+    char     *node_id;
+    char     *macaddr;
+    bool      trace;
+
+    uint8_t   mac[6];
+    uint32_t *regs;                 /* MAC space, MAC_SPACE bytes */
+    uint32_t *cfg;                  /* CFG space */
+    GHashTable *far_regs;           /* anything above MAC_SPACE */
+    uint8_t   eeprom[sizeof(mt76_seed_eeprom)];
+
+    /* MCU */
+    bool      fw_running;
+    bool      fw_chunk_expected;
+
+    /* toward the host */
+    USBEndpoint *ep_rx_in, *ep_resp_in;
+    Mt76Queue rxq, respq;
+
+    /* TX status FIFO (MT_TX_STAT_FIFO / _EXT) */
+    uint32_t  txs[TXS_LEN][2];
+    uint32_t  txs_head, txs_tail;
+
+    /* radio */
+    uint8_t   chan, bw, ext_chan;
+    uint16_t  freq, chan_flags;
+    int64_t   ch_last_ns;           /* channel-time counters */
+
+    /* medium */
+    bool      medium_connected;
+    uint8_t  *mrx;
+    uint32_t  mrx_used;
+
+    /* stats */
+    uint64_t  tx_frames, rx_frames, rx_filtered, cmds;
+    uint64_t  tx_encrypted, rx_decrypted, rx_mic_fail;
+};
+
+#define TRACE(s, fmt, ...) do { \
+    if ((s)->trace) qemu_log("vwifi-mt76: " fmt "\n", ## __VA_ARGS__); \
+} while (0)
+
+/* ------------------------------------------------------------------ */
+/*  Descriptors — the real card's                                     */
+/* ------------------------------------------------------------------ */
+enum { STR_MANUFACTURER = 2, STR_PRODUCT, STR_SERIALNUMBER };
+
+static const USBDescStrings desc_strings = {
+    [STR_MANUFACTURER] = "MediaTek Inc.",
+    [STR_PRODUCT]      = "Wireless",
+    [STR_SERIALNUMBER] = "000000000",
+};
+
+#define BULK(addr, mps) { .bEndpointAddress = (addr), \
+                          .bmAttributes = USB_ENDPOINT_XFER_BULK, \
+                          .wMaxPacketSize = (mps) }
+#define MT76_IFACE(mps) {                                       \
+    .bInterfaceNumber   = 0,                                    \
+    .bNumEndpoints      = 8,                                    \
+    .bInterfaceClass    = 0xff,                                 \
+    .bInterfaceSubClass = 0xff,                                 \
+    .bInterfaceProtocol = 0xff,                                 \
+    .eps = (USBDescEndpoint[]) {                                \
+        BULK(USB_DIR_IN | 4, mps), BULK(USB_DIR_IN | 5, mps),   \
+        BULK(USB_DIR_OUT | 8, mps), BULK(USB_DIR_OUT | 4, mps), \
+        BULK(USB_DIR_OUT | 5, mps), BULK(USB_DIR_OUT | 6, mps), \
+        BULK(USB_DIR_OUT | 7, mps), BULK(USB_DIR_OUT | 9, mps), \
+    },                                                          \
+}
+
+static const USBDescIface iface_full = MT76_IFACE(64);
+static const USBDescIface iface_high = MT76_IFACE(512);
+
+static const USBDescDevice desc_device_full = {
+    .bcdUSB = 0x0200, .bMaxPacketSize0 = 64, .bNumConfigurations = 1,
+    .confs = (USBDescConfig[]) { {
+        .bNumInterfaces = 1, .bConfigurationValue = 1,
+        .bmAttributes = USB_CFG_ATT_ONE | USB_CFG_ATT_WAKEUP, .bMaxPower = 250,
+        .nif = 1, .ifs = &iface_full,
+    } },
+};
+
+static const USBDescDevice desc_device_high = {
+    .bcdUSB = 0x0200, .bMaxPacketSize0 = 64, .bNumConfigurations = 1,
+    .confs = (USBDescConfig[]) { {
+        .bNumInterfaces = 1, .bConfigurationValue = 1,
+        .bmAttributes = USB_CFG_ATT_ONE | USB_CFG_ATT_WAKEUP, .bMaxPower = 250,
+        .nif = 1, .ifs = &iface_high,
+    } },
+};
+
+static const USBDesc desc_mt76 = {
+    .id = {
+        .idVendor = 0x0e8d, .idProduct = 0x7612, .bcdDevice = 0x0100,
+        .iManufacturer = STR_MANUFACTURER, .iProduct = STR_PRODUCT,
+        .iSerialNumber = STR_SERIALNUMBER,
+    },
+    .full = &desc_device_full,
+    .high = &desc_device_high,
+    .str  = desc_strings,
+};
+
+/* ------------------------------------------------------------------ */
+/*  Queues toward the host                                            */
+/* ------------------------------------------------------------------ */
+static void q_reset(Mt76Queue *q)
+{
+    while (q->head != q->tail) {
+        g_free(q->buf[q->head % QLEN]);
+        q->buf[q->head % QLEN] = NULL;
+        q->head++;
+    }
+    q->head = q->tail = q->off = 0;
+}
+
+static void q_push(VwifiMt76State *s, Mt76Queue *q, USBEndpoint *ep,
+                   uint8_t *msg, size_t len)
+{
+    if (q->tail - q->head >= QLEN) {
+        if (!q->dropped++) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "vwifi-mt76: host is not reading, dropping\n");
+        }
+        g_free(msg);
+        return;
+    }
+    q->buf[q->tail % QLEN] = msg;
+    q->len[q->tail % QLEN] = (uint16_t)len;
+    q->tail++;
+    if (USB_DEVICE(s)->configuration) {
+        usb_wakeup(ep, 0);
+    }
+}
+
+/* One message per transfer (the driver sizes its URBs for that); a short
+ * transfer ends it. */
+static void q_pop(Mt76Queue *q, USBPacket *p)
+{
+    if (q->head == q->tail) {
+        p->status = USB_RET_NAK;
+        return;
+    }
+    uint32_t i = q->head % QLEN;
+    size_t n = MIN((size_t)q->len[i] - q->off, p->iov.size);
+    usb_packet_copy(p, q->buf[i] + q->off, n);
+    q->off += n;
+    if (q->off >= q->len[i]) {
+        g_free(q->buf[i]);
+        q->buf[i] = NULL;
+        q->head++;
+        q->off = 0;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/*  Register file                                                      */
+/* ------------------------------------------------------------------ */
+static void txs_push(VwifiMt76State *s, uint32_t stat, uint32_t ext)
+{
+    if (s->txs_tail - s->txs_head >= TXS_LEN) {
+        s->txs_head++;                          /* hardware overwrites */
+    }
+    s->txs[s->txs_tail % TXS_LEN][0] = stat;
+    s->txs[s->txs_tail % TXS_LEN][1] = ext;
+    s->txs_tail++;
+}
+
+static uint32_t mac_rd(VwifiMt76State *s, uint32_t a)
+{
+    a &= ~3u;
+    if (a >= MAC_SPACE) {
+        gpointer v = g_hash_table_lookup(s->far_regs, GUINT_TO_POINTER(a));
+        return GPOINTER_TO_UINT(v);
+    }
+    switch (a) {
+    case REG_WPDMA_GLO_CFG:
+        return s->regs[a / 4] & ~(WPDMA_TX_BUSY | WPDMA_RX_BUSY);
+    case REG_TX_STAT_FIFO_EXT:
+        return s->txs_head == s->txs_tail ? 0 : s->txs[s->txs_head % TXS_LEN][1];
+    case REG_TX_STAT_FIFO:
+        if (s->txs_head == s->txs_tail) {
+            return 0;
+        }
+        return s->txs[s->txs_head++ % TXS_LEN][0];
+    case REG_CH_IDLE: {
+        /* Read-to-clear microsecond counters: the channel was idle for
+         * the time since the last read. */
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        uint32_t us = (uint32_t)MIN((now - s->ch_last_ns) / 1000, 0x7fffffff);
+        s->ch_last_ns = now;
+        return us;
+    }
+    case REG_CH_BUSY:
+    case REG_CH_EXT_BUSY:
+    case REG_ED_CCA_TIMER:
+        return 0;
+    case 0x1350:                                /* status bits 22:16 */
+        return s->regs[a / 4] | 0x007f0000;
+    }
+    if (a >= REG_MIB_FIRST && a <= REG_MIB_LAST) {
+        return 0;                               /* read-to-clear counters */
+    }
+    return s->regs[a / 4];
+}
+
+static void mac_wr(VwifiMt76State *s, uint32_t a, uint32_t v)
+{
+    a &= ~3u;
+    if (a >= MAC_SPACE) {
+        g_hash_table_insert(s->far_regs, GUINT_TO_POINTER(a), GUINT_TO_POINTER(v));
+        return;
+    }
+    switch (a) {
+    case 0x2610: v &= ~BIT(25); break;          /* self-clearing triggers */
+    case 0x2934: v &= ~BIT(8);  break;
+    }
+    s->regs[a / 4] = v;
+}
+
+static void mac_wr16(VwifiMt76State *s, uint32_t a, uint16_t v)
+{
+    uint32_t w = mac_rd(s, a & ~3u);
+    int sh = (a & 2) ? 16 : 0;
+    w = (w & ~(0xffffu << sh)) | ((uint32_t)v << sh);
+    mac_wr(s, a & ~3u, w);
+}
+
+static void regs_reset(VwifiMt76State *s)
+{
+    memset(s->regs, 0, MAC_SPACE);
+    memset(s->cfg, 0, CFG_SPACE);
+    g_hash_table_remove_all(s->far_regs);
+    for (size_t i = 0; i < ARRAY_SIZE(mt76_seed_mac); i++) {
+        if (mt76_seed_mac[i].addr < MAC_SPACE) {
+            s->regs[mt76_seed_mac[i].addr / 4] = mt76_seed_mac[i].val;
+        }
+    }
+    for (size_t i = 0; i < ARRAY_SIZE(mt76_seed_cfg); i++) {
+        if (mt76_seed_cfg[i].addr < CFG_SPACE) {
+            s->cfg[mt76_seed_cfg[i].addr / 4] = mt76_seed_cfg[i].val;
+        }
+    }
+    /* Cold chip: no ROM patch, no firmware. */
+    s->regs[REG_MCU_CLOCK_CTL / 4] &= ~1u;
+    s->regs[REG_MCU_COM_REG0 / 4] = 0;
+    s->fw_running = false;
+    s->txs_head = s->txs_tail = 0;
+    s->ch_last_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+}
+
+/* ------------------------------------------------------------------ */
+/*  Medium                                                             */
+/* ------------------------------------------------------------------ */
+static void medium_write(VwifiMt76State *s, const struct vwifi_frame_hdr *h,
+                         const uint8_t *frame, uint16_t len)
+{
+    uint8_t buf[4 + VWIFI_HDR_SIZE + VWIFI_MAX_FRAME_SIZE];
+    uint32_t msg = VWIFI_HDR_SIZE + len, net = htonl(msg);
+
+    if (!s->medium_connected) {
+        return;
+    }
+    memcpy(buf, &net, 4);
+    memcpy(buf + 4, h, VWIFI_HDR_SIZE);
+    if (len) {
+        memcpy(buf + 4 + VWIFI_HDR_SIZE, frame, len);
+    }
+    if (qemu_chr_fe_write_all(&s->chr, buf, 4 + msg) != (int)(4 + msg)) {
+        TRACE(s, "medium: short write, frame dropped");
+    }
+}
+
+static void medium_hdr(VwifiMt76State *s, struct vwifi_frame_hdr *h,
+                       uint16_t len, uint8_t rate_code)
+{
+    int64_t tsf = qemu_clock_get_us(QEMU_CLOCK_VIRTUAL);
+
+    memset(h, 0, sizeof(*h));
+    h->magic = VWIFI_MAGIC;
+    h->version = VWIFI_VERSION;
+    h->frame_len = len;
+    memcpy(h->tx_mac, s->mac, 6);
+    h->rate_code = rate_code;
+    h->rssi = VWIFI_DEFAULT_RSSI;
+    h->tsf_lo = (uint32_t)tsf;
+    h->tsf_hi = (uint32_t)(tsf >> 32);
+    h->channel_freq = s->freq;
+    h->channel_flags = s->chan_flags;
+}
+
+/* A header-only message tells the hub our channel, so a silent radio
+ * (scanning, monitor mode) still hears the right channel. */
+static void medium_announce(VwifiMt76State *s)
+{
+    struct vwifi_frame_hdr h;
+
+    if (!s->freq) {
+        return;
+    }
+    medium_hdr(s, &h, 0, VWIFI_DEFAULT_RATE);
+    medium_write(s, &h, NULL, 0);
+}
+
+static void medium_hello(VwifiMt76State *s)
+{
+    uint8_t buf[4 + 4 + 64];
+    uint32_t magic = VWIFI_HELLO_MAGIC;
+    const char *id = (s->node_id && *s->node_id) ? s->node_id : "vwifi-mt76";
+    size_t idl = MIN(strlen(id) + 1, sizeof(buf) - 8);
+    uint32_t net = htonl(4 + (uint32_t)idl);
+
+    memcpy(buf, &net, 4);
+    memcpy(buf + 4, &magic, 4);
+    memcpy(buf + 8, id, idl);
+    buf[8 + idl - 1] = 0;
+    qemu_chr_fe_write_all(&s->chr, buf, 8 + idl);
+}
+
+/* ------------------------------------------------------------------ */
+/*  Rates                                                              */
+/* ------------------------------------------------------------------ */
+static const uint8_t ofdm_code[8] = { 0x0b, 0x0f, 0x0a, 0x0e, 0x09, 0x0d, 0x08, 0x0c };
+static const uint8_t cck_code[4]  = { 0x1b, 0x1a, 0x19, 0x18 };
+
+static uint8_t rate_to_code(uint16_t rate)
+{
+    unsigned phy = (rate >> 13) & 7, idx = rate & 0x3f, bw = (rate >> 7) & 3;
+
+    switch (phy) {
+    case PHY_CCK:
+        return cck_code[(idx & 7) & 3];
+    case PHY_OFDM:
+        return ofdm_code[idx & 7];
+    case PHY_HT:
+    case PHY_HT_GF:
+        if (idx > 15) idx = 15;
+        return (bw ? VWIFI_RC_HT40_NSS1_BASE : VWIFI_RC_HT20_NSS1_BASE) + idx;
+    case PHY_VHT: {
+        unsigned mcs = idx & 0xf, nss = (idx >> 4) & 3;
+        if (bw >= 2) {
+            return (nss ? VWIFI_RC_VHT80_NSS2_BASE : VWIFI_RC_VHT80_NSS1_BASE) + MIN(mcs, 9u);
+        }
+        return (bw ? VWIFI_RC_HT40_NSS1_BASE : VWIFI_RC_HT20_NSS1_BASE)
+               + (nss ? 8 : 0) + MIN(mcs, 7u);
+    }
+    }
+    return VWIFI_DEFAULT_RATE;
+}
+
+/* Hub rate code -> RXWI rate word. */
+static uint16_t code_to_rate(uint8_t c)
+{
+    for (int i = 0; i < 8; i++) {
+        if (c == ofdm_code[i]) return (PHY_OFDM << 13) | i;
+    }
+    for (int i = 0; i < 4; i++) {
+        if (c == cck_code[i]) return (PHY_CCK << 13) | i;
+    }
+    if (c >= 0x80 && c <= 0x8f) return (PHY_HT << 13) | (c - 0x80);
+    if (c >= 0x90 && c <= 0x9f) return (PHY_HT << 13) | (1 << 7) | (c - 0x90);
+    if (c >= 0xa0 && c <= 0xb9) {
+        unsigned nss = c >= 0xb0, mcs = c & 0xf;
+        return (PHY_VHT << 13) | (2 << 7) | (nss << 4) | MIN(mcs, 9u);
+    }
+    return (PHY_OFDM << 13);
+}
+
+/* ------------------------------------------------------------------ */
+/*  Channel                                                            */
+/* ------------------------------------------------------------------ */
+static uint16_t chan_to_freq(unsigned ch)
+{
+    if (ch == 14) return 2484;
+    if (ch >= 1 && ch <= 13) return 2407 + ch * 5;
+    if (ch >= 32 && ch <= 177) return 5000 + ch * 5;
+    return 0;
+}
+
+static void set_channel(VwifiMt76State *s, uint8_t ch, uint8_t bw, uint8_t ext)
+{
+    uint16_t f = chan_to_freq(ch);
+
+    if (!f) {
+        return;
+    }
+    s->chan = ch;
+    s->bw = bw;
+    s->ext_chan = ext;
+    s->freq = f;
+    s->chan_flags = (f < 3000 ? VWIFI_CHAN_FLAG_2GHZ : VWIFI_CHAN_FLAG_5GHZ)
+                    | VWIFI_CHAN_FLAG_HT20;
+    TRACE(s, "channel %u (%u MHz) bw %u", ch, f, bw);
+    medium_announce(s);
+}
+
+/* ------------------------------------------------------------------ */
+/*  MCU                                                                */
+/* ------------------------------------------------------------------ */
+static void mcu_respond(VwifiMt76State *s, uint8_t seq, const uint8_t *pl,
+                        size_t pl_len)
+{
+    size_t len = 4 + pl_len + 4;
+    uint8_t *m = g_malloc0(len);
+    /* As the real firmware answers (seen in a trace): TYPE 1, D_PORT
+     * CPU_RX, QSEL 1, EVT_CMD_DONE, the command's sequence, the length. */
+    uint32_t fce = 0x4a000000u | ((uint32_t)(seq & 0xf) << 16) | (uint32_t)pl_len;
+
+    stl_le_p(m, fce);
+    if (pl_len) {
+        memcpy(m + 4, pl, pl_len);
+    }
+    stl_le_p(m + 4 + pl_len, fce);
+    q_push(s, &s->respq, s->ep_resp_in, m, len);
+}
+
+static void mcu_command(VwifiMt76State *s, uint32_t info, const uint8_t *p,
+                        size_t n)
+{
+    unsigned cmd = MCU_CMD(info), seq = MCU_SEQ(info);
+    uint8_t ack[8] = { 0 };
+
+    s->cmds++;
+    switch (cmd) {
+    case CMD_SWITCH_CHANNEL_OP:
+        if (n >= 8) {
+            set_channel(s, p[0], p[2], p[6]);
+        }
+        break;
+    case CMD_RANDOM_WRITE:
+        for (size_t i = 0; i + 8 <= n; i += 8) {
+            mac_wr(s, ldl_le_p(p + i) & 0xffffff, ldl_le_p(p + i + 4));
+        }
+        break;
+    case CMD_BURST_WRITE:
+        if (n >= 4) {
+            uint32_t a = ldl_le_p(p) & 0xffffff;
+            for (size_t i = 4; i + 4 <= n; i += 4, a += 4) {
+                mac_wr(s, a, ldl_le_p(p + i));
+            }
+        }
+        break;
+    case CMD_READ_MODIFY_WRITE:
+        /* [addr][mask][value] triples */
+        for (size_t i = 0; i + 12 <= n; i += 12) {
+            uint32_t a = ldl_le_p(p + i) & 0xffffff;
+            uint32_t mask = ldl_le_p(p + i + 4), val = ldl_le_p(p + i + 8);
+            mac_wr(s, a, (mac_rd(s, a) & ~mask) | (val & mask));
+        }
+        break;
+    case CMD_RANDOM_READ: {
+        uint8_t *r = g_malloc(n);
+        for (size_t i = 0; i + 8 <= n; i += 8) {
+            uint32_t a = ldl_le_p(p + i);
+            stl_le_p(r + i, a);
+            stl_le_p(r + i + 4, mac_rd(s, a & 0xffffff));
+        }
+        if (seq) {
+            mcu_respond(s, seq, r, n & ~7u);
+        }
+        g_free(r);
+        return;
+    }
+    default:
+        break;                                  /* calibration, power, ... */
+    }
+    if (seq) {
+        ack[0] = (uint8_t)cmd;
+        mcu_respond(s, seq, ack, sizeof(ack));
+    }
+}
+
+static void handle_cmd_out(VwifiMt76State *s, const uint8_t *d, size_t n)
+{
+    if (n < 4) {
+        return;
+    }
+    uint32_t info = ldl_le_p(d);
+    size_t len = MIN((size_t)MCU_LEN(info), n - 4);
+
+    if (MCU_CMD(info) == 0 && MCU_SEQ(info) == 0) {
+        /* A ROM patch or firmware chunk: the FCE registers told the
+         * chip where it goes. Nothing runs it here. */
+        return;
+    }
+    mcu_command(s, info, d + 4, len);
+}
+
+/* ------------------------------------------------------------------ */
+/*  TX: guest -> medium                                                */
+/* ------------------------------------------------------------------ */
+static unsigned hdrlen(const uint8_t *f, size_t n)
+{
+    if (n < 2) return 0;
+    unsigned type = (f[0] >> 2) & 3, sub = (f[0] >> 4) & 0xf;
+    bool order = f[1] & 0x80;
+
+    if (type == 1) {                            /* control */
+        switch (sub) {
+        case 0xc: case 0xd: return 10;          /* CTS, ACK */
+        default: return 16;
+        }
+    }
+    if (type == 0) return 24 + (order ? 4 : 0);
+    unsigned h = 24;
+    if ((f[1] & 3) == 3) h += 6;                /* 4-address */
+    if (sub & 8) h += 2;                        /* QoS */
+    if (order && (sub & 8)) h += 4;             /* HT control */
+    return h;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Crypto engine (CCMP)                                               */
+/* ------------------------------------------------------------------ */
+static void reg_bytes(VwifiMt76State *s, uint32_t a, uint8_t *out, size_t n)
+{
+    for (size_t i = 0; i < n; i += 4) {
+        stl_le_p(out + i, s->regs[(a + i) / 4]);
+    }
+}
+
+static unsigned wcid_cipher(VwifiMt76State *s, uint8_t wcid)
+{
+    uint32_t attr = s->regs[REG_WCID_ATTR(wcid) / 4];
+    return ((attr >> 1) & 7) | (((attr >> 10) & 1) << 3);
+}
+
+/*
+ * The frame a hardware-crypto driver hands over carries the Protected bit
+ * but neither the CCMP header nor the MIC. The chip takes the PN from the
+ * TXWI (when the driver set WIV and an IV: its sw_iv mode, used with
+ * management frame protection) or from the WCID's IV slot, which it
+ * advances; inserts the header; encrypts with the WCID's key; appends the
+ * MIC. A Protected frame without a hardware key, or with WIV and no IV, was
+ * encrypted by mac80211 already and is sent untouched.
+ */
+static int tx_encrypt(VwifiMt76State *s, uint8_t *f, int len, int cap,
+                      uint8_t wcid, bool wiv, uint32_t iv, uint32_t eiv)
+{
+    unsigned hl = hdrlen(f, len);
+    uint8_t key[16], ccmp[8];
+
+    if (!(f[1] & 0x40) || wcid == 0xff || wcid_cipher(s, wcid) != CIPHER_CCMP ||
+        (wiv && iv == 0) || len + 16 > cap) {
+        return len;
+    }
+    if (wiv) {
+        stl_le_p(ccmp, iv);
+        stl_le_p(ccmp + 4, eiv);
+    } else {
+        uint32_t w0 = s->regs[REG_WCID_IV(wcid) / 4];
+        uint32_t w1 = s->regs[(REG_WCID_IV(wcid) + 4) / 4];
+        uint64_t pn = (((uint64_t)w1 << 16) | (w0 & 0xffff)) + 1;
+        w0 = (w0 & 0xffff0000u) | (uint32_t)(pn & 0xffff) | 0x20000000u;
+        w1 = (uint32_t)(pn >> 16);
+        s->regs[REG_WCID_IV(wcid) / 4] = w0;
+        s->regs[(REG_WCID_IV(wcid) + 4) / 4] = w1;
+        stl_le_p(ccmp, w0 & 0xff00ffffu);       /* byte 2 reserved */
+        stl_le_p(ccmp + 4, w1);
+    }
+    memmove(f + hl + 8, f + hl, len - hl);
+    memcpy(f + hl, ccmp, 8);
+    len += 8;
+    reg_bytes(s, REG_WCID_KEY(wcid), key, 16);
+    if (vwifi_ccmp_encrypt(key, f, &len, cap) < 0) {
+        return -1;
+    }
+    s->tx_encrypted++;
+    return len;
+}
+
+/*
+ * Decrypt a received data frame in place when the key is in the tables:
+ * pairwise frames with the transmitter's WCID key, group frames with the
+ * shared key of its BSS. On success the frame keeps its CCMP header (the
+ * driver reads the PN from it and strips it: PN_LEN) and loses the MIC.
+ * Anything else goes up still encrypted, for mac80211 to deal with.
+ */
+static int rx_decrypt(VwifiMt76State *s, uint8_t *f, int n, uint8_t wcid,
+                      uint32_t *rxinfo)
+{
+    unsigned hl = hdrlen(f, n), keyidx;
+    uint8_t key[16];
+
+    if (((f[0] >> 2) & 3) != 2 || !(f[1] & 0x40) ||
+        n < (int)hl + 8 + 8 || !(f[hl + 3] & 0x20)) {
+        return n;
+    }
+    keyidx = f[hl + 3] >> 6;
+    if (!(f[4] & 1)) {
+        if (wcid == 0xff || wcid_cipher(s, wcid) != CIPHER_CCMP) {
+            return n;
+        }
+        reg_bytes(s, REG_WCID_KEY(wcid), key, 16);
+    } else {
+        uint32_t attr = wcid == 0xff ? 0 : s->regs[REG_WCID_ATTR(wcid) / 4];
+        unsigned bss = ((attr >> 4) & 7) | (((attr >> 11) & 1) << 3);
+        unsigned sh = 4 * (keyidx + 4 * (bss & 1));
+        if (((s->regs[REG_SKEY_MODE(bss) / 4] >> sh) & 0xf) != CIPHER_CCMP) {
+            return n;
+        }
+        reg_bytes(s, REG_SKEY(bss, keyidx), key, 16);
+    }
+    if (vwifi_ccmp_decrypt(key, f, n) < 0) {
+        s->rx_mic_fail++;
+        return n;               /* let mac80211 try, and count the failure */
+    }
+    s->rx_decrypted++;
+    *rxinfo |= RXINFO_DECRYPT | RXINFO_PN_LEN(2);
+    return n - 8;
+}
+
+static void handle_tx_out(VwifiMt76State *s, const uint8_t *d, size_t n)
+{
+    if (n < 4 + 20) {
+        return;
+    }
+    uint32_t info = ldl_le_p(d);
+    const uint8_t *txwi = d + 4;
+    uint16_t rate = lduw_le_p(txwi + 2);
+    uint8_t ack_ctl = txwi[4], wcid = txwi[5];
+    uint16_t mpdu = lduw_le_p(txwi + 6) & 0xfff;
+    uint8_t pktid = txwi[19];
+    const uint8_t *f = txwi + 20;
+    size_t avail = MIN((size_t)(info & 0xffff), n - 4);
+
+    if (avail < 20) {
+        return;
+    }
+    avail -= 20;
+
+    /* Undo the driver's 2-byte pad after a header that isn't a multiple
+     * of 4 (mt76_insert_hdr_pad). */
+    uint8_t frame[VWIFI_MAX_FRAME_SIZE + 16];
+    unsigned hl = hdrlen(f, avail);
+    size_t pad = (hl & 3) ? 2 : 0;
+    int flen;
+    if (mpdu == 0 || hl == 0 || mpdu > VWIFI_MAX_FRAME_SIZE - 16 ||
+        hl + pad > avail ||
+        mpdu + pad > avail) {
+        TRACE(s, "tx: malformed (mpdu %u avail %zu)", mpdu, avail);
+        return;
+    }
+    memcpy(frame, f, hl);
+    memcpy(frame + hl, f + hl + pad, mpdu - hl);
+    flen = tx_encrypt(s, frame, mpdu, sizeof(frame), wcid,
+                      (info & TXINFO_WIV) != 0, ldl_le_p(txwi + 8),
+                      ldl_le_p(txwi + 12));
+    if (flen < 0) {
+        return;
+    }
+
+    if (s->freq && (s->regs[REG_MAC_SYS_CTRL / 4] & MAC_SYS_ENABLE_TX)) {
+        struct vwifi_frame_hdr h;
+        medium_hdr(s, &h, flen, rate_to_code(rate));
+        medium_write(s, &h, frame, flen);
+        s->tx_frames++;
+    }
+
+    /* Status: delivered on the first try. */
+    if (pktid) {
+        bool acked = (ack_ctl & 1) != 0;
+        uint32_t stat = 1u /* valid */ | BIT(5) /* success */ |
+                        (acked ? BIT(7) : 0) | ((uint32_t)wcid << 8) |
+                        ((uint32_t)rate << 16);
+        txs_push(s, stat, (uint32_t)pktid << 8);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/*  RX: medium -> guest                                                */
+/* ------------------------------------------------------------------ */
+static bool addr_is_mine(VwifiMt76State *s, const uint8_t *a)
+{
+    uint8_t own[6];
+    uint32_t dw0 = s->regs[REG_MAC_ADDR_DW0 / 4], dw1 = s->regs[REG_MAC_ADDR_DW1 / 4];
+    uint32_t b1 = s->regs[REG_MAC_BSSID_DW1 / 4];
+
+    own[0] = dw0; own[1] = dw0 >> 8; own[2] = dw0 >> 16; own[3] = dw0 >> 24;
+    own[4] = dw1; own[5] = dw1 >> 8;
+    if (!memcmp(a, own, 6)) {
+        return true;
+    }
+    /* Multi-BSS: with MBSS_MODE set, the chip also answers to the own
+     * address with the BSS index in bits 2-4 of byte MBSS_IDX_BYTE (0 by
+     * default, local bit set) -- measured on the real card. */
+    if ((b1 >> 16) & 3) {
+        unsigned ib = (b1 >> 24) & 7;
+        uint8_t mask = ib ? 0x07 : 0x1e;
+        if (ib > 5) ib = 0;
+        for (int i = 0; i < 6; i++) {
+            uint8_t m = (i == (int)ib) ? (uint8_t)~mask : 0xff;
+            if ((a[i] & m) != (own[i] & m)) {
+                goto apc;
+            }
+        }
+        return true;
+    }
+apc:
+    /* Station vifs: the APC BSSID table (enable = bit 16 of the high word). */
+    for (int n = 0; n < 8; n++) {
+        uint32_t l = s->regs[REG_MAC_APC_BSSID_L(n) / 4];
+        uint32_t h = s->regs[(REG_MAC_APC_BSSID_L(n) + 4) / 4];
+        if (!(h & BIT(16))) continue;
+        uint8_t b[6] = { l, l >> 8, l >> 16, l >> 24, h, h >> 8 };
+        if (!memcmp(a, b, 6)) return true;
+    }
+    return false;
+}
+
+static uint8_t wcid_lookup(VwifiMt76State *s, const uint8_t *a)
+{
+    for (int i = 0; i < 256; i++) {
+        uint32_t l = s->regs[(REG_WCID_ADDR_BASE + i * 8) / 4];
+        uint32_t h = s->regs[(REG_WCID_ADDR_BASE + i * 8 + 4) / 4];
+        uint8_t b[6] = { l, l >> 8, l >> 16, l >> 24, h, h >> 8 };
+        if (!memcmp(a, b, 6) && (l | (h & 0xffff))) {
+            return (uint8_t)i;
+        }
+    }
+    return 0xff;
+}
+
+static bool rx_filter_pass(VwifiMt76State *s, const uint8_t *f, size_t n)
+{
+    uint32_t flt = s->regs[REG_RX_FILTR_CFG / 4];
+    unsigned type = (f[0] >> 2) & 3, sub = (f[0] >> 4) & 0xf;
+
+    if (!(flt & RXF_PROMISC) && n >= 10 && !(f[4] & 1) && !addr_is_mine(s, f + 4)) {
+        return false;                           /* unicast, not to me */
+    }
+    if (type == 1) {
+        switch (sub) {
+        case 0xd: return !(flt & RXF_ACK);
+        case 0xc: return !(flt & RXF_CTS);
+        case 0xb: return !(flt & RXF_RTS);
+        case 0xa: return !(flt & RXF_PSPOLL);
+        case 0x9: return !(flt & RXF_BA);
+        case 0x8: return !(flt & RXF_BAR);
+        default:  return !(flt & RXF_CTRL_RSV);
+        }
+    }
+    if (n >= 10 && (f[4] & 1)) {
+        bool bc = !memcmp(f + 4, "\xff\xff\xff\xff\xff\xff", 6);
+        if (bc && (flt & RXF_BCAST)) return false;
+        if (!bc && (flt & RXF_MCAST)) return false;
+    }
+    return true;
+}
+
+static void rx_deliver(VwifiMt76State *s, const struct vwifi_frame_hdr *h,
+                       const uint8_t *frame, uint16_t n)
+{
+    uint8_t f[VWIFI_MAX_FRAME_SIZE];
+
+    if (!(s->regs[REG_MAC_SYS_CTRL / 4] & MAC_SYS_ENABLE_RX) || n < 10) {
+        return;
+    }
+    if (n > sizeof(f)) {
+        return;
+    }
+    memcpy(f, frame, n);
+    if (!rx_filter_pass(s, f, n)) {
+        s->rx_filtered++;
+        return;
+    }
+    uint8_t wcid = n >= 16 ? wcid_lookup(s, f + 10) : 0xff;
+    uint32_t rxinfo = RXINFO_RSSI;
+    n = (uint16_t)rx_decrypt(s, f, n, wcid, &rxinfo);
+
+    size_t body = 32 + n;
+    size_t padded = (body + 3) & ~3u;
+    size_t len = 4 + padded + 4;
+    uint8_t *m = g_malloc0(len);
+    uint8_t *rxwi = m + 4;
+    unsigned type = (f[0] >> 2) & 3, sub = (f[0] >> 4) & 0xf;
+    bool group = f[4] & 1;
+
+    if (!group) rxinfo |= RXINFO_UNICAST;
+    else if (!memcmp(f + 4, "\xff\xff\xff\xff\xff\xff", 6)) rxinfo |= RXINFO_BROADCAST;
+    else rxinfo |= RXINFO_MULTICAST;
+    if (type == 2) {
+        rxinfo |= RXINFO_DATA;
+        if (sub & 4) rxinfo |= RXINFO_NULL;
+    } else if (type == 0 && sub == 8) {
+        rxinfo |= RXINFO_BEACON;
+    } else if (type == 0 && sub == 5) {
+        rxinfo |= RXINFO_PROBE_RESP;
+    }
+
+    stl_le_p(m, (uint32_t)padded);              /* DMA header: length */
+    stl_le_p(rxwi, rxinfo);
+    stl_le_p(rxwi + 4, wcid | ((uint32_t)n << 16));
+    stw_le_p(rxwi + 8, n >= 24 ? lduw_le_p(f + 22) : 0);   /* tid/sn */
+    stw_le_p(rxwi + 10, code_to_rate(h->rate_code));
+    rxwi[12] = rxwi[13] = (uint8_t)h->rssi;
+    rxwi[14] = rxwi[15] = 0;
+    memcpy(rxwi + 32, f, n);
+    q_push(s, &s->rxq, s->ep_rx_in, m, len);
+    s->rx_frames++;
+}
+
+static void medium_process(VwifiMt76State *s, const uint8_t *msg, uint32_t len)
+{
+    struct vwifi_frame_hdr h;
+    uint32_t hs;
+
+    if (len < VWIFI_HDR_SIZE_V1) return;
+    memset(&h, 0, sizeof(h));
+    memcpy(&h, msg, MIN(len, (uint32_t)VWIFI_HDR_SIZE));
+    if (h.magic != VWIFI_MAGIC) return;
+    hs = h.version >= 2 && len >= VWIFI_HDR_SIZE ? VWIFI_HDR_SIZE : VWIFI_HDR_SIZE_V1;
+    if (h.frame_len == 0 || hs + h.frame_len > len) return;
+    if (!memcmp(h.tx_mac, s->mac, 6)) return;
+    if (s->freq && h.channel_freq && h.channel_freq != s->freq) return;
+    rx_deliver(s, &h, msg + hs, h.frame_len);
+}
+
+static int chr_can_read(void *opaque)
+{
+    VwifiMt76State *s = opaque;
+    return (int)(MRX_SIZE - s->mrx_used);
+}
+
+static void chr_read(void *opaque, const uint8_t *buf, int size)
+{
+    VwifiMt76State *s = opaque;
+
+    size = MIN(size, (int)(MRX_SIZE - s->mrx_used));
+    memcpy(s->mrx + s->mrx_used, buf, size);
+    s->mrx_used += size;
+    while (s->mrx_used >= 4) {
+        uint32_t l = ldl_be_p(s->mrx);
+        if (l > VWIFI_MAX_MSG_SIZE) {
+            s->mrx_used = 0;
+            break;
+        }
+        if (s->mrx_used < 4 + l) break;
+        medium_process(s, s->mrx + 4, l);
+        memmove(s->mrx, s->mrx + 4 + l, s->mrx_used - 4 - l);
+        s->mrx_used -= 4 + l;
+    }
+    qemu_chr_fe_accept_input(&s->chr);
+}
+
+static void chr_event(void *opaque, QEMUChrEvent ev)
+{
+    VwifiMt76State *s = opaque;
+
+    switch (ev) {
+    case CHR_EVENT_OPENED:
+        s->medium_connected = true;
+        s->mrx_used = 0;
+        medium_hello(s);
+        medium_announce(s);
+        qemu_log_mask(LOG_GUEST_ERROR, "vwifi-mt76: medium connected\n");
+        break;
+    case CHR_EVENT_CLOSED:
+        s->medium_connected = false;
+        s->mrx_used = 0;
+        qemu_log_mask(LOG_GUEST_ERROR, "vwifi-mt76: medium disconnected\n");
+        break;
+    default:
+        break;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/*  USB                                                                */
+/* ------------------------------------------------------------------ */
+#define VendorOut   ((USB_DIR_OUT | USB_TYPE_VENDOR | USB_RECIP_DEVICE) << 8)
+#define VendorIn    ((USB_DIR_IN  | USB_TYPE_VENDOR | USB_RECIP_DEVICE) << 8)
+#define ClassOut    ((USB_DIR_OUT | USB_TYPE_CLASS  | USB_RECIP_DEVICE) << 8)
+
+static void mt76_handle_reset(USBDevice *dev)
+{
+    VwifiMt76State *s = VWIFI_MT76(dev);
+
+    q_reset(&s->rxq);
+    q_reset(&s->respq);
+    regs_reset(s);
+    /* The EEPROM's MAC is ours. */
+    memcpy(s->eeprom, mt76_seed_eeprom, sizeof(s->eeprom));
+    memcpy(s->eeprom + 4, s->mac, 6);
+}
+
+static void mt76_handle_control(USBDevice *dev, USBPacket *p, int request,
+                                int value, int index, int length,
+                                uint8_t *data)
+{
+    VwifiMt76State *s = VWIFI_MT76(dev);
+    uint32_t addr = ((uint32_t)value << 16) | (uint32_t)index;
+
+    int ret = usb_desc_handle_control(dev, p, request, value, index, length, data);
+    if (ret >= 0) {
+        return;
+    }
+
+    switch (request) {
+    case VendorOut | 0x01:                      /* DEV_MODE */
+        if (value == 1) {                       /* MCU reset */
+            s->fw_running = false;
+            s->regs[REG_MCU_COM_REG0 / 4] = 0;
+        } else if (value == 0x12) {             /* start firmware */
+            s->fw_running = true;
+            s->regs[REG_MCU_COM_REG0 / 4] |= 1;
+        }
+        TRACE(s, "dev_mode %#x", value);
+        return;
+    case ClassOut | 0x01:                       /* ROM patch enable / WMT reset */
+        s->regs[REG_MCU_CLOCK_CTL / 4] |= 1;    /* patch applied */
+        return;
+    case VendorOut | 0x02:                      /* WRITE: 16 bits */
+    case VendorOut | 0x42:                      /* WRITE_FCE */
+        mac_wr16(s, (uint32_t)index, (uint16_t)value);
+        return;
+    case VendorOut | 0x04:                      /* POWER_ON */
+    case VendorOut | 0x91:                      /* FEATURE_SET */
+        return;
+    case VendorOut | 0x06:                      /* MULTI_WRITE */
+    case VendorOut | 0x66:                      /* WRITE_EXT */
+        for (int i = 0; i + 4 <= length; i += 4) {
+            mac_wr(s, addr + i, ldl_le_p(data + i));
+        }
+        return;
+    case VendorOut | 0x46:                      /* WRITE_CFG */
+        for (int i = 0; i + 4 <= length; i += 4) {
+            uint32_t a = (addr + i) & (CFG_SPACE - 4);
+            s->cfg[a / 4] = ldl_le_p(data + i);
+        }
+        return;
+    case VendorIn | 0x07:                       /* MULTI_READ */
+    case VendorIn | 0x63:                       /* READ_EXT */
+        for (int i = 0; i + 4 <= length; i += 4) {
+            stl_le_p(data + i, mac_rd(s, addr + i));
+        }
+        p->actual_length = length & ~3;
+        return;
+    case VendorIn | 0x47:                       /* READ_CFG */
+        for (int i = 0; i + 4 <= length; i += 4) {
+            uint32_t a = (addr + i) & (CFG_SPACE - 4);
+            stl_le_p(data + i, s->cfg[a / 4]);
+        }
+        p->actual_length = length & ~3;
+        return;
+    case VendorIn | 0x09:                       /* READ_EEPROM */
+        for (int i = 0; i < length; i++) {
+            uint32_t a = (uint32_t)index + i;
+            data[i] = a < sizeof(s->eeprom) ? s->eeprom[a] : 0xff;
+        }
+        p->actual_length = length;
+        return;
+    case InterfaceRequest | USB_REQ_GET_STATUS:
+    case EndpointRequest | USB_REQ_GET_STATUS:
+        data[0] = data[1] = 0;
+        p->actual_length = 2;
+        return;
+    case EndpointOutRequest | USB_REQ_CLEAR_FEATURE:
+    case InterfaceOutRequest | USB_REQ_SET_INTERFACE:
+        return;
+    }
+    TRACE(s, "unhandled control request %#06x value %#x index %#x len %d",
+          request, value, index, length);
+    p->status = USB_RET_STALL;
+}
+
+static void mt76_handle_data(USBDevice *dev, USBPacket *p)
+{
+    VwifiMt76State *s = VWIFI_MT76(dev);
+
+    if (p->pid == USB_TOKEN_IN) {
+        switch (p->ep->nr) {
+        case EP_RX:   q_pop(&s->rxq, p);   return;
+        case EP_RESP: q_pop(&s->respq, p); return;
+        }
+    } else if (p->pid == USB_TOKEN_OUT) {
+        size_t n = p->iov.size;
+        g_autofree uint8_t *d = g_malloc(MAX(n, 1));
+        usb_packet_copy(p, d, n);
+        switch (p->ep->nr) {
+        case EP_CMD:
+            handle_cmd_out(s, d, n);
+            return;
+        case 4: case 5: case 6: case 7: case 9:
+            handle_tx_out(s, d, n);
+            return;
+        }
+    }
+    p->status = USB_RET_STALL;
+}
+
+static void parse_mac(VwifiMt76State *s)
+{
+    unsigned int m[6];
+
+    if (s->macaddr && sscanf(s->macaddr, "%x:%x:%x:%x:%x:%x",
+                             &m[0], &m[1], &m[2], &m[3], &m[4], &m[5]) == 6) {
+        for (int i = 0; i < 6; i++) s->mac[i] = (uint8_t)m[i];
+        return;
+    }
+    /* MediaTek-style default: the real card's OUI, random tail. */
+    uint32_t r = g_random_int();
+    s->mac[0] = 0x00; s->mac[1] = 0x0c; s->mac[2] = 0x43;
+    s->mac[3] = r >> 16; s->mac[4] = r >> 8; s->mac[5] = r;
+}
+
+static void mt76_realize(USBDevice *dev, Error **errp)
+{
+    VwifiMt76State *s = VWIFI_MT76(dev);
+
+    usb_desc_create_serial(dev);
+    usb_desc_init(dev);
+    s->ep_rx_in = usb_ep_get(dev, USB_TOKEN_IN, EP_RX);
+    s->ep_resp_in = usb_ep_get(dev, USB_TOKEN_IN, EP_RESP);
+
+    s->regs = g_malloc0(MAC_SPACE);
+    s->cfg = g_malloc0(CFG_SPACE);
+    s->far_regs = g_hash_table_new(g_direct_hash, g_direct_equal);
+    s->mrx = g_malloc(MRX_SIZE);
+    parse_mac(s);
+    mt76_handle_reset(dev);
+
+    /* Counters, for qom-get. */
+    object_property_add_uint64_ptr(OBJECT(s), "stat-tx-frames", &s->tx_frames, OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(OBJECT(s), "stat-rx-frames", &s->rx_frames, OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(OBJECT(s), "stat-rx-filtered", &s->rx_filtered, OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(OBJECT(s), "stat-mcu-cmds", &s->cmds, OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(OBJECT(s), "stat-tx-encrypted", &s->tx_encrypted, OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(OBJECT(s), "stat-rx-decrypted", &s->rx_decrypted, OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(OBJECT(s), "stat-rx-mic-fail", &s->rx_mic_fail, OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(OBJECT(s), "stat-rx-dropped", &s->rxq.dropped, OBJ_PROP_FLAG_READ);
+
+    if (qemu_chr_fe_backend_connected(&s->chr)) {
+        qemu_chr_fe_set_handlers(&s->chr, chr_can_read, chr_read, chr_event,
+                                 NULL, s, NULL, true);
+    } else {
+        qemu_log_mask(LOG_GUEST_ERROR, "vwifi-mt76: no chardev, radio is deaf\n");
+    }
+    qemu_log_mask(LOG_GUEST_ERROR,
+                  "vwifi-mt76: MT7612U %02x:%02x:%02x:%02x:%02x:%02x node %s\n",
+                  s->mac[0], s->mac[1], s->mac[2], s->mac[3], s->mac[4], s->mac[5],
+                  s->node_id ? s->node_id : "(default)");
+}
+
+static void mt76_unrealize(USBDevice *dev)
+{
+    VwifiMt76State *s = VWIFI_MT76(dev);
+
+    qemu_chr_fe_deinit(&s->chr, false);
+    q_reset(&s->rxq);
+    q_reset(&s->respq);
+    g_free(s->regs);
+    g_free(s->cfg);
+    g_hash_table_destroy(s->far_regs);
+    g_free(s->mrx);
+}
+
+static const Property mt76_properties[] = {
+    DEFINE_PROP_CHR("chardev", VwifiMt76State, chr),
+    DEFINE_PROP_STRING("node_id", VwifiMt76State, node_id),
+    DEFINE_PROP_STRING("macaddr", VwifiMt76State, macaddr),
+    DEFINE_PROP_BOOL("trace", VwifiMt76State, trace, false),
+};
+
+static const VMStateDescription vmstate_mt76 = {
+    .name = TYPE_VWIFI_MT76,
+    .unmigratable = 1,
+};
+
+static void mt76_class_init(ObjectClass *klass, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+    USBDeviceClass *uc = USB_DEVICE_CLASS(klass);
+    (void)data;
+
+    uc->realize        = mt76_realize;
+    uc->unrealize      = mt76_unrealize;
+    uc->product_desc   = "MediaTek MT7612U (vwifi)";
+    uc->usb_desc       = &desc_mt76;
+    uc->handle_attach  = usb_desc_attach;   /* pick high-speed descriptors */
+    uc->handle_reset   = mt76_handle_reset;
+    uc->handle_control = mt76_handle_control;
+    uc->handle_data    = mt76_handle_data;
+    dc->desc           = "Emulated MT7612U USB Wi-Fi adapter on a vwifi medium";
+    dc->vmsd           = &vmstate_mt76;
+    device_class_set_props(dc, mt76_properties);
+    set_bit(DEVICE_CATEGORY_NETWORK, dc->categories);
+}
+
+static const TypeInfo mt76_info = {
+    .name          = TYPE_VWIFI_MT76,
+    .parent        = TYPE_USB_DEVICE,
+    .instance_size = sizeof(VwifiMt76State),
+    .class_init    = mt76_class_init,
+};
+
+static void mt76_register_types(void)
+{
+    type_register_static(&mt76_info);
+}
+
+type_init(mt76_register_types)
