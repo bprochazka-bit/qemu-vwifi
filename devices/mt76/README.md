@@ -2,7 +2,8 @@
 
 A QEMU USB device that looks like a real MT7612U (USB `0e8d:7612`) to the
 guest, so the **stock** drivers bind to it: Linux `mt76x2u` today, and
-MediaTek's Windows driver later. Frames go to and from a `vwifi-medium`
+MediaTek's Windows driver (`netr28ux.sys` 5.01.38, from the Microsoft
+Update Catalog). Frames go to and from a `vwifi-medium`
 hub, as with `vwifi-ath9k`.
 
 ```
@@ -26,13 +27,21 @@ them.
 | 3a. Hardware CCMP: WCID and shared-key tables, PN from WCID_IV or TXWI | done (WPA2-PSK tested) |
 | 3b. AP mode: beacons from 0xc000 at TBTT, group frames through the beacon engine | to do |
 | 3c. A-MPDU / block ack, TX status retries | to do; every frame counts as ACKed on the first try |
-| 4. Windows vendor driver | to do: trace the real card first |
+| 4. Windows vendor driver | done: binds, scans, open and WPA2 joins, DHCP, ping, HTTP |
 | 5. Nyxus NIC model option | to do |
 
 Tested with Debian 13 (kernel 6.12) against `vwifi-pseudoap`:
 - Open network: join in about 1 s, 20/20 pings, HTTP 200.
 - WPA2-PSK CCMP/CCMP: 50/50 pings at 0.9 ms. Device counters: 78 frames encrypted, 80 decrypted, 0 MIC failures.
 - Monitor mode: about 10 beacons/s heard. Injection: 100/100 injected frames reached the medium.
+
+Tested with Windows 10 22H2 and MediaTek 5.01.38 (install the driver with `pnputil /add-driver netr28ux.inf`):
+- The driver binds ("802.11ac Wireless LAN Card", no problem code) and scans both test APs.
+- Open: DHCP, 20/20 pings, HTTP 200.
+- WPA2-PSK CCMP: DHCP, ping at 0.7 ms, HTTP 200. Hardware CCMP: 146 frames encrypted, 133 decrypted.
+- 2-minute soak: link up throughout, 115/120 pings. The 5 losses fall in Windows' background
+  scan, when the radio is off-channel; the test pseudo-AP probably doesn't buffer frames for
+  power-saving stations.
 
 ## How it works
 
@@ -44,14 +53,23 @@ Tested with Debian 13 (kernel 6.12) against `vwifi-pseudoap`:
   - The seed leaves out counters and FIFOs, which the model implements:
     CH_IDLE/CH_BUSY, MIB, and the TX status FIFO.
 - **Firmware**: ROM patch and firmware chunks on EP 0x08 are swallowed.
+  - The FCE reports each chunk done in CFG 0x234 bits 31:30, which the Windows driver waits for.
   - `DEV_MODE 0x12` sets `MCU_COM_REG0` bit 0.
   - The class-type DEV_MODE sets `MCU_CLOCK_CTL` bit 0 ("patch applied").
-- **MCU commands** are acknowledged on EP 0x85 the way the firmware does
+- **MCU commands** with a sequence number are acknowledged the way the firmware does
   (`0x4a000000 | seq<<16 | len` framing).
+  - Answers go on the RX endpoint 0x84 until `FUN_SET Q_SELECT=1` moves them to 0x85.
+    Linux sends that first; Windows never does and reads its answers among the RX frames.
+  - The leading word's low 16 bits are the DMA length, so an answer parses like a frame.
+  - `DEV_MODE 0x12` also sets CFG 0x230 bit 0, the CFG view of "firmware running".
   - SWITCH_CHANNEL tunes the radio and announces the channel to the hub.
   - RANDOM_WRITE, BURST_WRITE and READ_MODIFY_WRITE update the registers.
   - RANDOM_READ answers.
+- **EEPROM**: Linux reads it with `READ_EEPROM`. Windows uses the eFuse block: a write to
+  EFUSE_CTRL 0x24 with KICK loads 16 bytes at AIN (bits 25:16) into 0x28-0x34
+  (little-endian), clears KICK and sets AOUT to the real card's block number.
 - **TX**: TXINFO + TXWI are parsed and the driver's 2-byte header pad is removed.
+  - EP 0x08 carries frames too (Windows sends probe requests there); TXINFO DPORT 0 marks them.
   - CCMP is applied when the WCID has a CCMP key.
   - The TXWI rate maps to the hub's rate code.
   - A TX status entry is pushed when the frame carried a packet id.
@@ -69,12 +87,18 @@ Tested with Debian 13 (kernel 6.12) against `vwifi-pseudoap`:
   including `abi/vwifi.h` and the shared `vwifi_ath9k_crypto.h`.
 - `tools/`:
   - `mt76trace.py`: decodes usbmon pcaps of a real card.
-  - `mkseed.py`: builds the seed header.
+  - `mkseed.py`: builds the seed header from several traces (Linux first, then Windows).
+  - `replaycheck.py`: replays a trace against a Python copy of the register model and lists
+    every read the emulator would answer differently. This is how the Windows gaps were found.
 - `test/`: the throwaway test harness used on Nyxus, all under `/tmp/mt7612u`.
   - `hub.sh`: hub plus an open pseudo-AP.
   - `vm.sh`: boots an overlay of a test guest with the build-tree QEMU.
   - `guestsetup.sh`: firmware and `iw`/`wpa_supplicant` into the guest.
   - `wpatest.sh`, `montest.py`, `qga.py` (guest agent exec), `stats.py`.
+  - Windows: `winvm.sh` boots an overlay of a Windows guest with the driver staged.
+    Also `winps.py` (PowerShell through the agent), `winjoin.sh` (join, DHCP, ping, HTTP)
+    and `winsoak.sh`.
+  - Disk overlays go in `/var/tmp/mt7612u`, not `/tmp`: on Nyxus /tmp is a RAM tmpfs.
 
 ## Reference
 

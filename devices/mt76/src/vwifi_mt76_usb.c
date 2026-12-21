@@ -74,6 +74,13 @@ OBJECT_DECLARE_SIMPLE_TYPE(VwifiMt76State, VWIFI_MT76)
 #define REG_WPDMA_GLO_CFG       0x0208
 #define   WPDMA_TX_BUSY         BIT(1)
 #define   WPDMA_RX_BUSY         BIT(3)
+#define REG_EFUSE_CTRL          0x0024
+#define   EFUSE_KICK            BIT(30)
+#define   EFUSE_AOUT            0x3f
+#define REG_EFUSE_DATA(n)       (0x0028 + (n) * 4)
+#define CFG_MCU_STATE           0x0230     /* CFG view of the MCU: bit 0 = running */
+#define CFG_FCE_DMA_LEN         0x0234     /* CFG space: Windows' firmware path */
+#define   FCE_DMA_DONE          0xc0000000u
 #define REG_FCE_DMA_ADDR        0x0230
 #define REG_FCE_DMA_LEN         0x0234
 #define REG_MCU_CLOCK_CTL       0x0708
@@ -190,6 +197,7 @@ struct VwifiMt76State {
 
     /* MCU */
     bool      fw_running;
+    bool      resp_on_rx;               /* answers on EP 0x84 until Q_SELECT */
     bool      fw_chunk_expected;
 
     /* toward the host */
@@ -382,6 +390,44 @@ static uint32_t mac_rd(VwifiMt76State *s, uint32_t a)
     return s->regs[a / 4];
 }
 
+/*
+ * eFuse read (the Windows driver's way to the EEPROM; Linux asks with
+ * READ_EEPROM): a write with KICK loads the 16-byte block at AIN (bits
+ * 25:16) into EFUSE_DATA0-3, little-endian, and clears KICK. AOUT (bits
+ * 5:0) names the physical block, 0x3f meaning none; the values are the real
+ * card's.
+ */
+static uint32_t efuse_kick(VwifiMt76State *s, uint32_t v)
+{
+    static const struct { uint16_t ain; uint8_t aout; } blocks[] = {
+        { 0x00, 0x14 }, { 0x20, 0x12 }, { 0x30, 0x11 }, { 0x40, 0x10 },
+        { 0x50, 0x1b }, { 0x60, 0x0f }, { 0x70, 0x19 }, { 0x80, 0x0e },
+        { 0x90, 0x17 }, { 0xa0, 0x0d }, { 0xb0, 0x0c }, { 0xd0, 0x10 },
+        { 0xf0, 0x16 },
+    };
+    uint32_t ain = (v >> 16) & 0x3f0;
+    uint8_t blk[16];
+    uint8_t aout = 0x3f;
+    bool blank = true;
+
+    for (int i = 0; i < 16; i++) {
+        blk[i] = ain + i < sizeof(s->eeprom) ? s->eeprom[ain + i] : 0xff;
+        blank &= blk[i] == 0xff;
+    }
+    for (size_t i = 0; i < ARRAY_SIZE(blocks); i++) {
+        if (blocks[i].ain == ain) {
+            aout = blocks[i].aout;
+        }
+    }
+    if (aout == 0x3f && !blank) {
+        aout = 0x10;
+    }
+    for (int i = 0; i < 4; i++) {
+        s->regs[REG_EFUSE_DATA(i) / 4] = ldl_le_p(blk + 4 * i);
+    }
+    return (v & ~(EFUSE_KICK | EFUSE_AOUT)) | aout;
+}
+
 static void mac_wr(VwifiMt76State *s, uint32_t a, uint32_t v)
 {
     a &= ~3u;
@@ -392,6 +438,11 @@ static void mac_wr(VwifiMt76State *s, uint32_t a, uint32_t v)
     switch (a) {
     case 0x2610: v &= ~BIT(25); break;          /* self-clearing triggers */
     case 0x2934: v &= ~BIT(8);  break;
+    case REG_EFUSE_CTRL:
+        if (v & EFUSE_KICK) {
+            v = efuse_kick(s, v);
+        }
+        break;
     }
     s->regs[a / 4] = v;
 }
@@ -422,7 +473,9 @@ static void regs_reset(VwifiMt76State *s)
     /* Cold chip: no ROM patch, no firmware. */
     s->regs[REG_MCU_CLOCK_CTL / 4] &= ~1u;
     s->regs[REG_MCU_COM_REG0 / 4] = 0;
+    s->cfg[CFG_MCU_STATE / 4] &= ~1u;
     s->fw_running = false;
+    s->resp_on_rx = true;
     s->txs_head = s->txs_tail = 0;
     s->ch_last_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 }
@@ -589,7 +642,15 @@ static void mcu_respond(VwifiMt76State *s, uint8_t seq, const uint8_t *pl,
         memcpy(m + 4, pl, pl_len);
     }
     stl_le_p(m + 4 + pl_len, fce);
-    q_push(s, &s->respq, s->ep_resp_in, m, len);
+    /* The firmware answers on the RX endpoint (the Windows driver reads
+     * them there) until FUN_SET Q_SELECT moves them to EP 0x85 (Linux).
+     * The low 16 bits of the leading word are the DMA length, so the
+     * answer parses like a received frame. */
+    if (s->resp_on_rx) {
+        q_push(s, &s->rxq, s->ep_rx_in, m, len);
+    } else {
+        q_push(s, &s->respq, s->ep_resp_in, m, len);
+    }
 }
 
 static void mcu_command(VwifiMt76State *s, uint32_t info, const uint8_t *p,
@@ -600,6 +661,11 @@ static void mcu_command(VwifiMt76State *s, uint32_t info, const uint8_t *p,
 
     s->cmds++;
     switch (cmd) {
+    case CMD_FUN_SET_OP:
+        if (n >= 8 && ldl_le_p(p) == 1) {           /* Q_SELECT */
+            s->resp_on_rx = ldl_le_p(p + 4) == 0;
+        }
+        break;
     case CMD_SWITCH_CHANNEL_OP:
         if (n >= 8) {
             set_channel(s, p[0], p[2], p[6]);
@@ -648,6 +714,10 @@ static void mcu_command(VwifiMt76State *s, uint32_t info, const uint8_t *p,
     }
 }
 
+static void handle_tx_out(VwifiMt76State *s, const uint8_t *d, size_t n);
+
+/* EP 0x08 carries MCU traffic (DPORT CPU_TX: commands, firmware) and, from
+ * the Windows driver, 802.11 frames too (DPORT WLAN: probe requests, ...). */
 static void handle_cmd_out(VwifiMt76State *s, const uint8_t *d, size_t n)
 {
     if (n < 4) {
@@ -656,9 +726,15 @@ static void handle_cmd_out(VwifiMt76State *s, const uint8_t *d, size_t n)
     uint32_t info = ldl_le_p(d);
     size_t len = MIN((size_t)MCU_LEN(info), n - 4);
 
+    if (MCU_PORT(info) == 0) {
+        handle_tx_out(s, d, n);
+        return;
+    }
     if (MCU_CMD(info) == 0 && MCU_SEQ(info) == 0) {
         /* A ROM patch or firmware chunk: the FCE registers told the
-         * chip where it goes. Nothing runs it here. */
+         * chip where it goes. Nothing runs it here, but the FCE reports
+         * the DMA done (the Windows driver waits for it in CFG 0x234). */
+        s->cfg[CFG_FCE_DMA_LEN / 4] |= FCE_DMA_DONE;
         return;
     }
     mcu_command(s, info, d + 4, len);
@@ -967,6 +1043,7 @@ static void rx_deliver(VwifiMt76State *s, const struct vwifi_frame_hdr *h,
     }
 
     stl_le_p(m, (uint32_t)padded);              /* DMA header: length */
+    stl_le_p(m + 4 + padded, (uint32_t)padded); /* FCE trailer: WLAN port */
     stl_le_p(rxwi, rxinfo);
     stl_le_p(rxwi + 4, wcid | ((uint32_t)n << 16));
     stw_le_p(rxwi + 8, n >= 24 ? lduw_le_p(f + 22) : 0);   /* tid/sn */
@@ -1079,9 +1156,12 @@ static void mt76_handle_control(USBDevice *dev, USBPacket *p, int request,
         if (value == 1) {                       /* MCU reset */
             s->fw_running = false;
             s->regs[REG_MCU_COM_REG0 / 4] = 0;
+            s->cfg[CFG_MCU_STATE / 4] &= ~1u;
+            s->resp_on_rx = true;
         } else if (value == 0x12) {             /* start firmware */
             s->fw_running = true;
             s->regs[REG_MCU_COM_REG0 / 4] |= 1;
+            s->cfg[CFG_MCU_STATE / 4] |= 1;
         }
         TRACE(s, "dev_mode %#x", value);
         return;

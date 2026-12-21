@@ -2,8 +2,10 @@
 """Run a shell command in the guest through a QEMU guest-agent socket.
 usage: qga.py SOCK 'command' [timeout] [< stdin-data]   (prints stdout+stderr, exits with its code)"""
 import base64, json, socket, sys, time
-sock, cmd = sys.argv[1], sys.argv[2]
-tmo = float(sys.argv[3]) if len(sys.argv) > 3 else 60
+use_in = "--in" in sys.argv
+argv = [a for a in sys.argv[1:] if a != "--in"]
+sock, cmd = argv[0], argv[1]
+tmo = float(argv[2]) if len(argv) > 2 else 60
 s = socket.socket(socket.AF_UNIX); s.connect(sock); f = s.makefile("rwb")
 def call(ex, args=None):
     f.write(json.dumps({"execute": ex, **({"arguments": args} if args else {})}).encode() + b"\n"); f.flush()
@@ -14,7 +16,7 @@ sid = int(time.time()) & 0xffff
 f.write(json.dumps({"execute": "guest-sync", "arguments": {"id": sid}}).encode() + b"\n"); f.flush()
 while json.loads(f.readline()).get("return") != sid: pass
 args = {"path": "/bin/sh", "arg": ["-c", cmd], "capture-output": True}
-if not sys.stdin.isatty():
+if use_in:
     data = sys.stdin.buffer.read()
     if data: args["input-data"] = base64.b64encode(data).decode()
 r = call("guest-exec", args)
