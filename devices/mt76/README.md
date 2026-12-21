@@ -25,8 +25,8 @@ them.
 | 1. Enumeration, registers, EEPROM, ROM patch and firmware handshake: `mt76x2u` probes | done |
 | 2. Data path to the hub: scan, open join, DHCP, ping, HTTP; monitor mode and injection | done |
 | 3a. Hardware CCMP: WCID and shared-key tables, PN from WCID_IV or TXWI | done (WPA2-PSK tested) |
-| 3b. AP mode: beacons from 0xc000 at TBTT, group frames through the beacon engine | to do |
-| 3c. A-MPDU / block ack, TX status retries | to do; every frame counts as ACKed on the first try |
+| 3b. AP mode: beacons from 0xc000 at TBTT, group frames through the beacon engine | done (hostapd WPA2, Windows client) |
+| 3c. A-MPDU / block ack, TX status retries | not modelled: each MPDU goes to the medium on its own (BA sessions are software and work), and every frame counts as ACKed on the first try |
 | 4. Windows vendor driver | done: binds, scans, open and WPA2 joins, DHCP, ping, HTTP |
 | 5. Nyxus NIC model option | to do |
 
@@ -34,6 +34,10 @@ Tested with Debian 13 (kernel 6.12) against `vwifi-pseudoap`:
 - Open network: join in about 1 s, 20/20 pings, HTTP 200.
 - WPA2-PSK CCMP/CCMP: 50/50 pings at 0.9 ms. Device counters: 78 frames encrypted, 80 decrypted, 0 MIC failures.
 - Monitor mode: about 10 beacons/s heard. Injection: 100/100 injected frames reached the medium.
+
+AP mode: hostapd (WPA2-PSK, channel 1) on the Debian guest's emulated card. The Windows guest,
+also on an emulated card, joins it with CCMP, 20/20 pings. Beacons go out at the configured
+interval (about 10/s at 100 TU).
 
 Tested with Windows 10 22H2 and MediaTek 5.01.38 (install the driver with `pnputil /add-driver netr28ux.inf`):
 - The driver binds ("802.11ac Wireless LAN Card", no problem code) and scans both test APs.
@@ -78,6 +82,14 @@ Tested with Windows 10 22H2 and MediaTek 5.01.38 (install the driver with `pnput
   - Data frames are decrypted with the WCID or shared key.
   - The CCMP header is kept and PN_LEN is reported; the driver strips it.
   - The frame is then wrapped as DMA header + RXWI + frame + FCE trailer.
+- **Beacon engine**: a virtual-clock timer fires at each TBTT (BEACON_TIME_CFG interval in
+  1/16 TU, TIMER_EN and TBTT_EN).
+  - With BEACON_TX set, it sends each slot that BCN_BYPASS_MASK leaves live (slot i ↔ bit 7−i).
+    A slot sits at 0xc000 + 64 × BCN_OFFSET byte i and holds TXWI + frame.
+  - TBTT_TIMER (0x1124) gives the time to the next TBTT, in 32 µs units, for the driver's
+    pre-TBTT refill. TSF_TIMER_DW0/1 is the virtual clock in µs.
+  - Following the TXWI, frames get a hardware sequence number (ACK_CTL NSEQ) and the TSF
+    in their timestamp (FLAGS TS).
 - **Counters** can be read with `qom-get` (`stat-*` properties; `test/stats.py`).
 
 ## Layout

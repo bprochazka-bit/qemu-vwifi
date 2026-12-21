@@ -93,7 +93,20 @@ OBJECT_DECLARE_SIMPLE_TYPE(VwifiMt76State, VWIFI_MT76)
 #define REG_MAC_ADDR_DW1        0x100c
 #define REG_MAC_BSSID_DW0       0x1010
 #define REG_MAC_BSSID_DW1       0x1014
+#define REG_BCN_OFFSET(n)       (0x041c + (n) * 4)
+#define REG_BCN_BYPASS_MASK     0x108c
 #define REG_BEACON_TIME_CFG     0x1114
+#define   BTC_INTVAL            0xffff     /* 1/16 TU */
+#define   BTC_TIMER_EN          BIT(16)
+#define   BTC_TBTT_EN           BIT(19)
+#define   BTC_BEACON_TX         BIT(20)
+#define REG_TSF_TIMER_DW0       0x111c
+#define REG_TSF_TIMER_DW1       0x1120
+#define REG_TBTT_TIMER          0x1124     /* time to TBTT, 32 us units */
+#define REG_BEACON_BASE         0xc000
+#define BCN_SLOTS               8
+#define TXWI_FLAGS_TS           BIT(3)
+#define TXWI_ACK_NSEQ           BIT(1)
 #define REG_CH_IDLE             0x1130
 #define REG_CH_BUSY             0x1134
 #define REG_CH_EXT_BUSY         0x1138
@@ -207,6 +220,11 @@ struct VwifiMt76State {
     /* TX status FIFO (MT_TX_STAT_FIFO / _EXT) */
     uint32_t  txs[TXS_LEN][2];
     uint32_t  txs_head, txs_tail;
+
+    /* beacon engine */
+    QEMUTimer *bcn_timer;
+    uint16_t  seq;                      /* hardware sequence numbers (NSEQ) */
+    uint64_t  beacons;
 
     /* radio */
     uint8_t   chan, bw, ext_chan;
@@ -352,6 +370,16 @@ static void txs_push(VwifiMt76State *s, uint32_t stat, uint32_t ext)
     s->txs_tail++;
 }
 
+static uint64_t tsf_us(void)
+{
+    return qemu_clock_get_us(QEMU_CLOCK_VIRTUAL);
+}
+
+static uint64_t bcn_period_us(VwifiMt76State *s)
+{
+    return (uint64_t)(s->regs[REG_BEACON_TIME_CFG / 4] & BTC_INTVAL) * 64;
+}
+
 static uint32_t mac_rd(VwifiMt76State *s, uint32_t a)
 {
     a &= ~3u;
@@ -381,6 +409,17 @@ static uint32_t mac_rd(VwifiMt76State *s, uint32_t a)
     case REG_CH_EXT_BUSY:
     case REG_ED_CCA_TIMER:
         return 0;
+    case REG_TSF_TIMER_DW0:
+        return (uint32_t)tsf_us();
+    case REG_TSF_TIMER_DW1:
+        return (uint32_t)(tsf_us() >> 32);
+    case REG_TBTT_TIMER: {
+        uint64_t per = bcn_period_us(s);
+        if (!per || !(s->regs[REG_BEACON_TIME_CFG / 4] & BTC_TIMER_EN)) {
+            return 0;
+        }
+        return (uint32_t)((per - tsf_us() % per) / 32) & 0x1ffff;
+    }
     case 0x1350:                                /* status bits 22:16 */
         return s->regs[a / 4] | 0x007f0000;
     }
@@ -428,6 +467,8 @@ static uint32_t efuse_kick(VwifiMt76State *s, uint32_t v)
     return (v & ~(EFUSE_KICK | EFUSE_AOUT)) | aout;
 }
 
+static void bcn_schedule(VwifiMt76State *s);
+
 static void mac_wr(VwifiMt76State *s, uint32_t a, uint32_t v)
 {
     a &= ~3u;
@@ -445,6 +486,9 @@ static void mac_wr(VwifiMt76State *s, uint32_t a, uint32_t v)
         break;
     }
     s->regs[a / 4] = v;
+    if (a == REG_BEACON_TIME_CFG) {
+        bcn_schedule(s);
+    }
 }
 
 static void mac_wr16(VwifiMt76State *s, uint32_t a, uint16_t v)
@@ -477,6 +521,9 @@ static void regs_reset(VwifiMt76State *s)
     s->fw_running = false;
     s->resp_on_rx = true;
     s->txs_head = s->txs_tail = 0;
+    if (s->bcn_timer) {
+        timer_del(s->bcn_timer);
+    }
     s->ch_last_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 }
 
@@ -851,6 +898,8 @@ static int rx_decrypt(VwifiMt76State *s, uint8_t *f, int n, uint8_t wcid,
         unsigned bss = ((attr >> 4) & 7) | (((attr >> 11) & 1) << 3);
         unsigned sh = 4 * (keyidx + 4 * (bss & 1));
         if (((s->regs[REG_SKEY_MODE(bss) / 4] >> sh) & 0xf) != CIPHER_CCMP) {
+            TRACE(s, "rx group frame from wcid %u: bss %u key %u, SKEY_MODE %08x: no key",
+                  wcid, bss, keyidx, s->regs[REG_SKEY_MODE(bss) / 4]);
             return n;
         }
         reg_bytes(s, REG_SKEY(bss, keyidx), key, 16);
@@ -862,6 +911,88 @@ static int rx_decrypt(VwifiMt76State *s, uint8_t *f, int n, uint8_t wcid,
     s->rx_decrypted++;
     *rxinfo |= RXINFO_DECRYPT | RXINFO_PN_LEN(2);
     return n - 8;
+}
+
+/* What the MAC does to a frame on its way out, as the TXWI asks: a
+ * sequence number (ACK_CTL NSEQ, for frames mac80211 leaves to the
+ * hardware: beacons, buffered group frames) and the TSF in the timestamp
+ * field (FLAGS TS: beacons, probe responses). */
+static void tx_finalize(VwifiMt76State *s, const uint8_t *txwi, uint8_t *f,
+                        int len)
+{
+    if ((txwi[4] & TXWI_ACK_NSEQ) && len >= 24) {
+        uint16_t sc = lduw_le_p(f + 22);
+        stw_le_p(f + 22, (sc & 0xf) | (uint16_t)(s->seq++ << 4));
+    }
+    if ((lduw_le_p(txwi) & TXWI_FLAGS_TS) && len >= 32 &&
+        ((f[0] >> 2) & 3) == 0) {
+        stq_le_p(f + 24, tsf_us());
+    }
+}
+
+/*
+ * The beacon engine. At every TBTT (BEACON_TIME_CFG: interval, TIMER_EN,
+ * TBTT_EN) with BEACON_TX set, the MAC sends each beacon slot not masked
+ * in BCN_BYPASS_MASK (slot i is live when bit 7 - i is clear). A slot,
+ * at BEACON_BASE + 64 * BCN_OFFSET byte i, holds a TXWI and the frame:
+ * the beacon, then the group-addressed frames the driver buffered for
+ * this DTIM. The USB driver refills the slots from a timer 8 ms before
+ * each TBTT, reading TBTT_TIMER.
+ */
+static void bcn_send_slots(VwifiMt76State *s)
+{
+    uint32_t mask = s->regs[REG_BCN_BYPASS_MASK / 4];
+
+    for (int i = 0; i < BCN_SLOTS; i++) {
+        uint8_t txwi[20], frame[2048];
+        uint32_t off, base;
+        uint16_t len;
+
+        if (mask & BIT(7 - i)) {
+            continue;
+        }
+        off = (s->regs[REG_BCN_OFFSET(i / 4) / 4] >> (8 * (i % 4))) & 0xff;
+        base = REG_BEACON_BASE + off * 64;
+        reg_bytes(s, base, txwi, sizeof(txwi));
+        len = lduw_le_p(txwi + 6) & 0xfff;
+        if (len < 24 || len > sizeof(frame) - 4 || base + 20 + len > MAC_SPACE) {
+            continue;
+        }
+        reg_bytes(s, base + 20, frame, (len + 3) & ~3u);
+        tx_finalize(s, txwi, frame, len);
+        if (s->freq && (s->regs[REG_MAC_SYS_CTRL / 4] & MAC_SYS_ENABLE_TX)) {
+            struct vwifi_frame_hdr h;
+            medium_hdr(s, &h, len, rate_to_code(lduw_le_p(txwi + 2)));
+            medium_write(s, &h, frame, len);
+            s->beacons++;
+        }
+    }
+}
+
+static void bcn_schedule(VwifiMt76State *s)
+{
+    uint32_t cfg = s->regs[REG_BEACON_TIME_CFG / 4];
+    uint64_t per = bcn_period_us(s), now;
+
+    if (!s->bcn_timer) {
+        return;
+    }
+    if (!per || (cfg & (BTC_TIMER_EN | BTC_TBTT_EN)) != (BTC_TIMER_EN | BTC_TBTT_EN)) {
+        timer_del(s->bcn_timer);
+        return;
+    }
+    now = tsf_us();
+    timer_mod(s->bcn_timer, (int64_t)((now / per + 1) * per) * 1000);
+}
+
+static void bcn_tick(void *opaque)
+{
+    VwifiMt76State *s = opaque;
+
+    if (s->regs[REG_BEACON_TIME_CFG / 4] & BTC_BEACON_TX) {
+        bcn_send_slots(s);
+    }
+    bcn_schedule(s);
 }
 
 static void handle_tx_out(VwifiMt76State *s, const uint8_t *d, size_t n)
@@ -897,6 +1028,7 @@ static void handle_tx_out(VwifiMt76State *s, const uint8_t *d, size_t n)
     }
     memcpy(frame, f, hl);
     memcpy(frame + hl, f + hl + pad, mpdu - hl);
+    tx_finalize(s, txwi, frame, mpdu);
     flen = tx_encrypt(s, frame, mpdu, sizeof(frame), wcid,
                       (info & TXINFO_WIV) != 0, ldl_le_p(txwi + 8),
                       ldl_le_p(txwi + 12));
@@ -1275,6 +1407,7 @@ static void mt76_realize(USBDevice *dev, Error **errp)
     s->cfg = g_malloc0(CFG_SPACE);
     s->far_regs = g_hash_table_new(g_direct_hash, g_direct_equal);
     s->mrx = g_malloc(MRX_SIZE);
+    s->bcn_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, bcn_tick, s);
     parse_mac(s);
     mt76_handle_reset(dev);
 
@@ -1287,6 +1420,7 @@ static void mt76_realize(USBDevice *dev, Error **errp)
     object_property_add_uint64_ptr(OBJECT(s), "stat-rx-decrypted", &s->rx_decrypted, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-rx-mic-fail", &s->rx_mic_fail, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-rx-dropped", &s->rxq.dropped, OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(OBJECT(s), "stat-beacons", &s->beacons, OBJ_PROP_FLAG_READ);
 
     if (qemu_chr_fe_backend_connected(&s->chr)) {
         qemu_chr_fe_set_handlers(&s->chr, chr_can_read, chr_read, chr_event,
@@ -1311,6 +1445,7 @@ static void mt76_unrealize(USBDevice *dev)
     g_free(s->cfg);
     g_hash_table_destroy(s->far_regs);
     g_free(s->mrx);
+    timer_free(s->bcn_timer);
 }
 
 static const Property mt76_properties[] = {
