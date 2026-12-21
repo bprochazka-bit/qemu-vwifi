@@ -12,7 +12,8 @@ hub, as with `vwifi-ath9k`.
 -device vwifi-mt76,id=wifi0,bus=xhci.0,chardev=wm,node_id=<name>[,macaddr=00:0c:43:..][,trace=on]
 ```
 
-Under libvirt, give the `-device` as JSON in `<qemu:commandline>`, like `usb-vbt`.
+Under libvirt, give the `-device` as JSON in `<qemu:commandline>`, like `usb-vbt`. Nyxus does
+this when the radio model is `vwifi-mt76`. The VM needs a USB controller.
 
 The guest needs `mt7662u.bin` and `mt7662u_rom_patch.bin` (Debian package
 `firmware-misc-nonfree`). The driver loads them, but the device doesn't run
@@ -28,7 +29,7 @@ them.
 | 3b. AP mode: beacons from 0xc000 at TBTT, group frames through the beacon engine | done (hostapd WPA2, Windows client) |
 | 3c. A-MPDU / block ack, TX status retries | not modelled: each MPDU goes to the medium on its own (BA sessions are software and work), and every frame counts as ACKed on the first try |
 | 4. Windows vendor driver | done: binds, scans, open and WPA2 joins, DHCP, ping, HTTP |
-| 5. Nyxus NIC model option | to do |
+| 5. Nyxus NIC model option | done: Nyxus f357ead offers `vwifi-mt76` as a Wi-Fi model (JSON on usb.0, chardev to the medium) |
 
 Tested with Debian 13 (kernel 6.12) against `vwifi-pseudoap`:
 - Open network: join in about 1 s, 20/20 pings, HTTP 200.
