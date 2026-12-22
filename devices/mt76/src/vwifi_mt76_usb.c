@@ -61,6 +61,7 @@
 #include "../../usb/desc.h"
 
 #include "vwifi.h"
+#include "vwifi_ba.h"
 #include "vwifi_mt76_seed.h"
 #include "vwifi_ath9k_crypto.h"     /* the AES-CCM transform, shared */
 
@@ -161,13 +162,15 @@ OBJECT_DECLARE_SIMPLE_TYPE(VwifiMt76State, VWIFI_MT76)
 #define CMD_SWITCH_CHANNEL_OP   30
 
 /* RXWI */
+#define RXINFO_BA               BIT(0)      /* under a Block Ack agreement */
 #define RXINFO_DATA             BIT(1)
 #define RXINFO_NULL             BIT(2)
 #define RXINFO_UNICAST          BIT(4)
 #define RXINFO_MULTICAST        BIT(5)
 #define RXINFO_BROADCAST        BIT(6)
 #define RXINFO_MYBSS            BIT(7)
-#define RXINFO_RSSI             BIT(13)
+#define RXINFO_RSSI             BIT(13)     /* RSSI valid: last subframe or MPDU */
+#define RXINFO_AMPDU            BIT(15)
 #define RXINFO_PROBE_RESP       BIT(24)
 #define RXINFO_BEACON           BIT(25)
 
@@ -240,11 +243,34 @@ struct VwifiMt76State {
     uint8_t  *mrx;
     uint32_t  mrx_used;
 
+    /* A-MPDU being gathered: frames the driver marked for aggregation
+     * (TXWI AMPDU flag) to one receiver, TID and rate, sent together
+     * when the window is full, the next frame does not belong, or the
+     * current burst of USB transfers is over (agg_bh). */
+    struct {
+        uint8_t  ra[6];
+        uint8_t  tid;
+        uint8_t  rate_code;
+        uint16_t rate;              /* TXWI rate word, for the airtime */
+        unsigned win;               /* BA window from the TXWI */
+        unsigned n;
+        size_t   bytes;
+        uint8_t *frame[VWIFI_BA_WIN];
+        uint16_t len[VWIFI_BA_WIN];
+    } agg;
+    QEMUBH   *agg_bh;
+    QEMUTimer *agg_timer;
+    int64_t   air_busy_until;       /* ns: the last aggregate's airtime ends */
+    uint16_t  agg_ref;              /* reference of the last aggregate sent */
+    struct vwifi_ba_rx ba_rx;       /* Block Ack recipient (BlockAck responses) */
+
     /* stats */
     uint64_t  tx_frames, rx_frames, rx_filtered, cmds;
     uint64_t  tx_encrypted, rx_decrypted, rx_mic_fail;
     uint64_t  tx_unsent;                /* frames handed to us but not sent */
     uint64_t  tx_ampdu;                 /* frames sent as A-MPDU subframes */
+    uint64_t  tx_ampdu_aggs;            /* A-MPDUs sent */
+    uint64_t  rx_ampdu;                 /* A-MPDU subframes received */
     uint64_t  txs_lost;                 /* rate-only TX statuses dropped */
     uint64_t  txs_held_lost;            /* held-skb TX statuses dropped (ring full) */
 };
@@ -1040,6 +1066,122 @@ static void bcn_tick(void *opaque)
     bcn_schedule(s);
 }
 
+static bool tx_enabled(VwifiMt76State *s)
+{
+    return s->freq && (s->regs[REG_MAC_SYS_CTRL / 4] & MAC_SYS_ENABLE_TX);
+}
+
+/* Send the gathered A-MPDU: its subframes back to back, marked as one
+ * aggregate (abi/vwifi.h), so the recipient answers with a BlockAck. */
+/* PHY rate of a TXWI rate word, in kbit/s (long GI). */
+static unsigned rate_kbps(uint16_t rate)
+{
+    static const unsigned ht20[8] = { 6500, 13000, 19500, 26000, 39000,
+                                      52000, 58500, 65000 };
+    static const unsigned ofdm[8] = { 6000, 9000, 12000, 18000, 24000,
+                                      36000, 48000, 54000 };
+    static const unsigned cck[4] = { 1000, 2000, 5500, 11000 };
+    unsigned phy = (rate >> 13) & 7, idx = rate & 0x3f, bw = (rate >> 7) & 3;
+
+    switch (phy) {
+    case PHY_CCK:
+        return cck[idx & 3];
+    case PHY_OFDM:
+        return ofdm[idx & 7];
+    case PHY_HT:
+    case PHY_HT_GF:
+        return ht20[idx & 7] * ((idx >> 3) + 1) * (bw ? 27 : 13) / 13;
+    default:                            /* VHT: idx = nss << 4 | mcs */
+        return ht20[MIN(idx & 0xf, 7u)] * (((idx >> 4) & 3) + 1) *
+               (bw >= 2 ? 58 : bw ? 27 : 13) / 13;
+    }
+}
+
+/* Airtime of an A-MPDU and its BlockAck: preamble, payload, SIFS and a
+ * 24 Mbit/s BlockAck with its preamble. */
+static int64_t ampdu_airtime_ns(uint16_t rate, size_t bytes)
+{
+    return (40 + (int64_t)bytes * 8 * 1000 / MAX(rate_kbps(rate), 1000u) +
+            16 + 20 + VWIFI_BA_LEN * 8 / 24) * 1000;
+}
+
+static void agg_flush(VwifiMt76State *s)
+{
+    unsigned i, n = s->agg.n;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    if (n == 0) {
+        return;
+    }
+    timer_del(s->agg_timer);
+    s->air_busy_until = now + ampdu_airtime_ns(s->agg.rate, s->agg.bytes);
+    s->agg.n = 0;
+    s->agg.bytes = 0;
+    s->agg_ref++;
+    for (i = 0; i < n; i++) {
+        struct vwifi_frame_hdr h;
+        medium_hdr(s, &h, s->agg.len[i], s->agg.rate_code);
+        h.flags = VWIFI_FRAME_F_AMPDU |
+                  ((uint32_t)s->agg_ref << VWIFI_FRAME_F_AMPDU_REF_SHIFT) |
+                  (i + 1 == n ? VWIFI_FRAME_F_AMPDU_LAST : 0);
+        if (tx_enabled(s)) {
+            medium_write(s, &h, s->agg.frame[i], s->agg.len[i]);
+        }
+        g_free(s->agg.frame[i]);
+        s->agg.frame[i] = NULL;
+    }
+    s->tx_ampdu += n;
+    s->tx_ampdu_aggs++;
+}
+
+static void agg_bh(void *opaque)
+{
+    agg_flush(opaque);
+}
+
+#define AGG_MAX_BYTES 65535                 /* HT A-MPDU length limit */
+
+/*
+ * A frame for the A-MPDU being gathered. The chip's MAC builds an
+ * aggregate from what is queued for the receiver when the medium is
+ * free, so aggregates grow with load: here the radio counts as busy for
+ * the previous aggregate's airtime, and frames that arrive meanwhile
+ * gather into the next one. With the radio idle, the aggregate goes out
+ * once the current burst of USB transfers has been handled.
+ */
+static void agg_add(VwifiMt76State *s, const uint8_t *f, int len,
+                    uint16_t rate, uint8_t tid, unsigned win)
+{
+    uint8_t rate_code = rate_to_code(rate);
+
+    win = MIN(win, (unsigned)VWIFI_BA_WIN);
+    if (s->agg.n && (memcmp(s->agg.ra, f + 4, 6) || s->agg.tid != tid ||
+                     s->agg.rate_code != rate_code ||
+                     s->agg.bytes + len > AGG_MAX_BYTES)) {
+        agg_flush(s);
+    }
+    if (s->agg.n == 0) {
+        memcpy(s->agg.ra, f + 4, 6);
+        s->agg.tid = tid;
+        s->agg.rate_code = rate_code;
+        s->agg.rate = rate;
+        s->agg.win = win;
+    }
+    s->agg.frame[s->agg.n] = g_memdup2(f, len);
+    s->agg.len[s->agg.n] = len;
+    s->agg.n++;
+    s->agg.bytes += len;
+    if (s->agg.n >= MIN(s->agg.win, win)) {
+        agg_flush(s);
+    } else if (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) < s->air_busy_until) {
+        if (!timer_pending(s->agg_timer)) {
+            timer_mod(s->agg_timer, s->air_busy_until);
+        }
+    } else {
+        qemu_bh_schedule(s->agg_bh);        /* end of this burst */
+    }
+}
+
 static void handle_tx_out(VwifiMt76State *s, const uint8_t *d, size_t n)
 {
     if (n < 4 + 20) {
@@ -1083,10 +1225,19 @@ static void handle_tx_out(VwifiMt76State *s, const uint8_t *d, size_t n)
         return;
     }
 
-    if (s->freq && (s->regs[REG_MAC_SYS_CTRL / 4] & MAC_SYS_ENABLE_TX)) {
-        struct vwifi_frame_hdr h;
-        medium_hdr(s, &h, flen, rate_to_code(rate));
-        medium_write(s, &h, frame, flen);
+    bool ampdu = (lduw_le_p(txwi) & TXWI_FLAGS_AMPDU) != 0;
+    if (tx_enabled(s)) {
+        uint8_t tid;
+        uint16_t sn;
+        if (ampdu && vwifi_ba_qos_data(frame, flen, &tid, &sn)) {
+            unsigned bw = (ack_ctl >> 2) & 0x3f;  /* TXWI BA_WINDOW */
+            agg_add(s, frame, flen, rate, tid, bw ? bw + 1 : 1);
+        } else {
+            struct vwifi_frame_hdr h;
+            agg_flush(s);                         /* keep frames in order */
+            medium_hdr(s, &h, flen, rate_to_code(rate));
+            medium_write(s, &h, frame, flen);
+        }
         s->tx_frames++;
     } else {
         s->tx_unsent++;
@@ -1102,14 +1253,11 @@ static void handle_tx_out(VwifiMt76State *s, const uint8_t *d, size_t n)
      * sees its probes and stays at low MCS. */
     if (pktid) {
         bool acked = (ack_ctl & 1) != 0;
-        bool aggr = (lduw_le_p(txwi) & TXWI_FLAGS_AMPDU) != 0;
+        bool aggr = ampdu;
         uint32_t stat = 1u /* valid */ | BIT(5) /* success */ |
                         (aggr ? BIT(6) : 0) |
                         (acked ? BIT(7) : 0) | ((uint32_t)wcid << 8) |
                         ((uint32_t)rate << 16);
-        if (aggr) {
-            s->tx_ampdu++;
-        }
         txs_push(s, stat, (uint32_t)pktid << 8);
     }
 }
@@ -1210,11 +1358,38 @@ static void rx_deliver(VwifiMt76State *s, const struct vwifi_frame_hdr *h,
         return;
     }
     memcpy(f, frame, n);
+
+    /* Block Ack responder: the MAC answers an A-MPDU (and a BAR)
+     * addressed to it with a BlockAck when the transmitter's WCID entry
+     * has a receive BA session for the TID (bits 16-23 of the entry's
+     * second word, which both drivers set), whatever the RX filter
+     * passes up. The sender's TX status does not depend on it; the
+     * BlockAck is for captures and monitors. */
+    uint8_t ba_tids = 0, wcid = 0xff;
+    bool to_me = n >= 16 && !(f[4] & 1) && addr_is_mine(s, f + 4);
+    if (to_me) {
+        wcid = wcid_lookup(s, f + 10);
+    }
+    if (wcid != 0xff) {
+        ba_tids = (s->regs[(REG_WCID_ADDR_BASE + wcid * 8 + 4) / 4] >> 16) & 0xff;
+    }
+    if (ba_tids && n >= 20) {
+        uint8_t out[2 * VWIFI_BA_LEN];
+        int k = vwifi_ba_rx_frame(&s->ba_rx, h->flags, f, n, ba_tids, out);
+        for (int i = 0; i < k && tx_enabled(s); i++) {
+            struct vwifi_frame_hdr bh;
+            medium_hdr(s, &bh, VWIFI_BA_LEN, VWIFI_BA_RATE_CODE);
+            medium_write(s, &bh, out + i * VWIFI_BA_LEN, VWIFI_BA_LEN);
+        }
+    }
+
     if (!rx_filter_pass(s, f, n)) {
         s->rx_filtered++;
         return;
     }
-    uint8_t wcid = n >= 16 ? wcid_lookup(s, f + 10) : 0xff;
+    if (!to_me && n >= 16) {
+        wcid = wcid_lookup(s, f + 10);
+    }
     uint32_t rxinfo = RXINFO_RSSI;
     n = (uint16_t)rx_decrypt(s, f, n, wcid, &rxinfo);
 
@@ -1237,12 +1412,31 @@ static void rx_deliver(VwifiMt76State *s, const struct vwifi_frame_hdr *h,
     } else if (type == 0 && sub == 5) {
         rxinfo |= RXINFO_PROBE_RESP;
     }
+    /* RXWI TID/SN: the sequence number, and the TID of a QoS frame. */
+    uint16_t tid_sn = n >= 24 ? lduw_le_p(f + 22) & 0xfff0 : 0;
+    uint8_t qtid;
+    uint16_t qsn;
+    if (vwifi_ba_qos_data(f, n, &qtid, &qsn)) {
+        tid_sn |= qtid;
+        if ((ba_tids & (1u << (qtid & 7)))) {
+            rxinfo |= RXINFO_BA;
+        }
+    }
+    /* A-MPDU subframe: the chip reports RSSI on the last one only,
+     * which is what mt76x02 counts aggregates by. */
+    if ((h->flags & VWIFI_FRAME_F_AMPDU)) {
+        rxinfo |= RXINFO_AMPDU;
+        if (!(h->flags & VWIFI_FRAME_F_AMPDU_LAST)) {
+            rxinfo &= ~RXINFO_RSSI;
+        }
+        s->rx_ampdu++;
+    }
 
     stl_le_p(m, (uint32_t)padded);              /* DMA header: length */
     stl_le_p(m + 4 + padded, (uint32_t)padded); /* FCE trailer: WLAN port */
     stl_le_p(rxwi, rxinfo);
     stl_le_p(rxwi + 4, wcid | ((uint32_t)n << 16));
-    stw_le_p(rxwi + 8, n >= 24 ? lduw_le_p(f + 22) : 0);   /* tid/sn */
+    stw_le_p(rxwi + 8, tid_sn);
     stw_le_p(rxwi + 10, code_to_rate(h->rate_code));
     rxwi[12] = rxwi[13] = (uint8_t)h->rssi;
     rxwi[14] = rxwi[15] = 0;
@@ -1323,9 +1517,25 @@ static void chr_event(void *opaque, QEMUChrEvent ev)
 #define VendorIn    ((USB_DIR_IN  | USB_TYPE_VENDOR | USB_RECIP_DEVICE) << 8)
 #define ClassOut    ((USB_DIR_OUT | USB_TYPE_CLASS  | USB_RECIP_DEVICE) << 8)
 
+static void agg_drop(VwifiMt76State *s)
+{
+    for (unsigned i = 0; i < s->agg.n; i++) {
+        g_free(s->agg.frame[i]);
+        s->agg.frame[i] = NULL;
+    }
+    s->agg.n = 0;
+    s->agg.bytes = 0;
+}
+
 static void mt76_handle_reset(USBDevice *dev)
 {
     VwifiMt76State *s = VWIFI_MT76(dev);
+
+    agg_drop(s);
+    timer_del(s->agg_timer);
+    s->air_busy_until = 0;
+    memset(&s->ba_rx.sb, 0, sizeof(s->ba_rx.sb));
+    s->ba_rx.agg_open = false;
 
     q_reset(&s->rxq);
     q_reset(&s->respq);
@@ -1472,6 +1682,8 @@ static void mt76_realize(USBDevice *dev, Error **errp)
     s->far_regs = g_hash_table_new(g_direct_hash, g_direct_equal);
     s->mrx = g_malloc(MRX_SIZE);
     s->bcn_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, bcn_tick, s);
+    s->agg_bh = qemu_bh_new(agg_bh, s);
+    s->agg_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, agg_bh, s);
     parse_mac(s);
     mt76_handle_reset(dev);
 
@@ -1485,6 +1697,10 @@ static void mt76_realize(USBDevice *dev, Error **errp)
     object_property_add_uint64_ptr(OBJECT(s), "stat-rx-mic-fail", &s->rx_mic_fail, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-tx-unsent", &s->tx_unsent, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-tx-ampdu", &s->tx_ampdu, OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(OBJECT(s), "stat-tx-ampdu-aggs", &s->tx_ampdu_aggs, OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(OBJECT(s), "stat-rx-ampdu", &s->rx_ampdu, OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(OBJECT(s), "stat-ba-sent", &s->ba_rx.ba_sent, OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(OBJECT(s), "stat-bar-answered", &s->ba_rx.bar_answered, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-txs-lost", &s->txs_lost, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-txs-held-lost", &s->txs_held_lost, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-rx-dropped", &s->rxq.dropped, OBJ_PROP_FLAG_READ);
@@ -1514,6 +1730,9 @@ static void mt76_unrealize(USBDevice *dev)
     g_hash_table_destroy(s->far_regs);
     g_free(s->mrx);
     timer_free(s->bcn_timer);
+    qemu_bh_delete(s->agg_bh);
+    timer_free(s->agg_timer);
+    agg_drop(s);
 }
 
 static const Property mt76_properties[] = {

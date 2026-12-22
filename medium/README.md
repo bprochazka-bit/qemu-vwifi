@@ -103,6 +103,14 @@ radiotap fields) yields neither rather than a plausible wrong number.
 No FCS flag is set, because [frames on this medium carry no
 FCS](../abi/vwifi.h).
 
+A-MPDU subframes (marked in the header's flags by the emulated radios,
+or by the bridge from the capture radio's radiotap) get a radiotap
+A-MPDU status field: a reference per aggregate (sender address hash in
+the top half) and the last-subframe flag. The emulated radios also put
+the BlockAck that answers each aggregate on the medium, so a capture
+shows the exchange as it would look on the air. Plain ACKs are not
+modelled.
+
 ## Bridging in a real radio
 
 `vwifi-phys-bridge` connects a physical WiFi interface in monitor

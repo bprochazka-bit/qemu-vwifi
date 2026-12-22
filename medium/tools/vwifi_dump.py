@@ -43,6 +43,7 @@ Wireshark is told not to expect four trailing bytes.
 
 import socket
 import struct
+import zlib
 import sys
 import time
 import os
@@ -85,6 +86,15 @@ RADIOTAP_CHANNEL       = (1 << 3)
 RADIOTAP_DBM_ANTSIGNAL = (1 << 5)
 RADIOTAP_ANTENNA       = (1 << 11)
 RADIOTAP_MCS           = (1 << 19)
+RADIOTAP_AMPDU_STATUS  = (1 << 20)
+
+# Radiotap A-MPDU status flags
+RADIOTAP_AMPDU_LAST_KNOWN = 0x0004
+RADIOTAP_AMPDU_IS_LAST    = 0x0008
+
+# Medium header frame flags (abi/vwifi.h VWIFI_FRAME_F_*)
+VWIFI_FRAME_F_AMPDU      = 0x00000001
+VWIFI_FRAME_F_AMPDU_LAST = 0x00000002
 
 # Radiotap channel flags
 RADIOTAP_CHAN_TURBO  = 0x0010
@@ -200,8 +210,21 @@ def decode_rate(code):
     return out
 
 
+def ampdu_reference(tx_mac, flags):
+    """
+    The radiotap A-MPDU reference for a subframe, or None if the frame
+    was not sent in an A-MPDU. The medium's reference is per sender, so
+    the sender's address goes in the top half to keep two senders'
+    aggregates apart in one capture.
+    """
+    if not flags & VWIFI_FRAME_F_AMPDU:
+        return None
+    return ((zlib.crc32(bytes(tx_mac)) & 0xffff) << 16) | ((flags >> 8) & 0xffff)
+
+
 def build_radiotap_header(tsf_lo, tsf_hi, rate_code, rssi_dbm,
-                          channel_freq=0, channel_flags_medium=0):
+                          channel_freq=0, channel_flags_medium=0,
+                          ampdu_ref=None, ampdu_last=False):
     """
     Build a radiotap header for one captured frame.
 
@@ -223,6 +246,9 @@ def build_radiotap_header(tsf_lo, tsf_hi, rate_code, rssi_dbm,
                               24   u8  mcs known (bit 19, 1-aligned)
                               25   u8  mcs flags
                               26   u8  mcs index
+                              28   u32 A-MPDU reference (bit 20, 4-aligned)
+                              32   u16 A-MPDU flags
+                              34   u8  delimiter CRC, u8 reserved
     """
     ri = decode_rate(rate_code)
 
@@ -232,6 +258,8 @@ def build_radiotap_header(tsf_lo, tsf_hi, rate_code, rssi_dbm,
         present |= RADIOTAP_RATE
     if ri["mcs"] is not None:
         present |= RADIOTAP_MCS
+    if ampdu_ref is not None:
+        present |= RADIOTAP_AMPDU_STATUS
 
     body = b""
 
@@ -261,6 +289,15 @@ def build_radiotap_header(tsf_lo, tsf_hi, rate_code, rssi_dbm,
         # known: bandwidth (0x01) + MCS index (0x02)
         mcs_flags = 0x01 if ri["ht40"] else 0x00     # 0 = 20 MHz, 1 = 40
         body += struct.pack("<BBB", 0x03, mcs_flags, ri["mcs"])
+
+    if ampdu_ref is not None:
+        # Offsets count from the start of the header (8 bytes before body).
+        while (8 + len(body)) % 4:
+            body += b"\x00"
+        aflags = RADIOTAP_AMPDU_LAST_KNOWN
+        if ampdu_last:
+            aflags |= RADIOTAP_AMPDU_IS_LAST
+        body += struct.pack("<IHBB", ampdu_ref & 0xffffffff, aflags, 0, 0)
 
     hdr = struct.pack("<BBHI", RADIOTAP_HEADER_REVISION, 0,
                       8 + len(body), present)
@@ -517,6 +554,10 @@ def main():
                       f"len={frame_len} rate=0x{rate_code:02x} "
                       f"rssi={rssi}dBm{chan_str}")
                 print(f"  Type: {frame_info}")
+                aref = ampdu_reference(tx_mac, flags)
+                if aref is not None:
+                    last = flags & VWIFI_FRAME_F_AMPDU_LAST
+                    print(f"  A-MPDU ref=0x{aref:08x}{' last' if last else ''}")
 
                 if verbose:
                     print(hexdump(frame))
@@ -526,7 +567,9 @@ def main():
                 if pcap_writer:
                     radiotap = build_radiotap_header(
                         tsf_lo, tsf_hi, rate_code, rssi,
-                        channel_freq, channel_flags)
+                        channel_freq, channel_flags,
+                        ampdu_reference(tx_mac, flags),
+                        bool(flags & VWIFI_FRAME_F_AMPDU_LAST))
                     pcap_writer.write_packet(radiotap, frame)
 
     except KeyboardInterrupt:

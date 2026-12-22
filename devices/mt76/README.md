@@ -27,7 +27,7 @@ them.
 | 2. Data path to the hub: scan, open join, DHCP, ping, HTTP; monitor mode and injection | done |
 | 3a. Hardware CCMP: WCID and shared-key tables, PN from WCID_IV or TXWI | done (WPA2-PSK tested) |
 | 3b. AP mode: beacons from 0xc000 at TBTT, group frames through the beacon engine | done (hostapd WPA2, Windows client) |
-| 3c. A-MPDU / block ack | done: Block Ack sessions form (ADDBA/BAR from mac80211 and the Windows driver), A-MPDU subframes get aggregate TX statuses, rate control reaches MCS 15. Retries are not modelled: every frame counts as acked on the first try |
+| 3c. A-MPDU / block ack | done: Block Ack sessions form (ADDBA/BAR from mac80211 and the Windows driver); aggregates are gathered like the MAC does and marked on the medium; the recipient answers with BlockAck frames; RX reports A-MPDU subframes; rate control reaches MCS 15. Retries are not modelled: every frame counts as acked on the first try |
 | 4. Windows vendor driver | done: binds, scans, open and WPA2 joins, DHCP, ping, HTTP |
 | 5. Nyxus NIC model option | done: Nyxus f357ead offers `vwifi-mt76` as a Wi-Fi model (JSON on usb.0, chardev to the medium) |
 
@@ -53,6 +53,18 @@ wpa_supplicant client on a second, the Windows client on a third, all WPA2 on on
 minute a 15 s iperf3 burst between the Linux guests, alternating direction, with pings running
 throughout. Bursts run at 75-115 Mbit/s with no stalls. See the soak results below for the
 full 30-minute run.
+
+A-MPDU on the medium (2026-12-21), Linux guests on one hub:
+- mt76 to mt76: 142-178 Mbit/s up, 142-150 down (the previous build: 130-176 and 135-139).
+  About 9 subframes per aggregate under iperf3, one BlockAck per aggregate.
+- mt76 AP with a vwifi-ath9k station (MCS 7): 126-165 Mbit/s up, 91-96 down, BlockAcks
+  both ways. vwifi-ath9k on both ends: 105-142 up, 113-123 down, the same as before.
+- Windows client: aggregates and BlockAcks both ways, HTTP download 52 Mbit/s as before.
+- 15-minute three-guest soak: 0 ping losses (1 Windows timeout in 900), 0 MIC failures,
+  7 receive-queue drops (about 1,000 before), uplink bursts 120-138 Mbit/s. Downlink
+  bursts ran at 75-82 Mbit/s. That is not a regression: with the Windows client
+  associated, even idle, downlink to the Linux client is about 85 Mbit/s on the previous
+  build too (it is about 145 without it). Not yet explained.
 
 ## How it works
 
@@ -123,20 +135,40 @@ full 30-minute run.
     response, then a BAR), with no device involvement. Both Linux and the Windows driver set
     them up right after association.
   - While a session is up, the driver marks each frame for aggregation (TXWI flag bit 4).
-  - The medium is frame-level, so the device sends the subframes one by one. Their statuses
-    carry the FIFO's aggregate bit (bit 6) with every subframe acked: the Block Ack the
-    recipient would return is implied. vwifi-ath9k treats aggregates the same way.
+  - Gathering: the driver hands over one frame per USB transfer, so the device builds the
+    aggregate the way the MAC does, from what is queued when the medium is free. Frames for
+    one receiver, TID and rate gather until the BA window (TXWI ack_ctl bits 7:2, plus 1;
+    rate probes have 0 and go alone) or 64 KB is full, or until the radio is free: it
+    counts as busy for the previous aggregate's airtime (PHY rate, preamble and BlockAck),
+    and with an idle radio the aggregate goes out once the current burst of USB transfers
+    is handled. Aggregates grow with load: about 9 frames under iperf3, 1-2 for pings.
+  - On the medium (abi/vwifi.h), each subframe is its own message, marked
+    `VWIFI_FRAME_F_AMPDU` with the aggregate's reference number, and the last one
+    `VWIFI_FRAME_F_AMPDU_LAST`. Captures (`vwifi_dump.py`) show them as A-MPDUs.
+  - TX statuses carry the FIFO's aggregate bit (bit 6) with every subframe acked: the
+    device reports the delivery itself, as vwifi-ath9k does.
   - The aggregate bit matters. mt76x02 marks an A-MPDU frame's status as an A-MPDU status
     only when the bit is set, and minstrel_ht discards anything else for aggregated frames,
     rate probes included. Without the bit, rate control stalled at MCS 8-10 (about 85
     Mbit/s). With it, rates reach MCS 15 (HT20, 2 streams) and throughput reaches 120-140
     Mbit/s.
-  - On receive, subframes arrive as ordinary frames and mt76's reorder buffer handles them.
-  - RXINFO's A-MPDU bit is not set: the medium header has no aggregate marker, so monitor
-    captures show no A-MPDU radiotap field. Nor are BlockAck frames put on the medium.
+  - On receive, a subframe gets RXINFO's A-MPDU bit (15), and only the last one the
+    RSSI-valid bit (13), which is how the chip reports them and how mt76x02 counts
+    aggregates (monitor radiotap shows the A-MPDU field). A QoS data frame from a peer
+    with a receive BA session for its TID also gets RXINFO's BA bit (0), which puts it
+    through mt76's reorder buffer. The RXWI TID field carries the frame's TID.
+  - BlockAck responder: an aggregate addressed to the device (its address filter) from a
+    peer whose WCID entry has the receive BA bit for the TID (bits 16-23 of the entry's
+    second word; mt76x2u and the Windows driver both set them) is answered at its end
+    with a compressed BlockAck on the medium, from a per-peer scoreboard; so is a BAR
+    (`abi/vwifi_ba.h`, shared with vwifi-ath9k). The receiver's RX filter drops them, as
+    on the chip (Linux sets RX_FILTR_CFG's BA drop bit); they are for captures and
+    monitors.
 - **Counters** can be read with `qom-get` (`stat-*` properties; `test/stats.py`).
   - `tx-unsent` counts frames the driver handed over but the device did not send.
-  - `tx-ampdu` counts frames sent as A-MPDU subframes.
+  - `tx-ampdu` counts frames sent as A-MPDU subframes, `tx-ampdu-aggs` the aggregates;
+    `rx-ampdu` counts subframes received; `ba-sent` and `bar-answered` count BlockAcks
+    sent for aggregates and for BARs.
   - `txs-lost` counts dropped rate-only statuses. `txs-held-lost` counts dropped
     held-skb statuses and should stay 0. It counts only once the driver has read the FIFO,
     so a Windows guest's unread statuses don't show up as losses.
@@ -160,7 +192,8 @@ full 30-minute run.
   - `wpatest.sh`, `montest.py`, `qga.py` (guest agent exec, over a socket or
     `virsh:DOMAIN`), `stats.py`.
   - `soaksetup.sh up|down`: three guests on one hub (AP, Linux client, Windows client);
-    `vm.sh` takes `VM=b` for the second Linux guest. `soak.sh MINUTES` runs the load test.
+    `vm.sh` takes `VM=b` for the second Linux guest, `RADIO=ath9k` for a vwifi-ath9k
+    instead and `QEMU=` for another binary. `soak.sh MINUTES` runs the load test.
   - Guest-side kprobe scripts, which is how the TX status leak was found:
     - `aql.sh on|report|off`: mac80211's AQL accounting.
     - `aqlhist.sh on|show|off`: the per-station airtime balance as an in-kernel ftrace

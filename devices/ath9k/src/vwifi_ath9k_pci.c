@@ -40,6 +40,7 @@
 #include "vwifi_ath9k_wep.h"
 #include "vwifi_ath9k_tkip.h"
 #include "vwifi.h"
+#include "vwifi_ba.h"
 
 /* -------------------------------------------------------------------
  *  Compile-time knobs
@@ -203,6 +204,12 @@ struct VwifiAth9kState {
     uint64_t rx_frames_injected;
     uint64_t tx_frames_to_medium;
     uint64_t rx_frames_from_medium;
+    uint64_t rx_overruns;           /* frames lost to a full RX ring */
+
+    /* A-MPDU on the medium (abi/vwifi.h VWIFI_FRAME_F_AMPDU*) */
+    uint32_t tx_hdr_flags;          /* flags for the frame being sent */
+    uint16_t tx_ampdu_ref;          /* reference of the aggregate being sent */
+    struct vwifi_ba_rx ba_rx;       /* Block Ack recipient (BlockAck responses) */
 
 };
 
@@ -586,7 +593,7 @@ static void vwifi_ath9k_send_rate(VwifiAth9kState *s, const uint8_t *frame,
     hdr.rssi = VWIFI_DEFAULT_RSSI;
     hdr.tsf_lo = s->tsf_lo;
     hdr.tsf_hi = s->tsf_hi;
-    hdr.flags = 0;
+    hdr.flags = s->tx_hdr_flags & VWIFI_FRAME_F_MASK;
     hdr.channel_freq = s->current_channel_freq;
     hdr.channel_flags = s->current_channel_flags;
     hdr.channel_bond_freq = 0;
@@ -1181,7 +1188,21 @@ static void vwifi_ath9k_process_tx_queue(VwifiAth9kState *s, int qnum)
                     send_len = ota_len;
                 }
                 if (send_len > 0) {
+                    /* A-MPDU subframe: mark it on the medium, so the
+                     * recipient sees the aggregate and answers its end
+                     * with a BlockAck (abi/vwifi.h). */
+                    if (ds_ctl1 & AR_IsAggr) {
+                        if (agg_n == 1) {
+                            s->tx_ampdu_ref++;
+                        }
+                        s->tx_hdr_flags = VWIFI_FRAME_F_AMPDU |
+                            ((uint32_t)s->tx_ampdu_ref <<
+                             VWIFI_FRAME_F_AMPDU_REF_SHIFT) |
+                            ((ds_ctl1 & AR_MoreAggr) ? 0
+                                                     : VWIFI_FRAME_F_AMPDU_LAST);
+                    }
                     vwifi_ath9k_send_rate(s, frame_buf, send_len, tx_rate);
+                    s->tx_hdr_flags = 0;
 
                     /*
                      * Cache beacon frames for auto-retransmit.
@@ -1685,11 +1706,19 @@ static bool vwifi_ath9k_inject_rx_frame(VwifiAth9kState *s,
             s->rxdp_ring_empty = false;
             desc_addr = ds_link;
         } else {
-            /* Still empty — NOW raise RXEOL for real */
+            /*
+             * Still empty: the frame is lost (overrun) and RXEOL is
+             * raised. The DMA engine stays parked on this descriptor and
+             * resumes once the driver links a new one onto it -- the
+             * driver's RX tasklet does that and nothing more (it never
+             * writes AR_CR_RXE again), so RX must stay enabled here.
+             * Turning it off left the radio deaf until the next full
+             * reset after any burst that outran the driver: beacon loss
+             * and a dead link under load.
+             */
             vwifi_ath9k_trace("RX ring still empty at 0x%08x — RXEOL", desc_addr);
             vwifi_ath9k_raise_irq(s, AR_ISR_RXEOL);
-            s->rx_enabled = false;
-            s->rxdp_ring_empty = false;
+            s->rx_overruns++;
             return false;
         }
     }
@@ -1869,6 +1898,15 @@ static bool vwifi_ath9k_inject_rx_frame(VwifiAth9kState *s,
      */
     {
         uint32_t s8 = AR_RxDone | AR_RxFrameOK;
+        /* A-MPDU subframe: AR_RxAggr, plus AR_RxMoreAggr on all but the
+         * last. The driver then reports A-MPDU details (and takes the
+         * signal from the last subframe only, as on the chip). */
+        if (hdr->flags & VWIFI_FRAME_F_AMPDU) {
+            s8 |= AR_RxAggr;
+            if (!(hdr->flags & VWIFI_FRAME_F_AMPDU_LAST)) {
+                s8 |= AR_RxMoreAggr;
+            }
+        }
         if (rx_decrypted) {
             s8 |= AR_RxKeyIdxValid |
                   (((uint32_t)rx_keyix << AR_KeyIdx_S) & AR_KeyIdx);
@@ -1911,6 +1949,66 @@ static bool vwifi_ath9k_inject_rx_frame(VwifiAth9kState *s,
     }
 
     return true;
+}
+
+/*
+ * Block Ack responder. The MAC answers an A-MPDU addressed to it (and a
+ * BlockAckReq) with an immediate BlockAck, which goes on the medium for
+ * captures and monitors to see; the sender's own TX status does not
+ * depend on it. "Addressed to it" is the MAC's own-address match:
+ * AR_STA_ID0/1 under the BSSID mask AR_BSSMSKL/U, the same match that
+ * decides which frames it ACKs (multi-BSS APs set the mask to cover all
+ * their BSSIDs). The AR9285 keeps no per-session state, so every TID
+ * counts as having a receive session.
+ */
+#define AR_BSSMSKL  0x80e0
+#define AR_BSSMSKU  0x80e4
+
+static bool vwifi_ath9k_addr_is_mine(VwifiAth9kState *s, const uint8_t *a)
+{
+    uint32_t id0 = vwifi_ath9k_reg_read_raw(s, AR_STA_ID0);
+    uint32_t id1 = vwifi_ath9k_reg_read_raw(s, AR_STA_ID1);
+    uint32_t ml = vwifi_ath9k_reg_read_raw(s, AR_BSSMSKL);
+    uint32_t mu = vwifi_ath9k_reg_read_raw(s, AR_BSSMSKU) & 0xffff;
+    uint8_t own[6], mask[6];
+    int i;
+
+    if (id0 == 0 && (id1 & 0xffff) == 0) {
+        memcpy(own, s->our_mac, 6);
+    } else {
+        own[0] = id0; own[1] = id0 >> 8; own[2] = id0 >> 16; own[3] = id0 >> 24;
+        own[4] = id1; own[5] = id1 >> 8;
+    }
+    if (ml == 0 && mu == 0) {
+        ml = 0xffffffff;                    /* never programmed: exact match */
+        mu = 0xffff;
+    }
+    mask[0] = ml; mask[1] = ml >> 8; mask[2] = ml >> 16; mask[3] = ml >> 24;
+    mask[4] = mu; mask[5] = mu >> 8;
+    for (i = 0; i < 6; i++) {
+        if ((a[i] ^ own[i]) & mask[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void vwifi_ath9k_block_ack(VwifiAth9kState *s,
+                                  const struct vwifi_frame_hdr *hdr,
+                                  const uint8_t *frame, uint16_t len)
+{
+    uint8_t out[2 * VWIFI_BA_LEN];
+    int i, n;
+
+    if (len < 24 || (frame[4] & 1) ||
+        !vwifi_ath9k_addr_is_mine(s, frame + 4)) {
+        return;
+    }
+    n = vwifi_ba_rx_frame(&s->ba_rx, hdr->flags, frame, len, 0xff, out);
+    for (i = 0; i < n; i++) {
+        vwifi_ath9k_send_rate(s, out + i * VWIFI_BA_LEN, VWIFI_BA_LEN,
+                              VWIFI_BA_RATE_CODE);
+    }
 }
 
 /*
@@ -1994,6 +2092,7 @@ static bool vwifi_ath9k_process_msg(VwifiAth9kState *s,
         return false;
     }
 
+    vwifi_ath9k_block_ack(s, &hdr, frame, hdr.frame_len);
     return vwifi_ath9k_inject_rx_frame(s, &hdr, frame, hdr.frame_len);
 }
 

@@ -547,8 +547,10 @@ A-MPDU as a chain of TX descriptors, each carrying one subframe, all with
 `AR_IsAggr` set and `AR_MoreAggr` set on every subframe but the last.  The
 device:
 
-1. Forwards each subframe MPDU to the medium as an ordinary frame (the medium is
-   frame-level; there is no on-air aggregate to model).
+1. Forwards each subframe MPDU to the medium as its own message (the medium is
+   frame-level), marked as a subframe of this aggregate: `VWIFI_FRAME_F_AMPDU`
+   and a reference number in the header flags, `VWIFI_FRAME_F_AMPDU_LAST` on the
+   last one (`abi/vwifi.h`). Captures show the aggregate.
 2. On the **last** subframe's descriptor — the one the driver reads as
    `bf_lastbf` — synthesizes the immediate Block-Ack the peer would have
    returned: `AR_TxBaStatus` in `ds_txstatus0`, the per-subframe ACK bitmap in
@@ -559,9 +561,20 @@ device:
    driver retransmits precisely that MPDU (the default `MODEL_NONE` medium is
    lossless, so every subframe is ACKed).
 
-On receive, de-aggregated subframes arrive as individual frames; mac80211's
-reorder buffer (keyed on the BA session and sequence numbers) puts them back in
-order.  The RX path raises **one coalesced `RXOK`** per drained burst rather than
+On receive, subframes arrive as individual frames; mac80211's reorder buffer
+(keyed on the BA session and sequence numbers) puts them back in order. A
+subframe's RX status carries `AR_RxAggr`, plus `AR_RxMoreAggr` on all but the
+last, so the driver reports A-MPDU details (monitor radiotap shows them) and
+takes the signal from the last subframe, as with the chip.
+
+The MAC also answers: an aggregate addressed to it ends with a compressed
+BlockAck on the medium, and so does a BlockAckReq (`abi/vwifi_ba.h`, a
+recipient scoreboard per transmitter and TID, shared with vwifi-mt76).
+"Addressed to it" is the MAC's own match, `AR_STA_ID0/1` under the BSSID mask
+`AR_BSSMSKL/U`, so a multi-BSS AP answers for all its BSSIDs. The sender does
+not need the BlockAck (it synthesizes its TX status, above); it is there for
+captures, monitor-mode radios and bridges (`vwifi-phys-bridge` does not inject
+it).  The RX path raises **one coalesced `RXOK`** per drained burst rather than
 one interrupt per frame — the driver's RX tasklet already drains the ring to
 completion, so this matches how an aggregate completes on real hardware and cuts
 per-frame interrupt cost.
@@ -586,6 +599,9 @@ lab's `htmode='NONE'` guidance is unchanged.  Aggregation is for the pure
 VM-to-VM path.)
 
 ### Verification
+
+`make test-ba` runs `tests/test_ba.c`, the BlockAck responder's scoreboard,
+window, wrap, lost-last-subframe and BAR cases.
 
 `make test-ampdu` builds and runs `tests/test_ampdu.c`, which checks the
 sequence-number / Block-Ack-bitmap arithmetic in `src/vwifi_ath9k_ampdu.h`

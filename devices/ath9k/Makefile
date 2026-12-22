@@ -163,6 +163,13 @@ test-ampdu:
 		-o tests/build/test_ampdu tests/test_ampdu.c
 	./tests/build/test_ampdu
 
+.PHONY: test-ba
+test-ba:
+	@echo "=== Building and running Block Ack recipient unit test ==="
+	@mkdir -p tests/build
+	cc -O2 -Wall -Wextra -I../../abi -o tests/build/test_ba tests/test_ba.c
+	./tests/build/test_ba
+
 # ---- Static analysis (optional, requires cppcheck) ----------------
 
 .PHONY: lint
