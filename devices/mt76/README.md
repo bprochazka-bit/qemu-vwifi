@@ -101,6 +101,11 @@ A-MPDU on the medium (2026-12-21), Linux guests on one hub:
   EFUSE_CTRL 0x24 with KICK loads 16 bytes at AIN (bits 25:16) into 0x28-0x34
   (little-endian), clears KICK and sets AOUT to the real card's block number.
 - **TX**: TXINFO + TXWI are parsed and the driver's 2-byte header pad is removed.
+  - A bulk transfer may hold several frames back to back (TXINFO length rounded up to 4,
+    a zero TXINFO ends the run). Linux sends one per transfer; the Windows driver packs its
+    TCP ACKs, up to 32 per transfer. `stat-tx-packed` counts the frames after the first.
+    Before this was read, Windows sent only the first of each run while the rest still used
+    sequence numbers, and the AP's reorder buffer waited 100 ms on every hole.
   - EP 0x08 carries frames too (Windows sends probe requests there); TXINFO DPORT 0 marks them.
   - CCMP is applied when the WCID has a CCMP key. The AES-CCM transform is the one
     vwifi-ath9k uses (see "Speed" in its README): GnuTLS on AES-NI when QEMU has
@@ -112,6 +117,8 @@ A-MPDU on the medium (2026-12-21), Linux guests on one hub:
   - Data frames are decrypted with the WCID or shared key.
   - The CCMP header is kept and PN_LEN is reported; the driver strips it.
   - The frame is then wrapped as DMA header + RXWI + frame + FCE trailer.
+  - `stat-rxq-*` show how long frames waited for the driver to read them (total, count,
+    max, and a <1/<10/<50/<200/≥200 ms histogram) and the deepest the queue got.
 - **Beacon engine**: a virtual-clock timer fires at each TBTT (BEACON_TIME_CFG interval in
   1/16 TU, TIMER_EN and TBTT_EN).
   - With BEACON_TX set, it sends each slot that BCN_BYPASS_MASK leaves live (slot i ↔ bit 7−i).

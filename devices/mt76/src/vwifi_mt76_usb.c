@@ -201,6 +201,11 @@ typedef struct Mt76Queue {
     uint16_t  len[QLEN];
     uint32_t  head, tail, off;
     uint64_t  dropped;
+    int64_t   t_in[QLEN];       /* when queued, us (QEMU_CLOCK_REALTIME) */
+    /* How long messages waited for the host to read them: a guest driver that
+     * posts its IN transfers late shows here, not in the hub's numbers. */
+    uint64_t  wait_us, wait_n, wait_max_us, depth_max;
+    uint64_t  wait_hist[5];     /* <1 ms, <10, <50, <200, more */
 } Mt76Queue;
 
 struct VwifiMt76State {
@@ -273,6 +278,7 @@ struct VwifiMt76State {
     /* stats */
     uint64_t  tx_frames, rx_frames, rx_filtered, cmds;
     uint64_t  tx_encrypted, rx_decrypted, rx_mic_fail;
+    uint64_t  tx_packed;        /* frames after the first in a bulk transfer */
     VwifiCcmCache ccm;          /* CCMP keys, schedules expanded once */
     uint64_t  tx_unsent;                /* frames handed to us but not sent */
     uint64_t  tx_ampdu;                 /* frames sent as A-MPDU subframes */
@@ -380,7 +386,9 @@ static void q_push(VwifiMt76State *s, Mt76Queue *q, USBEndpoint *ep,
     }
     q->buf[q->tail % QLEN] = msg;
     q->len[q->tail % QLEN] = (uint16_t)len;
+    q->t_in[q->tail % QLEN] = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
     q->tail++;
+    q->depth_max = MAX(q->depth_max, (uint64_t)(q->tail - q->head));
     if (USB_DEVICE(s)->configuration) {
         usb_wakeup(ep, 0);
     }
@@ -399,6 +407,11 @@ static void q_pop(Mt76Queue *q, USBPacket *p)
     usb_packet_copy(p, q->buf[i] + q->off, n);
     q->off += n;
     if (q->off >= q->len[i]) {
+        uint64_t w = qemu_clock_get_us(QEMU_CLOCK_REALTIME) - q->t_in[i];
+        q->wait_us += w;
+        q->wait_n++;
+        q->wait_max_us = MAX(q->wait_max_us, w);
+        q->wait_hist[w < 1000 ? 0 : w < 10000 ? 1 : w < 50000 ? 2 : w < 200000 ? 3 : 4]++;
         g_free(q->buf[i]);
         q->buf[i] = NULL;
         q->head++;
@@ -1257,7 +1270,8 @@ static bool tx_attempts(VwifiMt76State *s, const struct vwifi_link_entry *lk,
     return false;
 }
 
-static void handle_tx_out(VwifiMt76State *s, const uint8_t *d, size_t n)
+/* One frame: TXINFO, TXWI, the 802.11 frame. */
+static void tx_one(VwifiMt76State *s, const uint8_t *d, size_t n)
 {
     if (n < 4 + 20) {
         return;
@@ -1739,6 +1753,40 @@ static void mt76_handle_control(USBDevice *dev, USBPacket *p, int request,
     p->status = USB_RET_STALL;
 }
 
+/*
+ * A bulk OUT transfer may carry several frames back to back, each a TXINFO
+ * whose length field (TXWI + frame) is rounded up to 4 bytes, and the run
+ * ends with a zero TXINFO or the end of the transfer. Linux sends one frame
+ * per transfer; the Windows driver packs them (its TCP ACKs, 32 to a
+ * transfer under load), and reading only the first lost the rest while
+ * their sequence numbers were spent, so the AP's reorder buffer waited out
+ * its timeout on every hole.
+ */
+static void handle_tx_out(VwifiMt76State *s, const uint8_t *d, size_t n)
+{
+    bool first = true;
+
+    while (n >= 4 + 20) {
+        uint32_t len = ldl_le_p(d) & 0xffff;
+        size_t unit;
+
+        if (len == 0) {
+            break;
+        }
+        unit = 4 + ROUND_UP((size_t)len, 4);
+        tx_one(s, d, MIN(unit, n));
+        if (!first) {
+            s->tx_packed++;
+        }
+        first = false;
+        if (unit >= n) {
+            break;
+        }
+        d += unit;
+        n -= unit;
+    }
+}
+
 static void mt76_handle_data(USBDevice *dev, USBPacket *p)
 {
     VwifiMt76State *s = VWIFI_MT76(dev);
@@ -1820,6 +1868,16 @@ static void mt76_realize(USBDevice *dev, Error **errp)
     object_property_add_uint64_ptr(OBJECT(s), "stat-txs-lost", &s->txs_lost, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-txs-held-lost", &s->txs_held_lost, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-rx-dropped", &s->rxq.dropped, OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(OBJECT(s), "stat-tx-packed", &s->tx_packed, OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(OBJECT(s), "stat-rxq-wait-us", &s->rxq.wait_us, OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(OBJECT(s), "stat-rxq-waits", &s->rxq.wait_n, OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(OBJECT(s), "stat-rxq-wait-max-us", &s->rxq.wait_max_us, OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(OBJECT(s), "stat-rxq-depth-max", &s->rxq.depth_max, OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(OBJECT(s), "stat-rxq-wait-lt1ms", &s->rxq.wait_hist[0], OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(OBJECT(s), "stat-rxq-wait-lt10ms", &s->rxq.wait_hist[1], OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(OBJECT(s), "stat-rxq-wait-lt50ms", &s->rxq.wait_hist[2], OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(OBJECT(s), "stat-rxq-wait-lt200ms", &s->rxq.wait_hist[3], OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(OBJECT(s), "stat-rxq-wait-ge200ms", &s->rxq.wait_hist[4], OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-beacons", &s->beacons, OBJ_PROP_FLAG_READ);
 
     if (qemu_chr_fe_backend_connected(&s->chr)) {
