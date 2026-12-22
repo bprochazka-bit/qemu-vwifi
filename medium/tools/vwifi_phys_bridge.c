@@ -28,6 +28,8 @@
 #include <poll.h>
 #include <getopt.h>
 #include <stdint.h>
+#include <stdarg.h>
+#include <fcntl.h>
 #include <time.h>
 #include <net/if.h>
 #include <sys/ioctl.h>
@@ -159,8 +161,119 @@ struct air_sta_ent {
     /* rates that just failed: not tried again before bad_until[m] */
     uint64_t bad_until[8];
     uint32_t hold_ms[8];
+    /* driver injection station (see drv_sta_path) */
+    int      drv_added;         /* registered in the driver */
+    uint64_t drv_refresh_ms;    /* last add (re-sent: a chip reset clears it) */
+    uint8_t  ampdu_exp;         /* HT cap: max A-MPDU length exponent (0xff ?) */
+    uint8_t  ampdu_density;     /* HT cap: min MPDU start spacing (0xff ?) */
+    /* downlink Block Ack sessions, AP -> this station, by TID */
+    uint8_t  ba_tids;
+    uint8_t  ba_win[8];         /* the station's buffer size (ADDBA Response) */
+    uint8_t  ba_ta[8][6];       /* the AP address of the session (BAR TA) */
+    uint8_t  bar_sent;          /* TIDs with a BAR sent: bar_ssn valid */
+    uint16_t bar_ssn[8];
+    uint8_t  hole;              /* TIDs with a frame dropped before sending */
+    uint16_t hole_ssn[8];       /* ... the SSN a BAR must move the window to */
 };
 static struct air_sta_ent air_sta[AIR_STA_MAX];
+
+/*
+ * Injection stations in the driver (qemu-vwifi drivers/mt76x2u-inject, the
+ * patched MT7612U driver): debugfs <phy>/mt76/inject_sta. With -U, each air
+ * station is registered there, which gives the frames injected for it a
+ * WCID of their own: the card reports their TX status (ACKed or not, after
+ * its retries) - stock mt76x2u reports none for injected frames - and
+ * aggregates QoS data into A-MPDUs for the TIDs with a Block Ack session.
+ * The AP and the station negotiate those sessions themselves (with -a the
+ * bridge passes ADDBA through); the bridge reads the outcome from the
+ * ADDBA Response and tells the driver. The card answers the station's own
+ * aggregates by itself. What the bridge adds is the originator's duty to
+ * move the station's reorder window past a frame that will never come: a
+ * BlockAckReq when the card gives up on a frame, or when a frame of the
+ * session is dropped from the queue here. Found automatically; -g: off.
+ */
+static char drv_sta_path[300];          /* "" = no such driver */
+static int drv_sta_off;                 /* -g */
+static uint64_t stats_drv_sta_err, stats_bar_sent, stats_txs_ok, stats_txs_fail;
+static uint64_t stats_txs_ampdu_ok;     /* statuses of frames in a BA session */
+#define DRV_STA_REFRESH_MS 5000
+#define TXQ_BURST          32           /* session frames sent back to back */
+/* With a driver injection station a frame holds its send-buffer charge
+ * until the chip's TX status comes back (not just until the USB transfer
+ * completes), so the in-flight window must cover a status round trip of
+ * A-MPDUs: the driver's packet ids (~124 per station) are the real bound. */
+#define TXQ_SNDBUF_AGG     (192 * 1024) /* kernel doubles it; set with FORCE */
+
+static int drv_sta_cmd(const char *fmt, ...)
+    __attribute__((format(printf, 1, 2)));
+static int drv_sta_cmd(const char *fmt, ...)
+{
+    char line[96];
+    va_list ap;
+    if (!drv_sta_path[0])
+        return -1;
+    va_start(ap, fmt);
+    int n = vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+    int fd = open(drv_sta_path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0 || write(fd, line, (size_t)n) != n) {
+        if (stats_drv_sta_err++ < 5)
+            fprintf(stderr, "bridge: inject_sta \"%.*s\": %s\n", n - 1, line,
+                    strerror(errno));
+        if (fd >= 0) close(fd);
+        return -1;
+    }
+    close(fd);
+    return 0;
+}
+
+#define MAC_FMT "%02x:%02x:%02x:%02x:%02x:%02x"
+#define MAC_ARG(m) (m)[0], (m)[1], (m)[2], (m)[3], (m)[4], (m)[5]
+
+/* The station's entry as the driver should have it. */
+static void drv_sta_push(struct air_sta_ent *e, uint64_t now)
+{
+    unsigned win = 64;
+    for (int t = 0; t < 8; t++)
+        if ((e->ba_tids & (1u << t)) && e->ba_win[t] && e->ba_win[t] < win)
+            win = e->ba_win[t];
+    if (e->ampdu_exp <= 3 && (8u << e->ampdu_exp) < win)
+        win = 8u << e->ampdu_exp;
+    unsigned density = e->ampdu_density <= 7 ? e->ampdu_density : 6; /* 8 us */
+    if (drv_sta_cmd("add " MAC_FMT " 0x%02x %u %u\n", MAC_ARG(e->mac),
+                    e->ba_tids, win - 1, density) == 0)
+        e->drv_added = 1;
+    e->drv_refresh_ms = now;
+}
+
+static void drv_sta_del(struct air_sta_ent *e)
+{
+    if (e->drv_added)
+        drv_sta_cmd("del " MAC_FMT "\n", MAC_ARG(e->mac));
+    e->drv_added = 0;
+    e->ba_tids = e->bar_sent = e->hole = 0;
+}
+
+/* Once a second: register new stations, refresh, drop the gone. */
+static void drv_sta_tick(uint64_t now)
+{
+    static uint64_t last;
+    if (!drv_sta_path[0] || now - last < 1000)
+        return;
+    last = now;
+    for (int i = 0; i < AIR_STA_MAX; i++) {
+        struct air_sta_ent *e = &air_sta[i];
+        if (!e->seen_ms)
+            continue;
+        if (now - e->seen_ms > AIR_STA_TTL_MS) {
+            if (e->drv_added)
+                drv_sta_del(e);
+            continue;
+        }
+        if (!e->drv_added || now - e->drv_refresh_ms >= DRV_STA_REFRESH_MS)
+            drv_sta_push(e, now);
+    }
+}
 
 /*
  * MACs that transmit on the hub (the VM AP, VM and simulated clients). An
@@ -308,6 +421,7 @@ static uint64_t stats_drop_err;         /* injects dropped: other write() error 
 static uint64_t stats_ba_forwarded;     /* -K: BlockAcks forwarded to the hub */
 static uint64_t stats_hub_ba_dropped;   /* BlockAcks from the hub, not injected */
 static uint64_t stats_ph_ampdu;         /* A-MPDU subframes heard on the air */
+static uint64_t stats_cap_drops;        /* kernel drops on the capture socket */
 static int is_blockack_frame(const uint8_t *frame, size_t frame_len);
 static uint64_t stats_addba_blocked;
 static uint64_t stats_addba_declined;   /* ADDBA Requests answered "declined" */    /* A-MPDU (ADDBA/DELBA) frames dropped */
@@ -391,6 +505,16 @@ static void stats_report(double elapsed_ms)
             (unsigned long long)stats_addba_blocked);
     }
 
+    {
+        struct tpacket_stats ps;
+        socklen_t pl = sizeof ps;
+        int cfd = cap_fd >= 0 ? cap_fd : raw_fd;
+        if (cfd >= 0 && getsockopt(cfd, SOL_PACKET, PACKET_STATISTICS, &ps, &pl) == 0)
+            stats_cap_drops += ps.tp_drops;     /* reading resets them */
+        if (stats_cap_drops)
+            fprintf(stderr, "bridge: capture socket drops (cumulative) %llu\n",
+                    (unsigned long long)stats_cap_drops);
+    }
     if (ack_unicast)
         fprintf(stderr, "bridge: txq (cumulative) | queued now %u | acked-unicast "
                 "%llu | dropped full=%llu age=%llu noq=%llu | waits %llu | "
@@ -401,6 +525,14 @@ static void stats_report(double elapsed_ms)
                 (unsigned long long)stats_txq_drop_noq,
                 (unsigned long long)stats_txq_eagain,
                 (unsigned long long)stats_forged_ignored);
+    if (drv_sta_path[0])
+        fprintf(stderr, "bridge: driver stations (cumulative) | tx status ok %llu "
+                "failed %llu (in BA sessions ok %llu) | BAR %llu | errors %llu\n",
+                (unsigned long long)stats_txs_ok,
+                (unsigned long long)stats_txs_fail,
+                (unsigned long long)stats_txs_ampdu_ok,
+                (unsigned long long)stats_bar_sent,
+                (unsigned long long)stats_drv_sta_err);
     if (ack_unicast) {
         uint64_t now = now_ms();
         for (int i = 0; i < AIR_STA_MAX; i++) {
@@ -408,10 +540,12 @@ static void stats_report(double elapsed_ms)
             if (!e->seen_ms || now - e->seen_ms > AIR_STA_TTL_MS)
                 continue;
             fprintf(stderr, "bridge: station %02x:%02x:%02x:%02x:%02x:%02x | "
-                    "signal %d dBm | MCS %d (penalty %d) | tx ok %llu failed %llu\n",
+                    "signal %d dBm | MCS %d (penalty %d) | tx ok %llu failed %llu"
+                    " | BA TIDs 0x%02x\n",
                     e->mac[0], e->mac[1], e->mac[2], e->mac[3], e->mac[4], e->mac[5],
                     e->have_rssi ? e->rssi_x16 / 16 : 0, e->mcs, e->penalty,
-                    (unsigned long long)e->tx_ok, (unsigned long long)e->tx_fail);
+                    (unsigned long long)e->tx_ok, (unsigned long long)e->tx_fail,
+                    e->ba_tids);
         }
     }
 
@@ -695,6 +829,7 @@ static void air_sta_seen(const uint8_t *mac, uint64_t now, int have_sig,
     for (int i = 0; i < AIR_STA_MAX; i++) {
         if (air_sta[i].seen_ms && memcmp(air_sta[i].mac, mac, 6) == 0) {
             if (now - air_sta[i].seen_ms > AIR_STA_TTL_MS) {   /* came back */
+                air_sta[i].ba_tids = air_sta[i].bar_sent = air_sta[i].hole = 0;
                 air_sta[i].have_rssi = 0;
                 air_sta[i].penalty = 0;
                 air_sta[i].sig_mcs = -1;
@@ -722,8 +857,10 @@ static void air_sta_seen(const uint8_t *mac, uint64_t now, int have_sig,
         }
     }
     int k = free_i >= 0 ? free_i : oldest_i;
+    drv_sta_del(&air_sta[k]);           /* the entry it replaces */
     memset(&air_sta[k], 0, sizeof(air_sta[k]));
     memcpy(air_sta[k].mac, mac, 6);
+    air_sta[k].ampdu_exp = air_sta[k].ampdu_density = 0xff;
     air_sta[k].seen_ms = now;
     air_sta[k].mcs = -1;
     air_sta[k].sig_mcs = -1;
@@ -1125,8 +1262,10 @@ static int open_raw_socket(const char *iface)
          * queues decide the order (see TXQ_*), and give the capture side
          * room for uplink bursts while the radio is busy. FORCE needs
          * CAP_NET_ADMIN; fall back to the capped plain option. */
-        int sndbuf = TXQ_SNDBUF, rcvbuf = 4 << 20;
-        if (setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf)) < 0)
+        int sndbuf = drv_sta_path[0] ? TXQ_SNDBUF_AGG : TXQ_SNDBUF;
+        int rcvbuf = 4 << 20;
+        if (setsockopt(fd, SOL_SOCKET, SO_SNDBUFFORCE, &sndbuf, sizeof(sndbuf)) < 0 &&
+            setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf)) < 0)
             fprintf(stderr, "bridge: SO_SNDBUF: %s\n", strerror(errno));
         if (setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &rcvbuf, sizeof(rcvbuf)) < 0)
             setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
@@ -1512,6 +1651,8 @@ static int build_inject_rtap_noack(uint8_t *buf, uint8_t medium_rate_code)
  * Process a single hub message (payload after the 4-byte length prefix).
  * Validates, filters by channel, and injects the frame.
  */
+static void session_frame_dropped(const struct txq_ent *e);
+
 static void txq_free_head(struct txq *q)
 {
     free(q->ent[q->head].buf);
@@ -1543,6 +1684,7 @@ static void txq_push(const uint8_t *ra, const uint8_t *buf, int rtap_len,
         q->head = q->count = 0;
     }
     if (q->count == TXQ_LEN) {          /* full: drop the oldest */
+        session_frame_dropped(&q->ent[q->head]);
         txq_free_head(q);
         stats_txq_drop_full++;
         q->used = 1;                    /* still ours: count is TXQ_LEN-1 */
@@ -1562,6 +1704,7 @@ static void txq_push(const uint8_t *ra, const uint8_t *buf, int rtap_len,
 static int txq_flush(void)
 {
     uint64_t now = now_ms();
+    static int burst;
     while (txq_total && raw_fd >= 0 && !raw_needs_reopen) {
         struct txq *q = NULL;
         unsigned qi = 0;
@@ -1569,10 +1712,13 @@ static int txq_flush(void)
             qi = (txq_rr + i) % TXQ_N;
             if (txqs[qi].used && txqs[qi].count) { q = &txqs[qi]; break; }
         }
+        if (q && qi != txq_rr)
+            burst = 0;
         if (!q)
             break;
         struct txq_ent *e = &q->ent[q->head];
         if (now - e->t_ms > TXQ_MAX_AGE_MS) {   /* stale: TCP has moved on */
+            session_frame_dropped(e);
             txq_free_head(q);
             stats_txq_drop_age++;
             continue;
@@ -1598,9 +1744,179 @@ static int txq_flush(void)
             stats_hp_air_bytes += e->len - e->rtap_len;
         }
         txq_free_head(q);
-        txq_rr = (qi + 1) % TXQ_N;      /* next receiver's turn */
+        /* Next receiver's turn - except that a station with a Block Ack
+         * session keeps it for a burst, so its frames sit together in the
+         * card's queue, where the MAC builds A-MPDUs from consecutive
+         * frames of one station and TID. */
+        if (q->used && q->count && ++burst < TXQ_BURST) {
+            struct air_sta_ent *bs = air_sta_find(q->ra, now);
+            if (bs && bs->ba_tids) {
+                txq_rr = qi;            /* qi stays first in the scan */
+                continue;
+            }
+        }
+        burst = 0;
+        txq_rr = (qi + 1) % TXQ_N;
     }
     return txq_total != 0;
+}
+
+/* ================================================================
+ *  Downlink Block Ack sessions (with the driver's injection stations)
+ * ================================================================ */
+
+/* QoS data frame: its TID and sequence number. 0 if it isn't one. */
+static int qos_tid_sn(const uint8_t *f, size_t len, int *tid, uint16_t *sn)
+{
+    if (len < 26 || (f[0] & 0x8c) != 0x88)      /* data, QoS subtype bit */
+        return 0;
+    size_t qo = ((f[1] & 0x03) == 0x03) ? 30 : 24;  /* 4-address: +6 */
+    if (len < qo + 2)
+        return 0;
+    *tid = f[qo] & 0x0f;
+    *sn = (uint16_t)((f[22] | (f[23] << 8)) >> 4);
+    return *tid < 8;
+}
+
+/* a is at or after b in the 12-bit sequence space (within half of it) */
+static int sn_at_or_after(uint16_t a, uint16_t b)
+{
+    return ((a - b) & 0xfff) < 2048;
+}
+
+/* Compressed BlockAckReq, RA = the station, TA = the session's AP address:
+ * the station releases everything before ssn from its reorder buffer and
+ * stops waiting for it. Sent twice, without ACK. */
+static void send_bar(struct air_sta_ent *e, int tid, uint16_t ssn)
+{
+    uint8_t b[INJECT_MAX_RTAP + 20];
+    int rl = build_inject_rtap_noack(b, VWIFI_DEFAULT_RATE);
+    uint8_t *f = b + rl;
+    f[0] = 0x84; f[1] = 0x00;                   /* control, BlockAckReq */
+    f[2] = 0x00; f[3] = 0x00;
+    memcpy(f + 4, e->mac, 6);
+    memcpy(f + 10, e->ba_ta[tid], 6);
+    uint16_t ctl = 0x0004 | (uint16_t)(tid << 12);   /* compressed */
+    f[16] = (uint8_t)ctl; f[17] = (uint8_t)(ctl >> 8);
+    f[18] = (uint8_t)(ssn << 4); f[19] = (uint8_t)(ssn >> 4);
+    for (int c = 0; c < 2; c++)
+        txq_push(e->mac, b, rl, (size_t)rl + 20);
+    e->bar_sent |= (uint8_t)(1u << tid);
+    e->bar_ssn[tid] = ssn;
+    stats_bar_sent++;
+}
+
+/* Move the window to ssn unless a BAR already did (or went further). */
+static void bar_to(struct air_sta_ent *e, int tid, uint16_t ssn)
+{
+    if ((e->bar_sent & (1u << tid)) &&
+        sn_at_or_after(e->bar_ssn[tid], ssn))
+        return;
+    send_bar(e, tid, ssn);
+}
+
+/* A queued frame thrown away before it was sent (queue full / too old). If
+ * it belongs to a session, the station will wait for it in vain: remember
+ * the hole; the BAR goes out once a later frame of the session has gone
+ * (see session_tx_status), so frames before the hole aren't skipped. */
+static void session_frame_dropped(const struct txq_ent *qe)
+{
+    int tid; uint16_t sn;
+    const uint8_t *f = qe->buf + qe->rtap_len;
+    if (!drv_sta_path[0] || !qos_tid_sn(f, qe->len - qe->rtap_len, &tid, &sn))
+        return;
+    struct air_sta_ent *e = air_sta_find(f + 4, now_ms());
+    if (!e || !(e->ba_tids & (1u << tid)))
+        return;
+    uint16_t next = (sn + 1) & 0xfff;
+    if (!(e->hole & (1u << tid)) || sn_at_or_after(next, e->hole_ssn[tid]))
+        e->hole_ssn[tid] = next;
+    e->hole |= (uint8_t)(1u << tid);
+}
+
+/* TX status of an injected frame (f = the frame as sent). */
+static void session_tx_status(const uint8_t *f, size_t len, int failed)
+{
+    int tid; uint16_t sn;
+    if (failed) stats_txs_fail++; else stats_txs_ok++;
+    if (!qos_tid_sn(f, len, &tid, &sn))
+        return;
+    struct air_sta_ent *e = air_sta_find(f + 4, now_ms());
+    if (!e || !(e->ba_tids & (1u << tid)))
+        return;
+    if (!failed)
+        stats_txs_ampdu_ok++;
+    if ((e->hole & (1u << tid)) && sn_at_or_after(sn, e->hole_ssn[tid])) {
+        e->hole &= (uint8_t)~(1u << tid);
+        bar_to(e, tid, e->hole_ssn[tid]);
+    }
+    if (failed)              /* the card gave up on it: as mac80211 does */
+        bar_to(e, tid, (sn + 1) & 0xfff);
+}
+
+/* Block Ack action frames seen crossing the bridge. to_air: from the hub
+ * (the AP) to the air; else from the air (a station) to the hub. */
+static void session_action(const uint8_t *f, size_t len, int to_air)
+{
+    if (!drv_sta_path[0] || len < 27 || f[24] != 3)
+        return;
+    const uint8_t *sta_mac = to_air ? f + 4 : f + 10;
+    struct air_sta_ent *e = air_sta_find(sta_mac, now_ms());
+    if (!e)
+        return;
+    int act = f[25];
+    if (act == 1 && !to_air && len >= 33) {     /* ADDBA Response, station */
+        uint16_t status = (uint16_t)(f[27] | (f[28] << 8));
+        uint16_t par = (uint16_t)(f[29] | (f[30] << 8));
+        int tid = (par >> 2) & 0xf;
+        unsigned buf = (par >> 6) & 0x3ff;
+        if (tid >= 8)
+            return;
+        if (status == 0) {
+            e->ba_tids |= (uint8_t)(1u << tid);
+            e->ba_win[tid] = (uint8_t)(buf && buf < 64 ? buf : 64);
+            memcpy(e->ba_ta[tid], f + 4, 6);
+            e->bar_sent &= (uint8_t)~(1u << tid);
+            e->hole &= (uint8_t)~(1u << tid);
+            fprintf(stderr, "bridge: Block Ack session " MAC_FMT " -> " MAC_FMT
+                    " TID %d, %u frames: aggregating\n", MAC_ARG(f + 4),
+                    MAC_ARG(e->mac), tid, e->ba_win[tid]);
+        } else {
+            e->ba_tids &= (uint8_t)~(1u << tid);
+        }
+        drv_sta_push(e, now_ms());
+    } else if (act == 2 && len >= 28) {         /* DELBA */
+        uint16_t par = (uint16_t)(f[26] | (f[27] << 8));
+        int initiator = (par >> 11) & 1, tid = (par >> 12) & 0xf;
+        /* the AP ending its session, or the station refusing it */
+        if (tid < 8 && initiator == to_air && (e->ba_tids & (1u << tid))) {
+            e->ba_tids &= (uint8_t)~(1u << tid);
+            fprintf(stderr, "bridge: Block Ack session to " MAC_FMT " TID %d "
+                    "ended\n", MAC_ARG(e->mac), tid);
+            drv_sta_push(e, now_ms());
+        }
+    }
+}
+
+/* (Re)Association Request from the air: the station's A-MPDU limits. */
+static void session_assoc_req(const uint8_t *f, size_t len)
+{
+    int sub = (f[0] >> 4) & 0xf;
+    if (!drv_sta_path[0] || (f[0] & 0x0c) != 0 || (sub != 0 && sub != 2))
+        return;
+    struct air_sta_ent *e = air_sta_find(f + 10, now_ms());
+    if (!e)
+        return;
+    size_t p = 24 + (sub == 2 ? 10 : 4);
+    while (p + 2 <= len && p + 2 + f[p + 1] <= len) {
+        if (f[p] == 45 && f[p + 1] >= 3) {     /* HT Capabilities */
+            e->ampdu_exp = f[p + 4] & 0x03;
+            e->ampdu_density = (f[p + 4] >> 2) & 0x07;
+            break;
+        }
+        p += 2 + f[p + 1];
+    }
+    e->ba_tids = e->bar_sent = e->hole = 0;     /* a new association */
 }
 
 /*
@@ -1772,6 +2088,9 @@ static void process_hub_message(const uint8_t *payload, uint32_t payload_len)
                     "(ADDBA/DELBA) -> forcing non-aggregated (-a to allow)\n");
         return;
     }
+
+    if (!block_ampdu && is_ba_action_frame(frame, frame_len))
+        session_action(frame, frame_len, 1);
 
     /* Record echo hash before injection (the -U queue records at send) */
     if (!ack_unicast)
@@ -1982,6 +2301,13 @@ static void log_blockack(const uint8_t *frame, size_t frame_len)
 #undef BA_OCT
 }
 
+/* Set by handle_phys_data when it read a packet: the main loop drains the
+ * socket in one wake-up. One packet per poll() could not keep up with a
+ * driver that reports a TX status for every injected frame (each status is
+ * a copy of the frame on this socket): the receive queue overflowed and
+ * statuses and uplink frames alike were dropped. */
+static int phys_got;
+
 static void handle_phys_data(void)
 {
     uint8_t buf[8 + VWIFI_MAX_FRAME_SIZE + 64];
@@ -1996,7 +2322,9 @@ static void handle_phys_data(void)
     uint32_t len_be;
     uint8_t sendbuf[4 + sizeof(hdr) + VWIFI_MAX_FRAME_SIZE];
 
-    nread = read(cap_fd >= 0 ? cap_fd : raw_fd, buf, sizeof(buf));
+    nread = recv(cap_fd >= 0 ? cap_fd : raw_fd, buf, sizeof(buf), MSG_DONTWAIT);
+    if (nread > 0)
+        phys_got = 1;
     if (nread <= 0) {
         if (nread < 0 && (errno == EAGAIN || errno == EINTR))
             return;
@@ -2028,8 +2356,11 @@ static void handle_phys_data(void)
                            ((uint32_t)buf[6] << 16) | ((uint32_t)buf[7] << 24);
         if ((present & (1u << 15)) && !(present & 0x7fffu)) {
             uint16_t txf = (uint16_t)(buf[8] | (buf[9] << 8));
-            if (!(frame[4] & 0x01))
+            if (!(frame[4] & 0x01)) {
                 sta_tx_status(frame + 4, txf & 0x0001, now_ms());
+                if (drv_sta_path[0])
+                    session_tx_status(frame, frame_len, txf & 0x0001);
+            }
             return;
         }
     }
@@ -2135,6 +2466,11 @@ static void handle_phys_data(void)
             else
                 air_sta_seen(frame + 10, now, rt_info.has_signal,
                              rt_info.signal_dbm);
+        }
+        if (drv_sta_path[0]) {
+            session_assoc_req(frame, frame_len);
+            if (!block_ampdu && is_ba_action_frame(frame, frame_len))
+                session_action(frame, frame_len, 0);
         }
     }
 
@@ -2358,15 +2694,17 @@ static void usage(const char *prog)
         "                   Each BlockAck is decoded to stderr (TID/SSN/acked)\n"
         "                   without needing -v; grep 'bridge: BA'. Count also\n"
         "                   shown in the -S report as ba=<n>. (Implies -a.)\n"
-        "  -a               Allow A-MPDU (802.11n Block-Ack) session setup for the\n"
-        "                   bridged peer. DEFAULT is to BLOCK it: aggregated\n"
-        "                   downlink can't survive single-shot monitor injection\n"
-        "                   (client decodes none of it -> BlockAcks acked=0/64),\n"
-        "                   so ADDBA/DELBA are dropped both ways to force the\n"
-        "                   STA<->AP link non-aggregated. VM<->VM links (not via\n"
-        "                   this bridge) keep aggregating. Use -a to re-run the -K\n"
-        "                   experiment. A legacy AP never sends these, so the\n"
-        "                   default is a no-op there.\n"
+        "  -a               Allow A-MPDU (802.11n Block-Ack) session setup between\n"
+        "                   the AP and air stations. Default: answer every ADDBA\n"
+        "                   Request with \"declined\" (no aggregation). With -U on\n"
+        "                   the patched MT7612U driver (drivers/mt76x2u-inject)\n"
+        "                   sessions work both ways: the card sends the downlink\n"
+        "                   as A-MPDUs and the bridge sends BlockAckReqs for lost\n"
+        "                   frames. On other cards the downlink stays single\n"
+        "                   frames inside the session.\n"
+        "  -g               With -U: don't use the patched driver's injection\n"
+        "                   stations even if it is loaded (no TX status from an\n"
+        "                   MT7612U, no downlink A-MPDU).\n"
         "  -C <iface>       Capture from <iface> instead of the inject\n"
         "                   interface (which then only injects). Use a\n"
         "                   monitor vif on the ACK radio: it decodes every\n"
@@ -2399,7 +2737,7 @@ int main(int argc, char *argv[])
     /* Reset getopt to start scanning from argv[3] */
     optind = 3;
 
-    while ((opt = getopt(argc, argv, "c:w:s:n:b:m:r:R:M:D:S:C:T:LAKUavh")) != -1) {
+    while ((opt = getopt(argc, argv, "c:w:s:n:b:m:r:R:M:D:S:C:T:LAKUagvh")) != -1) {
         switch (opt) {
         case 'b': {
             unsigned int m[6];
@@ -2508,6 +2846,9 @@ int main(int argc, char *argv[])
         case 'a':
             block_ampdu = 0;
             break;
+        case 'g':
+            drv_sta_off = 1;
+            break;
         case 'C':
             cap_ifname = optarg;
             break;
@@ -2596,6 +2937,28 @@ int main(int argc, char *argv[])
     }
     fprintf(stderr, "bridge: connected to hub %s (fd=%d, node=%s)\n",
             hub_path, hub_fd, node_id);
+    /* The patched MT7612U driver's injection stations (see drv_sta_path). */
+    if (ack_unicast && !drv_sta_off) {
+        char link[256], ppath[300];
+        snprintf(ppath, sizeof ppath, "/sys/class/net/%s/phy80211", ifname);
+        ssize_t ln = readlink(ppath, link, sizeof link - 1);
+        if (ln > 0) {
+            link[ln] = '\0';
+            const char *phy = strrchr(link, '/');
+            phy = phy ? phy + 1 : link;
+            snprintf(drv_sta_path, sizeof drv_sta_path,
+                     "/sys/kernel/debug/ieee80211/%s/mt76/inject_sta", phy);
+            if (access(drv_sta_path, W_OK) != 0)
+                drv_sta_path[0] = '\0';
+        }
+        if (drv_sta_path[0]) {
+            drv_sta_cmd("flush\n");
+            fprintf(stderr, "bridge: driver injection stations (%s): TX status "
+                    "per frame%s\n", drv_sta_path,
+                    block_ampdu ? "" : ", A-MPDU in Block Ack sessions");
+        }
+    }
+
     /* Validate monitor mode and open raw capture/inject socket */
     if (check_monitor_mode(ifname) < 0)
         goto out;
@@ -2678,8 +3041,16 @@ int main(int argc, char *argv[])
                 handle_hub_data();
 
             /* Physical -> hub */
-            if (pfds[0].revents & POLLIN)
-                handle_phys_data();
+            if (pfds[0].revents & POLLIN) {
+                for (int k = 0; k < 256; k++) {
+                    phys_got = 0;
+                    handle_phys_data();
+                    if (!phys_got || raw_needs_reopen)
+                        break;
+                }
+            }
+
+            drv_sta_tick(now_ms());
 
             /* Queued downlink: send what the radio has room for (also on the
              * 50 ms timeout, so stale frames age out without new traffic). */
@@ -2703,6 +3074,8 @@ int main(int argc, char *argv[])
     stats_report(0);
 
 out:
+    if (drv_sta_path[0])
+        drv_sta_cmd("flush\n");
     if (hub_fd >= 0) close(hub_fd);
     if (raw_fd >= 0) close(raw_fd);
     if (cap_fd >= 0) close(cap_fd);
