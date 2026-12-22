@@ -286,6 +286,14 @@ qemu-system-x86_64 -machine q35 -m 2048 \
 
 See `CHEATSHEET.md` for more ready-to-run command lines.
 
+### Channel announcements
+
+The hub delivers to each peer only what is on the channel that peer last transmitted on. A
+guest using the card in monitor mode transmits nothing, so after `iw set channel` it would
+keep hearing the channel its last scan ended on. The device sends the hub a header-only
+message (frame_len 0, abi/vwifi.h) whenever the synthesizer lands on a new channel and on
+connecting; the exit log counts them (`chan-announces`).
+
 ## Debugging
 
 ### Viewing Register Accesses

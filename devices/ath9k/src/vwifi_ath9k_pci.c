@@ -207,6 +207,7 @@ struct VwifiAth9kState {
     uint64_t tx_frames_processed;
     uint64_t rx_frames_injected;
     uint64_t tx_frames_to_medium;
+    uint64_t chan_announces;            /* header-only channel announcements sent */
     uint64_t rx_frames_from_medium;
     uint64_t rx_overruns;           /* frames lost to a full RX ring */
 
@@ -344,6 +345,8 @@ static inline void vwifi_ath9k_reg_write_raw(VwifiAth9kState *s, hwaddr addr,
  * in several passes (some intermediate/analog writes are not clean channel
  * values), so clamping to the band rejects garbage rather than latching it.
  */
+static void vwifi_ath9k_announce_channel(VwifiAth9kState *s);
+
 static void vwifi_ath9k_synth_set_channel(VwifiAth9kState *s, uint32_t reg32)
 {
     uint32_t channel_sel;
@@ -375,6 +378,7 @@ static void vwifi_ath9k_synth_set_channel(VwifiAth9kState *s, uint32_t reg32)
         s->current_channel_flags = VWIFI_CHAN_FLAG_2GHZ;
         vwifi_ath9k_trace("CHANNEL: tuned to %u MHz (synth 0x%08x)",
                           freq, reg32);
+        vwifi_ath9k_announce_channel(s);
     }
 }
 
@@ -555,6 +559,7 @@ static void vwifi_ath9k_chr_event(void *opaque, QEMUChrEvent ev)
         s->medium_connected  = true;
         s->medium_rxbuf_used = 0;
         vwifi_ath9k_send_hello(s);
+        vwifi_ath9k_announce_channel(s);
         qemu_log_mask(LOG_GUEST_ERROR,
                       "vwifi-ath9k: medium connected "
                       "(node_id=%s, MAC %02x:%02x:%02x:%02x:%02x:%02x)\n",
@@ -579,6 +584,40 @@ static void vwifi_ath9k_chr_event(void *opaque, QEMUChrEvent ev)
  */
 static void vwifi_ath9k_send_rate(VwifiAth9kState *s, const uint8_t *frame,
                                    uint16_t frame_len, uint8_t rate_code);
+
+/*
+ * Tell the hub our channel without putting anything on the air: a header
+ * with frame_len 0 (abi/vwifi.h). The hub delivers to each peer only what
+ * is on the channel that peer last transmitted on, so a guest running the
+ * card in monitor mode (which transmits nothing) would otherwise keep
+ * hearing whatever channel its last scan ended on after it retunes.
+ */
+static void vwifi_ath9k_announce_channel(VwifiAth9kState *s)
+{
+    struct vwifi_frame_hdr hdr;
+    uint8_t buf[4 + VWIFI_HDR_SIZE];
+
+    if (!s->medium_connected || !s->current_channel_freq) {
+        return;
+    }
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic = VWIFI_MAGIC;
+    hdr.version = VWIFI_VERSION;
+    memcpy(hdr.tx_mac, s->our_mac, 6);
+    hdr.rate_code = VWIFI_DEFAULT_RATE;
+    hdr.rssi = VWIFI_DEFAULT_RSSI;
+    hdr.tsf_lo = s->tsf_lo;
+    hdr.tsf_hi = s->tsf_hi;
+    hdr.channel_freq = s->current_channel_freq;
+    hdr.channel_flags = s->current_channel_flags;
+    stl_be_p(buf, VWIFI_HDR_SIZE);
+    memcpy(buf + 4, &hdr, VWIFI_HDR_SIZE);
+    if (qemu_chr_fe_write_all(&s->chr, buf, sizeof(buf)) == (int)sizeof(buf)) {
+        s->chan_announces++;
+        vwifi_ath9k_trace("CHANNEL: announced %u MHz to the hub",
+                          s->current_channel_freq);
+    }
+}
 
 static void vwifi_ath9k_send(VwifiAth9kState *s, const uint8_t *frame,
                               uint16_t frame_len)
@@ -2195,7 +2234,10 @@ static bool vwifi_ath9k_process_msg(VwifiAth9kState *s,
         vwifi_ath9k_warn("MEDIUM RX: unknown version %u", hdr.version);
         return false;
     }
-    if (hdr.frame_len == 0 || hdr.frame_len > VWIFI_MAX_FRAME_SIZE) {
+    if (hdr.frame_len == 0) {
+        return false;           /* a channel announcement an old hub forwarded */
+    }
+    if (hdr.frame_len > VWIFI_MAX_FRAME_SIZE) {
         vwifi_ath9k_warn("MEDIUM RX: bad frame_len %u", hdr.frame_len);
         return false;
     }
@@ -3117,12 +3159,13 @@ static void vwifi_ath9k_exit(PCIDevice *pci_dev)
                   "TX: %" PRIu64 " RX: %" PRIu64 " "
                   "medium-TX: %" PRIu64 " medium-RX: %" PRIu64 " "
                   "modelled: %" PRIu64 " retries: %" PRIu64 " failed: %" PRIu64 " "
-                  "ccmp-accel: %" PRIu64 " ccmp-soft: %" PRIu64 "\n",
+                  "ccmp-accel: %" PRIu64 " ccmp-soft: %" PRIu64 " "
+                  "chan-announces: %" PRIu64 "\n",
                   s->read_count, s->write_count,
                   s->tx_frames_processed, s->rx_frames_injected,
                   s->tx_frames_to_medium, s->rx_frames_from_medium,
                   s->tx_modelled, s->tx_retries, s->tx_failed,
-                  s->ccm.hw_frames, s->ccm.sw_frames);
+                  s->ccm.hw_frames, s->ccm.sw_frames, s->chan_announces);
     vwifi_ccm_cache_free(&s->ccm);
 }
 
