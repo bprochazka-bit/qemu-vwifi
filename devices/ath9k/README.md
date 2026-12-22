@@ -283,10 +283,14 @@ standalone beacon-only mode with an auto-generated MAC address.
 - `off`: no notion of time (566 / 631 and 545 Mbit/s in the same test).
 - Radios on one channel share it: the device asks the hub for air reports
   ("Shared airtime" in [`medium/README.md`](../../medium/README.md#shared-airtime))
-  and never books the air earlier than the channel's clock. With it, one ath9k
-  link alone moves ~48 up / ~27 down: the client's TCP ACKs, mostly sent one
-  frame at a time, now take turns with the AP's aggregates.
-- The exit log line counts `air-ms`, `air-waits` and `air-reports`.
+  and never books the air earlier than the channel's clock. One ath9k link
+  alone (2x MCS 7, 65 Mbit/s): 48-50 Mbit/s each way; both ways at once
+  27 + 27.
+- The exit log line counts `air-ms`, `air-waits`, `air-reports` and
+  `rx-overruns`. The counters are also QOM properties, readable live
+  (`qom-get` on the device): `stat-tx-frames`, `stat-rx-medium`,
+  `stat-rx-frames`, `stat-rx-overruns`, `stat-tx-modelled`, `stat-tx-retries`,
+  `stat-tx-failed`, `stat-air-ns`, `stat-air-waits`, `stat-air-reports`.
 
 ### Full multi-VM example
 

@@ -425,6 +425,29 @@ static void vwifi_ath9k_update_irq(VwifiAth9kState *s)
     pci_set_irq(&s->parent_obj, level ? 1 : 0);
 }
 
+/*
+ * AR_ISR's TX bits summarise the per-queue secondary registers: set while
+ * any queue's bit is, cleared with the last of them (which is why the
+ * driver never writes them back to AR_ISR itself).
+ */
+static void vwifi_ath9k_isr_summary(VwifiAth9kState *s)
+{
+    static const struct { uint32_t mask, bit; } sum[] = {
+        { AR_ISR_S0_QCU_TXOK,   AR_ISR_TXOK },
+        { AR_ISR_S0_QCU_TXDESC, AR_ISR_TXDESC },
+        { AR_ISR_S1_QCU_TXERR,  AR_ISR_TXERR },
+        { AR_ISR_S1_QCU_TXEOL,  AR_ISR_TXEOL },
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(sum); i++) {
+        uint32_t sec = i < 2 ? s->isr_s0 : s->isr_s1;   /* S0: 0-1, S1: 2-3 */
+        if (sec & sum[i].mask) {
+            s->isr |= sum[i].bit;
+        } else {
+            s->isr &= ~sum[i].bit;
+        }
+    }
+}
+
 static void vwifi_ath9k_raise_irq(VwifiAth9kState *s, uint32_t isr_bits)
 {
     s->isr |= isr_bits;
@@ -2489,17 +2512,25 @@ static uint64_t vwifi_ath9k_mmio_read(void *opaque, hwaddr addr, unsigned size)
     case AR_TSF_U32:
         return (uint32_t)(vwifi_ath9k_tsf_now(s) >> 32);
 
-    /* Interrupts – ISR is read-to-clear */
+    /*
+     * Interrupt status. On AR5416..AR9287 (no AR_ISR_RAC, which the
+     * driver uses only from AR9300 on) reading has no side effect: the
+     * driver reads AR_ISR and the secondary registers, writes the bits
+     * it saw back to clear them, then reads AR_ISR once more to flush the
+     * write (ar9002_hw_get_isr). Clearing on read made that flush read
+     * drop any interrupt raised since the first one - a TX completion
+     * from the air timer, between two of the driver's accesses, lost its
+     * TXOK while the queue bit stayed in AR_ISR_S0, so the driver never
+     * reaped those frames: the aggregation window stalled until ath9k's
+     * tx-hang watchdog reset the chip, ~2 s later.
+     */
     case AR_ISR:
-        val = s->isr;
-        s->isr = 0;
-        vwifi_ath9k_update_irq(s);
-        return val;
+        return s->isr;
     case AR_ISR_S0:
-        val = s->isr_s0; s->isr_s0 = 0;
+        val = s->isr_s0;
         break;
     case AR_ISR_S1:
-        val = s->isr_s1; s->isr_s1 = 0;
+        val = s->isr_s1;
         break;
     case AR_ISR_S2:
     case AR_ISR_S3:
@@ -2820,6 +2851,17 @@ static void vwifi_ath9k_mmio_write(void *opaque, hwaddr addr, uint64_t val64,
                         val, s->isr, s->isr & ~val);
         }
         s->isr &= ~val;
+        vwifi_ath9k_isr_summary(s);
+        vwifi_ath9k_update_irq(s);
+        break;
+    case AR_ISR_S0:                     /* write-to-clear, per queue */
+        s->isr_s0 &= ~val;
+        vwifi_ath9k_isr_summary(s);
+        vwifi_ath9k_update_irq(s);
+        break;
+    case AR_ISR_S1:
+        s->isr_s1 &= ~val;
+        vwifi_ath9k_isr_summary(s);
         vwifi_ath9k_update_irq(s);
         break;
 
@@ -3211,6 +3253,27 @@ static void vwifi_ath9k_realize(PCIDevice *pci_dev, Error **errp)
 
     /* Create beacon timer (Phase 2 standalone self-injection) */
     s->air_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, vwifi_ath9k_air_timer, s);
+
+    /* Counters, readable live with qom-get (as vwifi-mt76's stat-*). */
+    {
+        static const struct { const char *name; size_t off; } stats[] = {
+            { "stat-tx-frames",     offsetof(VwifiAth9kState, tx_frames_to_medium) },
+            { "stat-rx-medium",     offsetof(VwifiAth9kState, rx_frames_from_medium) },
+            { "stat-rx-frames",     offsetof(VwifiAth9kState, rx_frames_injected) },
+            { "stat-rx-overruns",   offsetof(VwifiAth9kState, rx_overruns) },
+            { "stat-tx-modelled",   offsetof(VwifiAth9kState, tx_modelled) },
+            { "stat-tx-retries",    offsetof(VwifiAth9kState, tx_retries) },
+            { "stat-tx-failed",     offsetof(VwifiAth9kState, tx_failed) },
+            { "stat-air-ns",        offsetof(VwifiAth9kState, air_ns) },
+            { "stat-air-waits",     offsetof(VwifiAth9kState, air_waits) },
+            { "stat-air-reports",   offsetof(VwifiAth9kState, air_reports) },
+        };
+        for (size_t i = 0; i < ARRAY_SIZE(stats); i++) {
+            object_property_add_uint64_ptr(OBJECT(s), stats[i].name,
+                                           (uint64_t *)((char *)s + stats[i].off),
+                                           OBJ_PROP_FLAG_READ);
+        }
+    }
     s->beacon_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL,
                                    vwifi_ath9k_beacon_timer_cb, s);
 
@@ -3274,13 +3337,14 @@ static void vwifi_ath9k_exit(PCIDevice *pci_dev)
                   "modelled: %" PRIu64 " retries: %" PRIu64 " failed: %" PRIu64 " "
                   "ccmp-accel: %" PRIu64 " ccmp-soft: %" PRIu64 " "
                   "chan-announces: %" PRIu64 " air-ms: %" PRIu64 " air-waits: %" PRIu64
-                  " air-reports: %" PRIu64 "\n",
+                  " air-reports: %" PRIu64 " rx-overruns: %" PRIu64 "\n",
                   s->read_count, s->write_count,
                   s->tx_frames_processed, s->rx_frames_injected,
                   s->tx_frames_to_medium, s->rx_frames_from_medium,
                   s->tx_modelled, s->tx_retries, s->tx_failed,
                   s->ccm.hw_frames, s->ccm.sw_frames, s->chan_announces,
-                  s->air_ns / 1000000, s->air_waits, s->air_reports);
+                  s->air_ns / 1000000, s->air_waits, s->air_reports,
+                  s->rx_overruns);
     vwifi_ccm_cache_free(&s->ccm);
 }
 
