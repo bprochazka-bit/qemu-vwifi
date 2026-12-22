@@ -28,8 +28,12 @@ A-MPDU pays the access and the BlockAck once. The driver may run 4 ms ahead of
 that; past it the data endpoints NAK, as a real card's TX FIFO fills, and wake
 when the backlog is down to 2 ms. So throughput follows the rate: two Linux
 guests at 2x2 MCS 15 (144 Mbit/s) move 116 / 115 Mbit/s, and a client forced to
-MCS 3 (26 Mbit/s) sends 23.9 (`airtime=off`: 497 / 287 and 456). Only a radio's
-own airtime is modelled: two radios on one channel don't slow each other.
+MCS 3 (26 Mbit/s) sends 23.9 (`airtime=off`: 497 / 287 and 456). Radios on one
+channel share it: the device asks the hub for air reports (see "Shared airtime" in
+[`medium/README.md`](../../medium/README.md#shared-airtime)) and never books the air
+earlier than the channel's clock. Two links on one channel at once: 51.6 + 51.5
+Mbit/s; on channels 1 and 6: 109 + 109; one alone: ~106 (it now also waits for the
+client's TCP ACKs). `stat-air-reports` counts the reports used.
 `stat-air-ns` is the airtime booked, `stat-air-waits` the times the driver was
 held back.
 

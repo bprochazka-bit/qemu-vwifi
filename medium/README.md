@@ -280,6 +280,24 @@ wpa_supplicant has its own knobs (`mac_addr`, `preassoc_mac_addr`);
 both default to off, so a guest driving wpa_supplicant directly does not
 randomize at all.
 
+### Shared airtime
+
+Radios that model their own airtime (vwifi-ath9k and vwifi-mt76, property
+`airtime`) set `VWIFI_HELLO_FLAG_AIR` in their hello. The hub keeps a clock per
+primary channel: every frame it relays on that channel advances it by the
+frame's airtime (a channel access, preamble, the bytes at the rate code, SIFS +
+ACK for unicast; an A-MPDU pays the access, preamble and BlockAck once; control
+frames are counted with what they answer). While a channel is busy, the radios
+on it that asked get an air report at most once a millisecond - how far ahead
+the channel is booked (`abi/vwifi_link.h`). A device never books the air
+earlier than that, so radios on one channel wait for each other's frames, as
+CSMA makes them, and split the channel; a radio alone on its channel is not
+slowed. Measured with two independent mt76 links: 117 + 117 Mbit/s on one
+channel before, 51.6 + 51.5 now; 109 + 109 on channels 1 and 6. `SURVEY` shows
+each channel's `backlog`, `STATS` counts `air_reports`. Frames from a physical
+bridge count too (real stations share the channel). Retries a sender drew are
+not visible to the hub and are not counted.
+
 ### Site survey (channel utilisation)
 
 `SURVEY` reports per-channel airtime, the way `iw dev <if> survey dump`

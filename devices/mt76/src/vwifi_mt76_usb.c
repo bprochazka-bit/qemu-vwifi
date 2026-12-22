@@ -298,6 +298,7 @@ struct VwifiMt76State {
     uint32_t  air_naked;            /* those endpoints */
     uint64_t  air_ns;               /* airtime booked, total */
     uint64_t  air_waits;            /* times the driver was held back */
+    uint64_t  air_reports;          /* the hub's channel clock, received */
     uint16_t  agg_ref;              /* reference of the last aggregate sent */
     struct vwifi_ba_rx ba_rx;       /* Block Ack recipient (BlockAck responses) */
 
@@ -761,7 +762,8 @@ static void medium_hello(VwifiMt76State *s)
     memcpy(buf + 4, &magic, 4);
     memcpy(buf + 8, id, idl);
     buf[8 + idl - 1] = 0;
-    buf[8 + idl] = s->model_retries ? VWIFI_HELLO_FLAG_LINKS : 0;
+    buf[8 + idl] = (s->model_retries ? VWIFI_HELLO_FLAG_LINKS : 0) |
+                   (s->airtime ? VWIFI_HELLO_FLAG_AIR : 0);
     s->links.n = 0;             /* a new hub sends its own report */
     qemu_chr_fe_write_all(&s->chr, buf, 8 + idl + 1);
 }
@@ -1214,8 +1216,9 @@ static unsigned rate_kbps(uint16_t rate)
  * at most AIR_FIFO_NS ahead of it: past that the data endpoints NAK, the
  * way a real card's TX FIFO fills, until air_timer wakes them. So a
  * lower rate or more retries now cost throughput, which before they did
- * not (the medium has no notion of time). Own airtime only: two radios on
- * one channel do not slow each other.
+ * not (the medium has no notion of time). Radios on one channel share it:
+ * the hub's air reports (abi/vwifi_link.h) move air_free up to the
+ * channel's clock, so each waits for the others' frames too.
  */
 #define AIR_ACCESS_US   (34 + 68)               /* AIFS(BE) + CWmin 15 / 2 slots */
 #define AIR_FIFO_NS     (4 * 1000 * 1000)
@@ -1746,6 +1749,17 @@ static void medium_process(VwifiMt76State *s, const uint8_t *msg, uint32_t len)
     if (len >= 4) {                 /* a link report (abi/vwifi_link.h) */
         uint32_t magic;
         memcpy(&magic, msg, 4);
+        if (magic == VWIFI_AIR_MAGIC) {     /* shared airtime */
+            struct vwifi_air_report r;
+            if (vwifi_air_parse(&r, msg, len) == 0 && s->airtime &&
+                r.freq == s->freq) {
+                int64_t until = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                                (int64_t)r.backlog_us * 1000;
+                s->air_free = MAX(s->air_free, until);
+                s->air_reports++;
+            }
+            return;
+        }
         if (magic == VWIFI_LINKS_MAGIC) {
             if (vwifi_links_parse(&s->links, msg, len) < 0) {
                 TRACE(s, "malformed link report (%u bytes)", len);
@@ -2122,6 +2136,7 @@ static void mt76_realize(USBDevice *dev, Error **errp)
     object_property_add_uint64_ptr(OBJECT(s), "stat-rx-paused", &s->rx_paused, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-air-ns", &s->air_ns, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-air-waits", &s->air_waits, OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(OBJECT(s), "stat-air-reports", &s->air_reports, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-rx-backlog-max", &s->rx_backlog_max, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-rxq-wait-us", &s->rxq.wait_us, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-rxq-waits", &s->rxq.wait_n, OBJ_PROP_FLAG_READ);

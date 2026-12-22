@@ -345,4 +345,89 @@ vwifi_links_find(const struct vwifi_links *links, const uint8_t *ra)
     return NULL;
 }
 
+/* -------------------------------------------------------------------
+ *  Shared airtime (VWIFI_HELLO_FLAG_AIR)
+ *
+ *  A radio that models its own airtime (vwifi-ath9k, vwifi-mt76:
+ *  property airtime) books the air for every frame it sends and holds
+ *  its driver back once it is a few ms ahead. That alone ignores the
+ *  other radios on the channel: two of them each got the whole channel.
+ *  So the hub keeps one clock per primary channel, advanced by every
+ *  frame it relays on that channel (vwifi_air_cost_us below), and sends
+ *  the radios that ask for it (VWIFI_HELLO_FLAG_AIR in the hello) an air
+ *  report at most once per VWIFI_AIR_REPORT_US while the channel is
+ *  busy:
+ *
+ *    [uint32 net-order length][struct vwifi_air_report]
+ *
+ *  backlog_us is how far ahead of now that channel is booked. A radio
+ *  on that channel treats the air as busy at least that long (it never
+ *  books earlier than the channel's clock), so radios sharing a channel
+ *  wait on the same clock and split it between them, as CSMA makes them;
+ *  a radio alone on its channel sees only its own frames there.
+ *
+ *  The cost is that of the device models: a channel access (AIFS + mean
+ *  CWmin backoff), the preamble, the bytes at the rate code and, for a
+ *  unicast frame, SIFS + ACK; an A-MPDU pays the access, preamble and
+ *  BlockAck once, on its last subframe. Control frames (ACK, BlockAck)
+ *  are already counted with the frame they answer. Retries the sender
+ *  drew are not visible here and are not counted.
+ * ------------------------------------------------------------------- */
+#define VWIFI_AIR_MAGIC          0x41495756  /* "VWIA" */
+#define VWIFI_AIR_REPORT_US      1000
+
+struct vwifi_air_report {
+    uint32_t    magic;              /* VWIFI_AIR_MAGIC, host byte order */
+    uint16_t    freq;               /* primary channel, MHz */
+    uint16_t    radios;             /* radios that sent on it lately */
+    uint32_t    backlog_us;         /* booked ahead of now */
+} __attribute__((packed));
+
+#define VWIFI_AIR_ACCESS_US      (34 + 68)
+
+static inline double vwifi_rate_mbps(uint8_t code)
+{
+    for (int i = 0; i < VWIFI_NUM_RATES; i++) {
+        if (vwifi_rate_table[i].code == code) {
+            return vwifi_rate_table[i].mbps;
+        }
+    }
+    return 6.0;
+}
+
+/* Airtime of one frame as the hub sees it. ampdu/last from the medium
+ * header flags; type is the 802.11 frame type (0 mgmt, 1 ctrl, 2 data). */
+static inline double vwifi_air_cost_us(uint8_t code, uint32_t bytes,
+                                       int type, int unicast,
+                                       int ampdu, int last)
+{
+    double pre = code >= 0x80 ? 40 : (code & 0xf0) == 0x10 ? 192 : 20;
+    double body = bytes * 8.0 / vwifi_rate_mbps(code);
+
+    if (type == 1) {
+        return 0;
+    }
+    if (ampdu) {
+        return (bytes + 8) * 8.0 / vwifi_rate_mbps(code) +
+               (last ? VWIFI_AIR_ACCESS_US + pre + 16 + 32 : 0);
+    }
+    return VWIFI_AIR_ACCESS_US + pre + body + (unicast ? 16 + 28 : 0);
+}
+
+static inline int vwifi_air_parse(struct vwifi_air_report *r,
+                                  const uint8_t *msg, uint32_t len)
+{
+    uint32_t magic;
+
+    if (len < sizeof(*r)) {
+        return -1;
+    }
+    memcpy(&magic, msg, 4);
+    if (magic != VWIFI_AIR_MAGIC) {
+        return -1;
+    }
+    memcpy(r, msg, sizeof(*r));
+    return 0;
+}
+
 #endif /* VWIFI_LINK_H */

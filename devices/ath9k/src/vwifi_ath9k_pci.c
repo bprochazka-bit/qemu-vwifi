@@ -224,7 +224,7 @@ struct VwifiAth9kState {
     int64_t  air_free;              /* ns: what has been booked on air ends */
     QEMUTimer *air_timer;           /* resumes the paused TX queues */
     uint32_t air_paused;            /* those queues */
-    uint64_t air_ns, air_waits;
+    uint64_t air_ns, air_waits, air_reports;
     struct vwifi_links links;
     uint64_t tx_modelled;           /* frames whose attempts were drawn */
     uint64_t tx_retries;            /* extra attempts among them */
@@ -507,7 +507,8 @@ static void vwifi_ath9k_send_hello(VwifiAth9kState *s)
     memcpy(hello_buf + 4, &hello_magic, 4);
     memcpy(hello_buf + 8, s->node_id, id_len);
     hello_buf[8 + id_len - 1] = '\0';
-    hello_buf[8 + id_len] = s->model_retries ? VWIFI_HELLO_FLAG_LINKS : 0;
+    hello_buf[8 + id_len] = (s->model_retries ? VWIFI_HELLO_FLAG_LINKS : 0) |
+                            (s->airtime ? VWIFI_HELLO_FLAG_AIR : 0);
     s->links.n = 0;             /* a new hub sends its own report */
 
     qemu_chr_fe_write_all(&s->chr, hello_buf, 4 + payload_len);
@@ -919,26 +920,18 @@ static bool vwifi_ath9k_rx_decrypt_tkip(VwifiAth9kState *s, const uint8_t *src,
  * AIR_FIFO_NS ahead of the booked airtime stops at the next frame (never
  * inside an aggregate) with TXE still set, as a busy QCU would, and
  * air_timer resumes it once half of that is left. So a lower rate costs
- * throughput; before, the medium had no notion of time. Own airtime only.
+ * throughput; before, the medium had no notion of time. Radios on one
+ * channel share it: the hub's air reports (abi/vwifi_link.h) move air_free
+ * up to the channel's clock.
  */
 #define AIR_ACCESS_US   (34 + 68)
 #define AIR_FIFO_NS     (4 * 1000 * 1000)
-
-static double vwifi_ath9k_rate_mbps(uint8_t code)
-{
-    for (int i = 0; i < VWIFI_NUM_RATES; i++) {
-        if (vwifi_rate_table[i].code == code) {
-            return vwifi_rate_table[i].mbps;
-        }
-    }
-    return 6.0;
-}
 
 static int64_t vwifi_ath9k_ppdu_ns(uint8_t code, size_t bytes, bool preamble)
 {
     int64_t pre = code >= 0x80 ? 40 : (code & 0xf0) == 0x10 ? 192 : 20;
     return (preamble ? pre * 1000 : 0) +
-           (int64_t)((double)bytes * 8 * 1000 / vwifi_ath9k_rate_mbps(code));
+           (int64_t)((double)bytes * 8 * 1000 / vwifi_rate_mbps(code));
 }
 
 static void vwifi_ath9k_air_book(VwifiAth9kState *s, int64_t ns)
@@ -2303,6 +2296,17 @@ static bool vwifi_ath9k_process_msg(VwifiAth9kState *s,
     if (msg_len >= 4) {
         uint32_t magic;
         memcpy(&magic, msg, 4);
+        if (magic == VWIFI_AIR_MAGIC) {     /* shared airtime */
+            struct vwifi_air_report r;
+            if (vwifi_air_parse(&r, msg, msg_len) == 0 && s->airtime &&
+                r.freq == s->current_channel_freq) {
+                int64_t until = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                                (int64_t)r.backlog_us * 1000;
+                s->air_free = MAX(s->air_free, until);
+                s->air_reports++;
+            }
+            return false;
+        }
         if (magic == VWIFI_LINKS_MAGIC) {
             if (vwifi_links_parse(&s->links, msg, msg_len) < 0) {
                 vwifi_ath9k_warn("MEDIUM RX: malformed link report (%u bytes)",
@@ -3269,13 +3273,14 @@ static void vwifi_ath9k_exit(PCIDevice *pci_dev)
                   "medium-TX: %" PRIu64 " medium-RX: %" PRIu64 " "
                   "modelled: %" PRIu64 " retries: %" PRIu64 " failed: %" PRIu64 " "
                   "ccmp-accel: %" PRIu64 " ccmp-soft: %" PRIu64 " "
-                  "chan-announces: %" PRIu64 " air-ms: %" PRIu64 " air-waits: %" PRIu64 "\n",
+                  "chan-announces: %" PRIu64 " air-ms: %" PRIu64 " air-waits: %" PRIu64
+                  " air-reports: %" PRIu64 "\n",
                   s->read_count, s->write_count,
                   s->tx_frames_processed, s->rx_frames_injected,
                   s->tx_frames_to_medium, s->rx_frames_from_medium,
                   s->tx_modelled, s->tx_retries, s->tx_failed,
                   s->ccm.hw_frames, s->ccm.sw_frames, s->chan_announces,
-                  s->air_ns / 1000000, s->air_waits);
+                  s->air_ns / 1000000, s->air_waits, s->air_reports);
     vwifi_ccm_cache_free(&s->ccm);
 }
 

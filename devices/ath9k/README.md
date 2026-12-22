@@ -281,8 +281,12 @@ standalone beacon-only mode with an auto-generated MAC address.
   guests at MCS 7 (65 Mbit/s) move 56.5 / 56.6 Mbit/s, a client forced to
   MCS 3 (26 Mbit/s) 22.9.
 - `off`: no notion of time (566 / 631 and 545 Mbit/s in the same test).
-- Own airtime only: radios on one channel don't slow each other.
-- The exit log line counts `air-ms` and `air-waits`.
+- Radios on one channel share it: the device asks the hub for air reports
+  ("Shared airtime" in [`medium/README.md`](../../medium/README.md#shared-airtime))
+  and never books the air earlier than the channel's clock. With it, one ath9k
+  link alone moves ~48 up / ~27 down: the client's TCP ACKs, mostly sent one
+  frame at a time, now take turns with the AP's aggregates.
+- The exit log line counts `air-ms`, `air-waits` and `air-reports`.
 
 ### Full multi-VM example
 

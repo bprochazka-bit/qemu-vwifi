@@ -530,6 +530,10 @@ struct peer {
     /* The peer models its own retries and gets link reports
      * (VWIFI_HELLO_FLAG_LINKS, abi/vwifi_link.h). */
     bool        wants_links;
+    /* The peer models its own airtime and gets air reports for its
+     * channel (VWIFI_HELLO_FLAG_AIR, abi/vwifi_link.h). */
+    bool        wants_air;
+    uint64_t    last_tx_us;     /* when it last sent a frame (mono_us) */
 };
 
 static struct peer peers[MAX_PEERS];
@@ -646,6 +650,8 @@ static int add_peer(int fd, int is_bridge, const char *label)
     peers[idx].center_freq1 = 0;
     peers[idx].center_freq2 = 0;
     peers[idx].wants_links = false;
+    peers[idx].wants_air = false;
+    peers[idx].last_tx_us = 0;
     snprintf(peers[idx].label, sizeof(peers[idx].label), "%s", label);
     peer_node[idx] = -1;
     fprintf(stderr, "hub: peer %d connected: %s (fd=%d, %s)\n",
@@ -798,12 +804,14 @@ static void process_hello(int pidx, const uint8_t *payload, uint32_t len)
         flags = payload[after_id];
     bool physical = (flags & VWIFI_HELLO_FLAG_PHYSICAL) != 0;
     bool links = (flags & VWIFI_HELLO_FLAG_LINKS) != 0;
+    bool air = (flags & VWIFI_HELLO_FLAG_AIR) != 0;
 
     fprintf(stderr, "hub: peer %d: hello node_id='%s'%s%s\n", pidx, nid,
             physical ? " (physical radio)" : "",
             links ? " (models retries)" : "");
     bind_peer_to_node(pidx, nid);
     peers[pidx].wants_links = links;
+    peers[pidx].wants_air = air;
 
     /* Record whether this node is a real radio so its links bypass the
      * simulated physics. Set explicitly (not just when true) so a node_id
@@ -1135,6 +1143,11 @@ struct chan_survey {
     uint64_t bytes;        /* 802.11 frame bytes (goodput proxy)          */
     double   airtime_us;   /* accumulated busy airtime                    */
     bool     used;
+    /* Shared airtime (abi/vwifi_link.h): the channel's clock, when what
+     * has been sent on it ends (mono_us), and the last air report. */
+    double   busy_until_us;
+    uint64_t last_air_us;
+    bool     air_pending;  /* a frame since the last report: send one */
 };
 static struct chan_survey surveys[MAX_SURVEY_CHANS];
 static struct timespec survey_start;   /* window start (CLOCK_MONOTONIC)  */
@@ -1172,6 +1185,81 @@ static void survey_account(uint16_t freq, uint16_t flags,
     s->bytes += frame_bytes;
     s->airtime_us += (frame_bytes * 8.0) / rate_to_mbps(rate_code)
                      + SURVEY_FRAME_OVERHEAD_US;
+}
+
+/* Shared airtime: advance the channel's clock by one relayed frame and,
+ * at most once per VWIFI_AIR_REPORT_US, tell the radios on it that asked
+ * how far ahead it is booked. */
+static uint64_t air_reports_sent = 0;
+static void air_report(struct chan_survey *s, uint64_t now);
+
+static void air_account(int sender_idx, uint16_t freq, uint8_t rate_code,
+                        const uint8_t *body, uint32_t body_len,
+                        uint32_t fflags)
+{
+    if (freq == 0 || body_len < 10)
+        return;
+    struct chan_survey *s = survey_bucket(freq);
+    if (!s)
+        return;
+    uint64_t now = mono_us();
+    int type = (body[0] >> 2) & 3;
+    double cost = vwifi_air_cost_us(rate_code, body_len, type,
+                                    !(body[4] & 1),
+                                    (fflags & VWIFI_FRAME_F_AMPDU) != 0,
+                                    (fflags & VWIFI_FRAME_F_AMPDU_LAST) != 0);
+    peers[sender_idx].last_tx_us = now;
+    if (cost <= 0)
+        return;
+    if (s->busy_until_us < (double)now)
+        s->busy_until_us = (double)now;
+    s->busy_until_us += cost;
+    s->air_pending = true;
+    if (now - s->last_air_us >= VWIFI_AIR_REPORT_US)
+        air_report(s, now);
+}
+
+/* The reports held back by the rate limit, once it allows them (main
+ * loop), so a burst's whole backlog is reported. Returns the poll timeout
+ * in ms that the next one needs, or -1. */
+static int air_flush(void)
+{
+    uint64_t now = mono_us();
+    int wait = -1;
+    for (int i = 0; i < MAX_SURVEY_CHANS; i++) {
+        struct chan_survey *s = &surveys[i];
+        if (!s->used || !s->air_pending)
+            continue;
+        if (now - s->last_air_us >= VWIFI_AIR_REPORT_US)
+            air_report(s, now);
+        else
+            wait = 1;
+    }
+    return wait;
+}
+
+static void air_report(struct chan_survey *s, uint64_t now)
+{
+    uint16_t freq = s->freq;
+
+    s->last_air_us = now;
+    s->air_pending = false;
+    struct vwifi_air_report r = { .magic = VWIFI_AIR_MAGIC, .freq = freq };
+    for (int i = 0; i < num_peers; i++)
+        if (peers[i].fd >= 0 && peers[i].channel_freq == freq &&
+            now - peers[i].last_tx_us < 200000)
+            r.radios++;
+    r.backlog_us = s->busy_until_us > (double)now
+                   ? (uint32_t)(s->busy_until_us - (double)now) : 0;
+    uint8_t buf[4 + sizeof(r)];
+    uint32_t net_len = htonl((uint32_t)sizeof(r));
+    memcpy(buf, &net_len, 4);
+    memcpy(buf + 4, &r, sizeof(r));
+    for (int i = 0; i < num_peers; i++)
+        if (peers[i].wants_air && peers[i].fd >= 0 &&
+            peers[i].channel_freq == freq &&
+            peer_send_frame(i, buf, sizeof(buf)) == 1)
+            air_reports_sent++;
 }
 
 /* Zero all buckets and restart the utilisation window. */
@@ -1334,6 +1422,12 @@ static void forward_message(int sender_idx, const uint8_t *msg,
 
         observe_iftype(tx_nd, body, body_len);
         survey_account(msg_chan.freq, msg_chan.flags, rate_code, body_len);
+        if (payload_len >= VWIFI_HDR_SIZE) {
+            uint32_t fflags;
+            memcpy(&fflags, tmp + 4 + HDR_OFF_FLAGS, 4);
+            air_account(sender_idx, msg_chan.freq, rate_code, body, body_len,
+                        fflags);
+        }
     }
 
     /* --- TTL handling (unchanged logic) --- */
@@ -2097,11 +2191,12 @@ static int ctl_process_command(int fd, char *line)
     if (strncasecmp(cmd, "STATS", 5) == 0) {
         ctl_respond(fd, "OK fwd=%" PRIu64 " drop=%" PRIu64
                     " tx_drop=%" PRIu64
-                    " peers=%d nodes=%d links=%d link_reports=%" PRIu64 "\n",
+                    " peers=%d nodes=%d links=%d link_reports=%" PRIu64
+                    " air_reports=%" PRIu64 "\n",
                     total_frames_forwarded, total_frames_dropped,
                     total_frames_tx_dropped,
                     num_peers, num_nodes, num_link_overrides,
-                    links_reports_sent);
+                    links_reports_sent, air_reports_sent);
         return 0;
     }
 
@@ -2147,11 +2242,13 @@ static int ctl_process_command(int fd, char *line)
                 ctl_respond(fd,
                     "  chan=%d freq=%uMHz band=%s width=%s nodes=%d "
                     "frames=%" PRIu64 " bytes=%" PRIu64
-                    " airtime=%.1fms util=%.1f%%\n",
+                    " airtime=%.1fms util=%.1f%% backlog=%.0fus\n",
                     freq_to_chan(s->freq), s->freq,
                     band_str(s->freq, s->flags), width_str(s->flags),
                     nnodes, s->frames, s->bytes,
-                    s->airtime_us / 1000.0, util);
+                    s->airtime_us / 1000.0, util,
+                    s->busy_until_us > (double)mono_us()
+                        ? s->busy_until_us - (double)mono_us() : 0.0);
             else
                 ctl_respond(fd,
                     "  chan=- freq=unknown nodes=0 "
@@ -2793,7 +2890,8 @@ int main(int argc, char **argv)
             }
         }
 
-        if (poll(pfds, (nfds_t)nfds, 1000) < 0) {
+        int air_wait = air_flush();
+        if (poll(pfds, (nfds_t)nfds, air_wait >= 0 ? air_wait : 1000) < 0) {
             if (errno == EINTR)
                 continue;
             perror("poll");

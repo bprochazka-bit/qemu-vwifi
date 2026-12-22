@@ -122,6 +122,9 @@ typedef __s8 int8_t;
  * hub's link reports (abi/vwifi_link.h). Only peers that set it get them:
  * a peer that predates them would take one for a bad frame. */
 #define VWIFI_HELLO_FLAG_LINKS     0x02
+/* VWIFI_HELLO_FLAG_AIR: the peer models its own airtime and wants the hub's
+ * air reports for its channel (abi/vwifi_link.h, "Shared airtime"). */
+#define VWIFI_HELLO_FLAG_AIR       0x04
 
 /* ================================================================
  *  Frame header – prepended to every 802.11 frame on the wire

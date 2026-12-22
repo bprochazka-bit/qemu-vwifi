@@ -113,10 +113,13 @@ HELLO_MAGIC = 0x52495756   # "VWIR"
 HELLO_FLAG_PHYSICAL = 0x01
 HELLO_FLAG_LINKS = 0x02
 LINKS_MAGIC = 0x4c495756   # "VWIL"
+HELLO_FLAG_AIR = 0x04
+AIR_MAGIC = 0x41495756     # "VWIA"
 FRAME_F_DELIVERED = 0x04
 
 
-def make_hello(node_id: str, physical: bool = False, links: bool = False) -> bytes:
+def make_hello(node_id: str, physical: bool = False, links: bool = False,
+               air: bool = False) -> bytes:
     """Build a hello/registration message: [len_be][HELLO_MAGIC][node_id\\0][flags?].
 
     `physical=True` appends the flag byte that marks the peer as a real
@@ -124,9 +127,10 @@ def make_hello(node_id: str, physical: bool = False, links: bool = False) -> byt
     simulated physics model.
     """
     payload = struct.pack('<I', HELLO_MAGIC) + node_id.encode() + b'\x00'
-    if physical or links:
+    if physical or links or air:
         payload += bytes([(HELLO_FLAG_PHYSICAL if physical else 0) |
-                          (HELLO_FLAG_LINKS if links else 0)])
+                          (HELLO_FLAG_LINKS if links else 0) |
+                          (HELLO_FLAG_AIR if air else 0)])
     return struct.pack('!I', len(payload)) + payload
 
 
@@ -1642,10 +1646,79 @@ def test_diag_reports_sender_channel(h: Harness):
         zero.close(); good.close()
 
 
+def _read_air_reports(sock, timeout):
+    """Read length-prefixed messages for up to `timeout` s and return the
+    air reports among them as (freq, radios, backlog_us)."""
+    reports, buf = [], b''
+    end = time.time() + timeout
+    while time.time() < end:
+        sock.settimeout(max(0.01, end - time.time()))
+        try:
+            chunk = sock.recv(65536)
+        except socket.timeout:
+            break
+        if not chunk:
+            break
+        buf += chunk
+        while len(buf) >= 4:
+            (n,) = struct.unpack('!I', buf[:4])
+            if len(buf) < 4 + n:
+                break
+            body, buf = buf[4:4 + n], buf[4 + n:]
+            if n >= 12 and struct.unpack('<I', body[:4])[0] == AIR_MAGIC:
+                reports.append(struct.unpack('<HHI', body[4:12]))
+    return reports
+
+
+def test_air_reports_shared_channel(h: Harness):
+    h.section('Shared airtime: the channel\'s backlog goes to the radios on '
+              'it that ask, and to no one else')
+    h.restart_hub()
+    a, b, plain, other = (h.data_conn() for _ in range(4))
+    try:
+        mac_a = b'\x02\x00\x00\x08\x00\x01'
+        mac_b = b'\x02\x00\x00\x08\x00\x02'
+        mac_p = b'\x02\x00\x00\x08\x00\x03'
+        mac_o = b'\x02\x00\x00\x08\x00\x04'
+        a.sendall(make_hello('aira', air=True))
+        b.sendall(make_hello('airb', air=True))
+        plain.sendall(make_hello('airplain'))
+        other.sendall(make_hello('airother', air=True))
+        ch6 = dict(channel_freq=CH6, channel_flags=CHF_2GHZ | CHF_HT20)
+        for s, m in ((a, mac_a), (b, mac_b), (plain, mac_p)):
+            _tune(s, m, **ch6)
+        _tune(other, mac_o, channel_freq=CH11, channel_flags=CHF_2GHZ | CHF_HT20)
+        _drain_all([a, b, plain, other], settle=0.2)
+        time.sleep(0.01)
+        # b sends 20 unicast 1500-byte data frames at 6 Mbit/s: ~2.2 ms each.
+        data = b'\x08\x00\x00\x00' + mac_a + mac_b + mac_b + b'\x00\x00'
+        data += b'\x00' * (1500 - len(data))
+        for _ in range(20):
+            b.sendall(make_frame(mac_b, payload=data, rate_code=0x0B, **ch6))
+        ra = _read_air_reports(a, 0.4)
+        rp = _read_air_reports(plain, 0.2)
+        ro = _read_air_reports(other, 0.2)
+        h.expect(len(ra) >= 1 and ra[0][0] == CH6,
+                 'a radio on the channel that asked gets an air report for it',
+                 repr(ra[:3]))
+        h.expect(bool(ra) and max(r[2] for r in ra) >= 10000,
+                 'its backlog reflects the other radio\'s frames (>= 10 ms)',
+                 repr(ra[:3]))
+        h.expect(bool(ra) and ra[0][1] >= 1, 'it counts the radios sending',
+                 repr(ra[:3]))
+        h.expect(rp == [], 'a radio that did not ask gets none', repr(rp[:3]))
+        h.expect(ro == [], 'a radio on another channel gets none', repr(ro[:3]))
+        r = h.ctl_cmd('STATS')
+        h.expect('air_reports=' in r, 'STATS counts air reports', repr(r[:120]))
+    finally:
+        a.close(); b.close(); plain.close(); other.close()
+
+
 TESTS = [
     test_c4_socket_perms,
     test_list_peers_empty,
     test_l6_tx_drop_column,
+    test_air_reports_shared_channel,
     test_c3_maclist_capacity,
     test_mac1_scan_randomization_does_not_fill_the_table,
     test_mac2_full_table_still_learns_the_current_address,
