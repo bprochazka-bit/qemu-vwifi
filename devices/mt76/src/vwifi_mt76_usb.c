@@ -80,6 +80,15 @@ OBJECT_DECLARE_SIMPLE_TYPE(VwifiMt76State, VWIFI_MT76)
 #define   WPDMA_TX_BUSY         BIT(1)
 #define   WPDMA_RX_BUSY         BIT(3)
 #define REG_EFUSE_CTRL          0x0024
+/* The hardware null frame. The Windows driver writes a TXWI and a
+ * null-data frame into the MAC's SRAM at HW_NULL_BASE and sets the kick
+ * bit in PBF_CTRL; the chip sends it. That is how it tells the AP it is
+ * going to sleep (PM=1) before a scan and awake again (PM=0) after. Linux
+ * sends its nullfuncs through the TX path and never touches 0x0410. */
+#define REG_PBF_CTRL            0x0410
+#define PBF_CTRL_NULL_KICK      BIT(1)
+#define HW_NULL_BASE            0xb780
+#define HW_NULL_SIZE            0x80         /* TXWI + frame */
 #define   EFUSE_KICK            BIT(30)
 #define   EFUSE_AOUT            0x3f
 #define REG_EFUSE_DATA(n)       (0x0028 + (n) * 4)
@@ -279,6 +288,7 @@ struct VwifiMt76State {
     uint64_t  tx_frames, rx_frames, rx_filtered, cmds;
     uint64_t  tx_encrypted, rx_decrypted, rx_mic_fail;
     uint64_t  tx_packed;        /* frames after the first in a bulk transfer */
+    uint64_t  tx_hw_null;       /* frames sent from the hardware null template */
     VwifiCcmCache ccm;          /* CCMP keys, schedules expanded once */
     uint64_t  tx_unsent;                /* frames handed to us but not sent */
     uint64_t  tx_ampdu;                 /* frames sent as A-MPDU subframes */
@@ -297,7 +307,8 @@ struct VwifiMt76State {
 };
 
 #define TRACE(s, fmt, ...) do { \
-    if ((s)->trace) qemu_log("vwifi-mt76: " fmt "\n", ## __VA_ARGS__); \
+    if ((s)->trace) qemu_log("%.6f vwifi-mt76: " fmt "\n", \
+                             g_get_real_time() / 1e6, ## __VA_ARGS__); \
 } while (0)
 
 /* ------------------------------------------------------------------ */
@@ -566,8 +577,33 @@ static uint32_t efuse_kick(VwifiMt76State *s, uint32_t v)
 
 static void bcn_schedule(VwifiMt76State *s);
 
+static void tx_one(VwifiMt76State *s, const uint8_t *d, size_t n);
+
+/* PBF_CTRL's kick: send the TXWI + frame the driver left at HW_NULL_BASE. */
+static void hw_null_tx(VwifiMt76State *s)
+{
+    uint8_t buf[4 + HW_NULL_SIZE];
+    unsigned mpdu = (s->regs[(HW_NULL_BASE + 4) / 4] >> 16) & 0xfff;
+    size_t len;
+
+    if (mpdu < 10 || 20 + mpdu > HW_NULL_SIZE) {
+        TRACE(s, "hw null: no frame in the template (mpdu %u)", mpdu);
+        return;
+    }
+    for (unsigned i = 0; i < HW_NULL_SIZE / 4; i++) {
+        stl_le_p(buf + 4 + 4 * i, s->regs[HW_NULL_BASE / 4 + i]);
+    }
+    len = ROUND_UP(20 + mpdu, 4);
+    stl_le_p(buf, (uint32_t)len);               /* TXINFO: length, WLAN port */
+    TRACE(s, "hw null: fc %02x%02x", buf[24], buf[25]);
+    s->tx_hw_null++;
+    tx_one(s, buf, 4 + len);
+}
+
 static void mac_wr(VwifiMt76State *s, uint32_t a, uint32_t v)
 {
+    bool null_kick = false;
+
     a &= ~3u;
     if (a >= MAC_SPACE) {
         g_hash_table_insert(s->far_regs, GUINT_TO_POINTER(a), GUINT_TO_POINTER(v));
@@ -576,15 +612,25 @@ static void mac_wr(VwifiMt76State *s, uint32_t a, uint32_t v)
     switch (a) {
     case 0x2610: v &= ~BIT(25); break;          /* self-clearing triggers */
     case 0x2934: v &= ~BIT(8);  break;
+    case REG_PBF_CTRL:                          /* self-clearing kick */
+        null_kick = v & PBF_CTRL_NULL_KICK;
+        v &= ~PBF_CTRL_NULL_KICK;
+        break;
     case REG_EFUSE_CTRL:
         if (v & EFUSE_KICK) {
             v = efuse_kick(s, v);
         }
         break;
     }
+    if (s->regs[a / 4] != v) {
+        TRACE(s, "reg %04x = %08x (was %08x)", a, v, s->regs[a / 4]);
+    }
     s->regs[a / 4] = v;
     if (a == REG_BEACON_TIME_CFG) {
         bcn_schedule(s);
+    }
+    if (null_kick) {
+        hw_null_tx(s);
     }
 }
 
@@ -810,6 +856,9 @@ static void mcu_command(VwifiMt76State *s, uint32_t info, const uint8_t *p,
     uint8_t ack[8] = { 0 };
 
     s->cmds++;
+    TRACE(s, "mcu cmd %u seq %u len %zu: %08x %08x %08x %08x", cmd, seq, n,
+          n >= 4 ? ldl_le_p(p) : 0, n >= 8 ? ldl_le_p(p + 4) : 0,
+          n >= 12 ? ldl_le_p(p + 8) : 0, n >= 16 ? ldl_le_p(p + 12) : 0);
     switch (cmd) {
     case CMD_FUN_SET_OP:
         if (n >= 8 && ldl_le_p(p) == 1) {           /* Q_SELECT */
@@ -1305,6 +1354,8 @@ static void tx_one(VwifiMt76State *s, const uint8_t *d, size_t n)
     }
     memcpy(frame, f, hl);
     memcpy(frame + hl, f + hl + pad, mpdu - hl);
+    TRACE(s, "tx fc %02x%02x len %u wcid %u ch %u", frame[0], frame[1], mpdu,
+          wcid, s->chan);
     tx_finalize(s, txwi, frame, mpdu);
     flen = tx_encrypt(s, frame, mpdu, sizeof(frame), wcid,
                       (info & TXINFO_WIV) != 0, ldl_le_p(txwi + 8),
@@ -1869,6 +1920,7 @@ static void mt76_realize(USBDevice *dev, Error **errp)
     object_property_add_uint64_ptr(OBJECT(s), "stat-txs-held-lost", &s->txs_held_lost, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-rx-dropped", &s->rxq.dropped, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-tx-packed", &s->tx_packed, OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(OBJECT(s), "stat-tx-hw-null", &s->tx_hw_null, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-rxq-wait-us", &s->rxq.wait_us, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-rxq-waits", &s->rxq.wait_n, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-rxq-wait-max-us", &s->rxq.wait_max_us, OBJ_PROP_FLAG_READ);

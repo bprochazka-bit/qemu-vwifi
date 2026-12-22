@@ -106,6 +106,10 @@ A-MPDU on the medium (2026-12-21), Linux guests on one hub:
     TCP ACKs, up to 32 per transfer. `stat-tx-packed` counts the frames after the first.
     Before this was read, Windows sent only the first of each run while the rest still used
     sequence numbers, and the AP's reorder buffer waited 100 ms on every hole.
+  - The hardware null frame: the Windows driver writes a TXWI and a null-data frame into SRAM at
+    0xb780 and sets bit 1 of PBF_CTRL (0x0410); the device sends it (`stat-tx-hw-null`). That is
+    how Windows says PM=1 before a background scan and PM=0 after, so the AP holds its frames
+    instead of sending them to a card that is on another channel. Linux never uses it.
   - EP 0x08 carries frames too (Windows sends probe requests there); TXINFO DPORT 0 marks them.
   - CCMP is applied when the WCID has a CCMP key. The AES-CCM transform is the one
     vwifi-ath9k uses (see "Speed" in its README): GnuTLS on AES-NI when QEMU has
