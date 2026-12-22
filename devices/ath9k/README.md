@@ -441,6 +441,21 @@ Both endpoints run this same emulated engine over the virtual medium, so the
 transform round-trips; because it is real, spec-compliant AES-CCM it also
 interoperates with a genuine software-CCMP peer.
 
+### Speed
+
+The transform runs in the vCPU thread of the VM whose driver queued or
+received the frame, so it bounds an emulated card's encrypted throughput.
+Each device keeps the last 8 keys it used with their AES schedules expanded,
+and when QEMU is built with GnuTLS (`CONFIG_GNUTLS`, the default on Debian)
+each of those keys also holds a GnuTLS AES-128-CCM-8 handle, which runs on
+AES-NI.  On an i5-1135G7 that is about 2 µs per 1500-byte frame against
+about 27 µs for the table AES it replaces.  If GnuTLS refuses the cipher (a
+FIPS policy, say) that key falls back to the table AES.  The device's exit
+log line counts frames each way (`ccmp-accel`, `ccmp-soft`); vwifi-mt76
+shows the same counts as `stat-ccmp-accel` and `stat-ccmp-soft`.
+`make test-crypto` checks the cached path bit-for-bit against the plain
+transform, with and without GnuTLS.
+
 ### Key selection
 
 On TX the key-cache slot comes straight from the descriptor (`AR_DestIdx`).

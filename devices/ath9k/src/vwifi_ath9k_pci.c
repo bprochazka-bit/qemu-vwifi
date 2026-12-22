@@ -36,6 +36,9 @@
 #include "vwifi_ath9k_eeprom.h"
 #include "vwifi_ath9k_dma.h"
 #include "vwifi_ath9k_ampdu.h"
+#ifdef CONFIG_GNUTLS
+#define VWIFI_CCM_GNUTLS 1      /* AES-CCM through GnuTLS (AES-NI) */
+#endif
 #include "vwifi_ath9k_crypto.h"
 #include "vwifi_ath9k_wep.h"
 #include "vwifi_ath9k_tkip.h"
@@ -210,6 +213,7 @@ struct VwifiAth9kState {
     /* A-MPDU on the medium (abi/vwifi.h VWIFI_FRAME_F_AMPDU*) */
     uint32_t tx_hdr_flags;          /* flags for the frame being sent */
     uint16_t tx_ampdu_ref;          /* reference of the aggregate being sent */
+    VwifiCcmCache ccm;              /* CCMP keys, schedules expanded once */
     struct vwifi_ba_rx ba_rx;       /* Block Ack recipient (BlockAck responses) */
 
     /* Retries (abi/vwifi_link.h): the hub's last link report, and what
@@ -799,7 +803,7 @@ static bool vwifi_ath9k_rx_decrypt(VwifiAth9kState *s, const uint8_t *src,
             continue;
         }
         memcpy(dst, src, len);
-        if (vwifi_ccmp_decrypt(key, dst, len) == 0) {
+        if (vwifi_ccmp_decrypt_c(&s->ccm, key, dst, len) == 0) {
             *out_keyix = (uint8_t)slot;
             return true;
         }
@@ -1205,8 +1209,9 @@ static void vwifi_ath9k_process_tx_queue(VwifiAth9kState *s, int qnum)
 
                     if (vwifi_ath9k_keycache_ccm(s, keyix, key)) {
                         int enc_len = send_len;
-                        if (vwifi_ccmp_encrypt(key, frame_buf, &enc_len,
-                                               (int)sizeof(frame_buf)) == 0) {
+                        if (vwifi_ccmp_encrypt_c(&s->ccm, key, frame_buf,
+                                                 &enc_len,
+                                                 (int)sizeof(frame_buf)) == 0) {
                             vwifi_ath9k_trace("TX CCMP encrypt keyix=%u "
                                         "%u -> %d bytes", keyix, send_len,
                                         enc_len);
@@ -3111,11 +3116,14 @@ static void vwifi_ath9k_exit(PCIDevice *pci_dev)
                   "reads: %" PRIu64 " writes: %" PRIu64 " "
                   "TX: %" PRIu64 " RX: %" PRIu64 " "
                   "medium-TX: %" PRIu64 " medium-RX: %" PRIu64 " "
-                  "modelled: %" PRIu64 " retries: %" PRIu64 " failed: %" PRIu64 "\n",
+                  "modelled: %" PRIu64 " retries: %" PRIu64 " failed: %" PRIu64 " "
+                  "ccmp-accel: %" PRIu64 " ccmp-soft: %" PRIu64 "\n",
                   s->read_count, s->write_count,
                   s->tx_frames_processed, s->rx_frames_injected,
                   s->tx_frames_to_medium, s->rx_frames_from_medium,
-                  s->tx_modelled, s->tx_retries, s->tx_failed);
+                  s->tx_modelled, s->tx_retries, s->tx_failed,
+                  s->ccm.hw_frames, s->ccm.sw_frames);
+    vwifi_ccm_cache_free(&s->ccm);
 }
 
 /* -------------------------------------------------------------------

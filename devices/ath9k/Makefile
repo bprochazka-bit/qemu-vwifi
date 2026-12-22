@@ -135,6 +135,14 @@ test-crypto:
 	cc -O2 -Wall -Wno-deprecated-declarations -Isrc -I../../abi \
 		-o tests/build/test_ccmp tests/test_ccmp.c -lcrypto
 	./tests/build/test_ccmp
+	@if pkg-config --exists gnutls 2>/dev/null; then \
+		echo "=== again, with the GnuTLS-backed key cache ==="; \
+		cc -O2 -Wall -Wno-deprecated-declarations -Isrc -I../../abi \
+			-DVWIFI_CCM_GNUTLS $$(pkg-config --cflags gnutls) \
+			-o tests/build/test_ccmp_gnutls tests/test_ccmp.c -lcrypto \
+			$$(pkg-config --libs gnutls) && \
+		./tests/build/test_ccmp_gnutls; \
+	else echo "(gnutls development files not found: GnuTLS path not tested)"; fi
 
 .PHONY: test-wep
 test-wep:

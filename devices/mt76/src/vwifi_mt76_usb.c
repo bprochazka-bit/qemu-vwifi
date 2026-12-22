@@ -64,6 +64,9 @@
 #include "vwifi_ba.h"
 #include "vwifi_link.h"
 #include "vwifi_mt76_seed.h"
+#ifdef CONFIG_GNUTLS
+#define VWIFI_CCM_GNUTLS 1          /* AES-CCM through GnuTLS (AES-NI) */
+#endif
 #include "vwifi_ath9k_crypto.h"     /* the AES-CCM transform, shared */
 
 #define TYPE_VWIFI_MT76 "vwifi-mt76"
@@ -270,6 +273,7 @@ struct VwifiMt76State {
     /* stats */
     uint64_t  tx_frames, rx_frames, rx_filtered, cmds;
     uint64_t  tx_encrypted, rx_decrypted, rx_mic_fail;
+    VwifiCcmCache ccm;          /* CCMP keys, schedules expanded once */
     uint64_t  tx_unsent;                /* frames handed to us but not sent */
     uint64_t  tx_ampdu;                 /* frames sent as A-MPDU subframes */
     uint64_t  tx_ampdu_aggs;            /* A-MPDUs sent */
@@ -949,7 +953,7 @@ static int tx_encrypt(VwifiMt76State *s, uint8_t *f, int len, int cap,
     memcpy(f + hl, ccmp, 8);
     len += 8;
     reg_bytes(s, REG_WCID_KEY(wcid), key, 16);
-    if (vwifi_ccmp_encrypt(key, f, &len, cap) < 0) {
+    if (vwifi_ccmp_encrypt_c(&s->ccm, key, f, &len, cap) < 0) {
         return -1;
     }
     s->tx_encrypted++;
@@ -990,7 +994,7 @@ static int rx_decrypt(VwifiMt76State *s, uint8_t *f, int n, uint8_t wcid,
         }
         reg_bytes(s, REG_SKEY(bss, keyidx), key, 16);
     }
-    if (vwifi_ccmp_decrypt(key, f, n) < 0) {
+    if (vwifi_ccmp_decrypt_c(&s->ccm, key, f, n) < 0) {
         s->rx_mic_fail++;
         return n;               /* let mac80211 try, and count the failure */
     }
@@ -1802,6 +1806,8 @@ static void mt76_realize(USBDevice *dev, Error **errp)
     object_property_add_uint64_ptr(OBJECT(s), "stat-tx-encrypted", &s->tx_encrypted, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-rx-decrypted", &s->rx_decrypted, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-rx-mic-fail", &s->rx_mic_fail, OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(OBJECT(s), "stat-ccmp-accel", &s->ccm.hw_frames, OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(OBJECT(s), "stat-ccmp-soft", &s->ccm.sw_frames, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-tx-unsent", &s->tx_unsent, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-tx-ampdu", &s->tx_ampdu, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-tx-ampdu-aggs", &s->tx_ampdu_aggs, OBJ_PROP_FLAG_READ);
@@ -1843,6 +1849,7 @@ static void mt76_unrealize(USBDevice *dev)
     qemu_bh_delete(s->agg_bh);
     timer_free(s->agg_timer);
     agg_drop(s);
+    vwifi_ccm_cache_free(&s->ccm);
 }
 
 static const Property mt76_properties[] = {

@@ -28,6 +28,16 @@
  * build) and by OpenSSL's <openssl/aes.h> (in the standalone unit test).
  * This header therefore does NOT include an AES header itself; the includer
  * must pull one in first.
+ *
+ * Speed.  Every encrypted frame of an emulated card goes through here, in
+ * the sending (or receiving) VM's vCPU thread, so the transform bounds the
+ * card's throughput.  A device keeps a VwifiCcmCache: up to
+ * VWIFI_CCM_CACHE_KEYS keys, each with its key schedule expanded once rather
+ * than per frame.  When VWIFI_CCM_GNUTLS is defined (the device build defines
+ * it from QEMU's CONFIG_GNUTLS) each cached key also holds a GnuTLS
+ * AES-128-CCM-8 handle, which GnuTLS runs on AES-NI where the host has it;
+ * the table AES below is the fallback, used per key if GnuTLS refuses the
+ * cipher.  Callers that pass no cache get the plain software transform.
  */
 
 #ifndef VWIFI_ATH9K_CRYPTO_H
@@ -36,6 +46,12 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
+#include <stdlib.h>
+
+#ifdef VWIFI_CCM_GNUTLS
+#include <gnutls/gnutls.h>
+#include <gnutls/crypto.h>
+#endif
 
 /* CCMP constants */
 #define VWIFI_CCMP_HDR_LEN   8   /* IV / PN header inserted by mac80211    */
@@ -274,6 +290,106 @@ static inline void vwifi_ccm_ctr(const AES_KEY *aes, const uint8_t nonce[13],
 }
 
 /* ------------------------------------------------------------------ *
+ *  Per-device key cache (expanded schedules, GnuTLS handles)
+ * ------------------------------------------------------------------ */
+
+#define VWIFI_CCM_CACHE_KEYS 8
+
+typedef struct VwifiCcmKey {
+    uint8_t  key[16];
+    bool     valid;
+    uint32_t used;              /* LRU stamp                              */
+    AES_KEY  aes;               /* software schedule (always expanded)    */
+#ifdef VWIFI_CCM_GNUTLS
+    gnutls_aead_cipher_hd_t h;  /* NULL: GnuTLS refused, use software     */
+#endif
+} VwifiCcmKey;
+
+typedef struct VwifiCcmCache {
+    VwifiCcmKey e[VWIFI_CCM_CACHE_KEYS];
+    uint32_t tick;
+    uint8_t *buf;               /* out-of-place scratch for GnuTLS        */
+    size_t   buf_cap;
+    uint64_t hw_frames, sw_frames, key_loads;
+} VwifiCcmCache;
+
+static inline void vwifi_ccm_key_drop(VwifiCcmKey *k)
+{
+#ifdef VWIFI_CCM_GNUTLS
+    if (k->h) {
+        gnutls_aead_cipher_deinit(k->h);
+        k->h = NULL;
+    }
+#endif
+    k->valid = false;
+}
+
+/* Release everything the cache holds; it may be used again afterwards. */
+static inline void vwifi_ccm_cache_free(VwifiCcmCache *c)
+{
+    int i;
+
+    for (i = 0; i < VWIFI_CCM_CACHE_KEYS; i++) {
+        vwifi_ccm_key_drop(&c->e[i]);
+    }
+    free(c->buf);
+    c->buf = NULL;
+    c->buf_cap = 0;
+}
+
+/* The cache entry for `key`, loading it (over the least recently used
+ * entry) on a miss. */
+static inline VwifiCcmKey *vwifi_ccm_cache_get(VwifiCcmCache *c,
+                                               const uint8_t key[16])
+{
+    VwifiCcmKey *k, *victim = &c->e[0];
+    int i;
+
+    for (i = 0; i < VWIFI_CCM_CACHE_KEYS; i++) {
+        k = &c->e[i];
+        if (k->valid && memcmp(k->key, key, 16) == 0) {
+            k->used = ++c->tick;
+            return k;
+        }
+        if (!k->valid || (victim->valid && k->used < victim->used)) {
+            victim = k;
+        }
+    }
+    k = victim;
+    vwifi_ccm_key_drop(k);
+    memcpy(k->key, key, 16);
+    AES_set_encrypt_key(key, 128, &k->aes);
+#ifdef VWIFI_CCM_GNUTLS
+    {
+        gnutls_datum_t d = { (unsigned char *)k->key, 16 };
+        if (gnutls_aead_cipher_init(&k->h, GNUTLS_CIPHER_AES_128_CCM_8,
+                                    &d) < 0) {
+            k->h = NULL;
+        }
+    }
+#endif
+    k->valid = true;
+    k->used = ++c->tick;
+    c->key_loads++;
+    return k;
+}
+
+#ifdef VWIFI_CCM_GNUTLS
+static inline uint8_t *vwifi_ccm_scratch(VwifiCcmCache *c, size_t n)
+{
+    if (c->buf_cap < n) {
+        uint8_t *b = realloc(c->buf, n);
+        if (!b) {
+            return NULL;
+        }
+        c->buf = b;
+        c->buf_cap = n;
+    }
+    return c->buf;
+}
+#endif
+
+/* ------------------------------------------------------------------ *
  *  CCMP encapsulation / decapsulation on a whole MPDU
  * ------------------------------------------------------------------ */
 
@@ -285,11 +401,12 @@ static inline void vwifi_ccm_ctr(const AES_KEY *aes, const uint8_t nonce[13],
  * and *frame_len is increased by VWIFI_CCMP_MIC_LEN.  `cap` is the size of
  * the buffer backing `frame`.  Returns 0 on success, -1 otherwise.
  */
-static inline int vwifi_ccmp_encrypt(const uint8_t key[16], uint8_t *frame,
-                                     int *frame_len, int cap)
+static inline int vwifi_ccmp_encrypt_c(VwifiCcmCache *c, const uint8_t key[16],
+                                       uint8_t *frame, int *frame_len, int cap)
 {
     uint8_t nonce[13], aad[30], mic[8];
     AES_KEY aes;
+    const AES_KEY *ks = &aes;
     int hdrlen, aad_len, data_len;
     uint8_t *data;
 
@@ -304,12 +421,39 @@ static inline int vwifi_ccmp_encrypt(const uint8_t key[16], uint8_t *frame,
         return -1;
     }
 
-    AES_set_encrypt_key(key, 128, &aes);
-    vwifi_ccm_cbc_mac(&aes, nonce, aad, aad_len, data, data_len, mic);
-    vwifi_ccm_ctr(&aes, nonce, data, data_len, mic);
+    if (c) {
+        VwifiCcmKey *k = vwifi_ccm_cache_get(c, key);
+#ifdef VWIFI_CCM_GNUTLS
+        uint8_t *out;
+        size_t out_len = (size_t)data_len + VWIFI_CCMP_MIC_LEN;
+
+        if (k->h && (out = vwifi_ccm_scratch(c, out_len)) != NULL &&
+            gnutls_aead_cipher_encrypt(k->h, nonce, 13, aad, aad_len,
+                                       VWIFI_CCMP_MIC_LEN, data, data_len,
+                                       out, &out_len) == 0 &&
+            out_len == (size_t)data_len + VWIFI_CCMP_MIC_LEN) {
+            memcpy(data, out, out_len);
+            *frame_len += VWIFI_CCMP_MIC_LEN;
+            c->hw_frames++;
+            return 0;
+        }
+#endif
+        ks = &k->aes;
+        c->sw_frames++;
+    } else {
+        AES_set_encrypt_key(key, 128, &aes);
+    }
+    vwifi_ccm_cbc_mac(ks, nonce, aad, aad_len, data, data_len, mic);
+    vwifi_ccm_ctr(ks, nonce, data, data_len, mic);
     memcpy(frame + *frame_len, mic, VWIFI_CCMP_MIC_LEN);
     *frame_len += VWIFI_CCMP_MIC_LEN;
     return 0;
+}
+
+static inline int vwifi_ccmp_encrypt(const uint8_t key[16], uint8_t *frame,
+                                     int *frame_len, int cap)
+{
+    return vwifi_ccmp_encrypt_c(NULL, key, frame, frame_len, cap);
 }
 
 /*
@@ -319,11 +463,12 @@ static inline int vwifi_ccmp_encrypt(const uint8_t key[16], uint8_t *frame,
  * (the CCMP header and trailing MIC are left in place for mac80211 to strip)
  * and the function returns 0.  Returns -1 on MIC failure or malformed frame.
  */
-static inline int vwifi_ccmp_decrypt(const uint8_t key[16], uint8_t *frame,
-                                     int frame_len)
+static inline int vwifi_ccmp_decrypt_c(VwifiCcmCache *c, const uint8_t key[16],
+                                       uint8_t *frame, int frame_len)
 {
     uint8_t nonce[13], aad[30], recv_mic[8], calc_mic[8];
     AES_KEY aes;
+    const AES_KEY *ks = &aes;
     int hdrlen, aad_len, data_len;
     uint8_t *data;
 
@@ -337,17 +482,53 @@ static inline int vwifi_ccmp_decrypt(const uint8_t key[16], uint8_t *frame,
     if (data_len < 0) {
         return -1;
     }
+    if (c) {
+        VwifiCcmKey *k = vwifi_ccm_cache_get(c, key);
+#ifdef VWIFI_CCM_GNUTLS
+        if (k->h) {
+            /* Out of place, so a frame that fails the MIC is left as it
+             * arrived; the MIC stays in the frame, as below. */
+            uint8_t *out = vwifi_ccm_scratch(c, data_len ? data_len : 1);
+            size_t out_len = data_len;
+            int r;
+
+            if (out) {
+                r = gnutls_aead_cipher_decrypt(k->h, nonce, 13, aad, aad_len,
+                                               VWIFI_CCMP_MIC_LEN, data,
+                                               data_len + VWIFI_CCMP_MIC_LEN,
+                                               out, &out_len);
+                if (r == GNUTLS_E_DECRYPTION_FAILED) {
+                    return -1;
+                }
+                if (r == 0 && out_len == (size_t)data_len) {
+                    memcpy(data, out, data_len);
+                    c->hw_frames++;
+                    return 0;
+                }
+            }
+        }
+#endif
+        ks = &k->aes;
+        c->sw_frames++;
+    } else {
+        AES_set_encrypt_key(key, 128, &aes);
+    }
     memcpy(recv_mic, data + data_len, VWIFI_CCMP_MIC_LEN);
 
-    AES_set_encrypt_key(key, 128, &aes);
     /* CTR is symmetric: recovers plaintext into `data` and T into recv_mic. */
-    vwifi_ccm_ctr(&aes, nonce, data, data_len, recv_mic);
-    vwifi_ccm_cbc_mac(&aes, nonce, aad, aad_len, data, data_len, calc_mic);
+    vwifi_ccm_ctr(ks, nonce, data, data_len, recv_mic);
+    vwifi_ccm_cbc_mac(ks, nonce, aad, aad_len, data, data_len, calc_mic);
 
     if (memcmp(calc_mic, recv_mic, VWIFI_CCM_M) != 0) {
         return -1;
     }
     return 0;
+}
+
+static inline int vwifi_ccmp_decrypt(const uint8_t key[16], uint8_t *frame,
+                                     int frame_len)
+{
+    return vwifi_ccmp_decrypt_c(NULL, key, frame, frame_len);
 }
 
 #endif /* VWIFI_ATH9K_CRYPTO_H */

@@ -102,7 +102,9 @@ A-MPDU on the medium (2026-12-21), Linux guests on one hub:
   (little-endian), clears KICK and sets AOUT to the real card's block number.
 - **TX**: TXINFO + TXWI are parsed and the driver's 2-byte header pad is removed.
   - EP 0x08 carries frames too (Windows sends probe requests there); TXINFO DPORT 0 marks them.
-  - CCMP is applied when the WCID has a CCMP key.
+  - CCMP is applied when the WCID has a CCMP key. The AES-CCM transform is the one
+    vwifi-ath9k uses (see "Speed" in its README): GnuTLS on AES-NI when QEMU has
+    GnuTLS; `stat-ccmp-accel` / `stat-ccmp-soft` count frames each way.
   - The TXWI rate maps to the hub's rate code.
   - A TX status entry is pushed when the frame carried a packet id.
 - **RX**: frames from the hub are filtered the way `MT_RX_FILTR_CFG`, the own
