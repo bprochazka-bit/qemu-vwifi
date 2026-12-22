@@ -48,6 +48,12 @@ Tested with Windows 10 22H2 and MediaTek 5.01.38 (install the driver with `pnput
   scan, when the radio is off-channel; the test pseudo-AP probably doesn't buffer frames for
   power-saving stations.
 
+Load test (`test/soaksetup.sh` + `test/soak.sh`): hostapd AP on one Debian guest, a
+wpa_supplicant client on a second, the Windows client on a third, all WPA2 on one hub. Every
+minute a 15 s iperf3 burst between the Linux guests, alternating direction, with pings running
+throughout. Bursts run at 75-115 Mbit/s with no stalls. See the soak results below for the
+full 30-minute run.
+
 ## How it works
 
 - **Descriptors** match the real card: one vendor interface, and endpoints in
@@ -91,7 +97,34 @@ Tested with Windows 10 22H2 and MediaTek 5.01.38 (install the driver with `pnput
     pre-TBTT refill. TSF_TIMER_DW0/1 is the virtual clock in µs.
   - Following the TXWI, frames get a hardware sequence number (ACK_CTL NSEQ) and the TSF
     in their timestamp (FLAGS TS).
+- **RX filter**: every RX_FILTR_CFG bit is a *drop* bit. With PROMISC set (normal
+  operation) unicast frames not addressed to the card are dropped before decryption;
+  mt76 clears it for monitor mode.
+- **TX status FIFO**: mt76x02 gives each frame a packet id, and the device queues a status
+  for each.
+  - Most ids are rate-only (bit 7 set). For a few (2-127, e.g. rate-control probes) the
+    driver holds the skb until their status.
+  - The driver drains the FIFO over USB much more slowly than frames go out, so statuses
+    must be dropped.
+  - A dropped status for a held skb is costly. mt76 never returns that frame's AQL
+    airtime, and once about 12 ms has leaked, mac80211 stops the station's queue for
+    good (it showed up as transfers stalling after a few seconds at full rate).
+  - So rate-only statuses are dropped once 64 are queued, while held-skb statuses are
+    always kept.
+  - The driver reads FIFO_EXT (packet id) and then FIFO (status, which pops) in two USB
+    transfers, and the model keeps the two reads paired. It never overwrites the head.
+  - It also handles an EXT read that finds the FIFO empty: the next FIFO read says empty
+    too. Otherwise a status pushed in between would be popped with packet id 0, which the
+    driver discards as "no ack", and the held skb would never be released.
+    mt76x2u's status timeout does not rescue such skbs.
+  - The Windows driver doesn't read the FIFO.
 - **Counters** can be read with `qom-get` (`stat-*` properties; `test/stats.py`).
+  - `tx-unsent` counts frames the driver handed over but the device did not send.
+  - `txs-lost` counts dropped rate-only statuses. `txs-held-lost` counts dropped
+    held-skb statuses and should stay 0. It counts only once the driver has read the FIFO,
+    so a Windows guest's unread statuses don't show up as losses.
+  - `rx-dropped` counts frames dropped because the guest wasn't reading fast enough
+    (a 256-entry queue).
 
 ## Layout
 
@@ -107,7 +140,16 @@ Tested with Windows 10 22H2 and MediaTek 5.01.38 (install the driver with `pnput
   - `hub.sh`: hub plus an open pseudo-AP.
   - `vm.sh`: boots an overlay of a test guest with the build-tree QEMU.
   - `guestsetup.sh`: firmware and `iw`/`wpa_supplicant` into the guest.
-  - `wpatest.sh`, `montest.py`, `qga.py` (guest agent exec), `stats.py`.
+  - `wpatest.sh`, `montest.py`, `qga.py` (guest agent exec, over a socket or
+    `virsh:DOMAIN`), `stats.py`.
+  - `soaksetup.sh up|down`: three guests on one hub (AP, Linux client, Windows client);
+    `vm.sh` takes `VM=b` for the second Linux guest. `soak.sh MINUTES` runs the load test.
+  - Guest-side kprobe scripts, which is how the TX status leak was found:
+    - `aql.sh on|report|off`: mac80211's AQL accounting.
+    - `aqlhist.sh on|show|off`: the per-station airtime balance as an in-kernel ftrace
+      histogram, cheap enough for long runs.
+    - `skbtrace.sh on|report|off`: follows each TX skb from dequeue through packet id,
+      USB completion and status lookups, and lists the ones never released.
   - Windows: `winvm.sh` boots an overlay of a Windows guest with the driver staged.
     Also `winps.py` (PowerShell through the agent), `winjoin.sh` (join, DHCP, ping, HTTP)
     and `winsoak.sh`.

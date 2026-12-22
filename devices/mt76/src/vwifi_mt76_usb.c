@@ -182,7 +182,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(VwifiMt76State, VWIFI_MT76)
 #define EP_CMD      8           /* OUT 0x08 */
 
 #define QLEN        256
-#define TXS_LEN     64
+#define TXS_LEN     256         /* ring; rate-only statuses use 64 of it */
+#define TXS_RATE_MAX 64
 #define RX_MSG_MAX  (4 + 32 + VWIFI_MAX_FRAME_SIZE + 4 + 4)
 #define MRX_SIZE    (8 * VWIFI_MSG_SLOT_SIZE)
 
@@ -220,6 +221,8 @@ struct VwifiMt76State {
     /* TX status FIFO (MT_TX_STAT_FIFO / _EXT) */
     uint32_t  txs[TXS_LEN][2];
     uint32_t  txs_head, txs_tail;
+    bool      txs_ext_empty;            /* last FIFO_EXT read found it empty */
+    bool      txs_read;                 /* the driver reads the FIFO (Windows: no) */
 
     /* beacon engine */
     QEMUTimer *bcn_timer;
@@ -239,6 +242,9 @@ struct VwifiMt76State {
     /* stats */
     uint64_t  tx_frames, rx_frames, rx_filtered, cmds;
     uint64_t  tx_encrypted, rx_decrypted, rx_mic_fail;
+    uint64_t  tx_unsent;                /* frames handed to us but not sent */
+    uint64_t  txs_lost;                 /* rate-only TX statuses dropped */
+    uint64_t  txs_held_lost;            /* held-skb TX statuses dropped (ring full) */
 };
 
 #define TRACE(s, fmt, ...) do { \
@@ -360,10 +366,32 @@ static void q_pop(Mt76Queue *q, USBPacket *p)
 /* ------------------------------------------------------------------ */
 /*  Register file                                                      */
 /* ------------------------------------------------------------------ */
+/*
+ * The TX status FIFO. mt76x02 gives every frame a packet id: the few the
+ * driver waits on (2-127: it holds the skb until their status, e.g.
+ * rate-control probes) and, for the rest, a rate-only id (bit 7 set).
+ * The driver drains the FIFO over USB far slower than frames go out, so
+ * statuses must be dropped; a lost status for a held skb is costly (mt76
+ * never gives back its AQL airtime, and the station's queue stalls once
+ * ~12 ms has leaked), a lost rate-only one just feeds minstrel less. So:
+ * rate-only statuses are dropped once TXS_RATE_MAX are queued, held-skb
+ * ones are always kept (there are at most 126 outstanding). The head is
+ * never overwritten: the driver reads FIFO_EXT and then FIFO (which
+ * pops) in two transfers, and a moved head would pair one frame's packet
+ * id with another's status.
+ */
 static void txs_push(VwifiMt76State *s, uint32_t stat, uint32_t ext)
 {
-    if (s->txs_tail - s->txs_head >= TXS_LEN) {
-        s->txs_head++;                          /* hardware overwrites */
+    uint32_t used = s->txs_tail - s->txs_head;
+    bool rate_only = (ext >> 8) & 0x80;
+
+    if (used >= TXS_LEN || (rate_only && used >= TXS_RATE_MAX)) {
+        if (rate_only || !s->txs_read) {
+            s->txs_lost++;              /* nobody waits for it */
+        } else {
+            s->txs_held_lost++;
+        }
+        return;
     }
     s->txs[s->txs_tail % TXS_LEN][0] = stat;
     s->txs[s->txs_tail % TXS_LEN][1] = ext;
@@ -390,10 +418,23 @@ static uint32_t mac_rd(VwifiMt76State *s, uint32_t a)
     switch (a) {
     case REG_WPDMA_GLO_CFG:
         return s->regs[a / 4] & ~(WPDMA_TX_BUSY | WPDMA_RX_BUSY);
+    /* mt76x02 reads FIFO_EXT (packet id) and then FIFO (status; the read
+     * pops) as one entry, in two USB transfers. If EXT found the FIFO
+     * empty, the following FIFO read must say empty too: a status pushed
+     * in between would otherwise be popped with packet id 0, which the
+     * driver discards ("no ack"), and a held skb would never be released.
+     * The Windows driver does not read the FIFO. */
     case REG_TX_STAT_FIFO_EXT:
-        return s->txs_head == s->txs_tail ? 0 : s->txs[s->txs_head % TXS_LEN][1];
-    case REG_TX_STAT_FIFO:
+        s->txs_read = true;
         if (s->txs_head == s->txs_tail) {
+            s->txs_ext_empty = true;
+            return 0;
+        }
+        s->txs_ext_empty = false;
+        return s->txs[s->txs_head % TXS_LEN][1];
+    case REG_TX_STAT_FIFO:
+        if (s->txs_ext_empty || s->txs_head == s->txs_tail) {
+            s->txs_ext_empty = false;
             return 0;
         }
         return s->txs[s->txs_head++ % TXS_LEN][0];
@@ -521,6 +562,8 @@ static void regs_reset(VwifiMt76State *s)
     s->fw_running = false;
     s->resp_on_rx = true;
     s->txs_head = s->txs_tail = 0;
+    s->txs_ext_empty = false;
+    s->txs_read = false;
     if (s->bcn_timer) {
         timer_del(s->bcn_timer);
     }
@@ -1024,6 +1067,7 @@ static void handle_tx_out(VwifiMt76State *s, const uint8_t *d, size_t n)
         hl + pad > avail ||
         mpdu + pad > avail) {
         TRACE(s, "tx: malformed (mpdu %u avail %zu)", mpdu, avail);
+        s->tx_unsent++;
         return;
     }
     memcpy(frame, f, hl);
@@ -1033,6 +1077,7 @@ static void handle_tx_out(VwifiMt76State *s, const uint8_t *d, size_t n)
                       (info & TXINFO_WIV) != 0, ldl_le_p(txwi + 8),
                       ldl_le_p(txwi + 12));
     if (flen < 0) {
+        s->tx_unsent++;
         return;
     }
 
@@ -1041,6 +1086,8 @@ static void handle_tx_out(VwifiMt76State *s, const uint8_t *d, size_t n)
         medium_hdr(s, &h, flen, rate_to_code(rate));
         medium_write(s, &h, frame, flen);
         s->tx_frames++;
+    } else {
+        s->tx_unsent++;
     }
 
     /* Status: delivered on the first try. */
@@ -1112,7 +1159,10 @@ static bool rx_filter_pass(VwifiMt76State *s, const uint8_t *f, size_t n)
     uint32_t flt = s->regs[REG_RX_FILTR_CFG / 4];
     unsigned type = (f[0] >> 2) & 3, sub = (f[0] >> 4) & 0xf;
 
-    if (!(flt & RXF_PROMISC) && n >= 10 && !(f[4] & 1) && !addr_is_mine(s, f + 4)) {
+    /* Every RX_FILTR_CFG bit is a drop bit: PROMISC set means drop
+     * unicast frames not addressed to me (mt76 clears it for monitor
+     * mode / FIF_OTHER_BSS). */
+    if ((flt & RXF_PROMISC) && n >= 10 && !(f[4] & 1) && !addr_is_mine(s, f + 4)) {
         return false;                           /* unicast, not to me */
     }
     if (type == 1) {
@@ -1419,6 +1469,9 @@ static void mt76_realize(USBDevice *dev, Error **errp)
     object_property_add_uint64_ptr(OBJECT(s), "stat-tx-encrypted", &s->tx_encrypted, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-rx-decrypted", &s->rx_decrypted, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-rx-mic-fail", &s->rx_mic_fail, OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(OBJECT(s), "stat-tx-unsent", &s->tx_unsent, OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(OBJECT(s), "stat-txs-lost", &s->txs_lost, OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(OBJECT(s), "stat-txs-held-lost", &s->txs_held_lost, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-rx-dropped", &s->rxq.dropped, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-beacons", &s->beacons, OBJ_PROP_FLAG_READ);
 
