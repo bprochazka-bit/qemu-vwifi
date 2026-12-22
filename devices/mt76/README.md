@@ -21,6 +21,18 @@ A-MPDU subframes go the same way. The QOM properties `stat-tx-modelled`,
 `stat-tx-retries` and `stat-tx-failed` count them. See "Retries" in
 [`medium/README.md`](../../medium/README.md#retries).
 
+`airtime` (default on): every transmission books the radio for as long as it
+would take on air: a channel access (AIFS plus the mean best-effort backoff),
+the PPDU at its rate, SIFS and the ACK or BlockAck, again for each retry; an
+A-MPDU pays the access and the BlockAck once. The driver may run 4 ms ahead of
+that; past it the data endpoints NAK, as a real card's TX FIFO fills, and wake
+when the backlog is down to 2 ms. So throughput follows the rate: two Linux
+guests at 2x2 MCS 15 (144 Mbit/s) move 116 / 115 Mbit/s, and a client forced to
+MCS 3 (26 Mbit/s) sends 23.9 (`airtime=off`: 497 / 287 and 456). Only a radio's
+own airtime is modelled: two radios on one channel don't slow each other.
+`stat-air-ns` is the airtime booked, `stat-air-waits` the times the driver was
+held back.
+
 Under libvirt, give the `-device` as JSON in `<qemu:commandline>`, like `usb-vbt`. Nyxus does
 this when the radio model is `vwifi-mt76`. The VM needs a USB controller.
 

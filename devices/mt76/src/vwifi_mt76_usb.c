@@ -284,6 +284,7 @@ struct VwifiMt76State {
         unsigned win;               /* BA window from the TXWI */
         unsigned n;
         size_t   bytes;
+        size_t   retry_bytes;       /* subframes sent again, for the airtime */
         uint8_t *frame[VWIFI_BA_WIN];
         uint16_t len[VWIFI_BA_WIN];
         bool     delivered;         /* its receiver's attempts were drawn */
@@ -291,6 +292,12 @@ struct VwifiMt76State {
     QEMUBH   *agg_bh;
     QEMUTimer *agg_timer;
     int64_t   air_busy_until;       /* ns: the last aggregate's airtime ends */
+    bool      airtime;              /* property "airtime" (default on) */
+    int64_t   air_free;             /* ns: what has been booked on air ends */
+    QEMUTimer *air_timer;           /* wakes the NAKed data endpoints */
+    uint32_t  air_naked;            /* those endpoints */
+    uint64_t  air_ns;               /* airtime booked, total */
+    uint64_t  air_waits;            /* times the driver was held back */
     uint16_t  agg_ref;              /* reference of the last aggregate sent */
     struct vwifi_ba_rx ba_rx;       /* Block Ack recipient (BlockAck responses) */
 
@@ -1176,8 +1183,11 @@ static unsigned rate_kbps(uint16_t rate)
                                       52000, 58500, 65000 };
     static const unsigned ofdm[8] = { 6000, 9000, 12000, 18000, 24000,
                                       36000, 48000, 54000 };
+    static const unsigned vht20[10] = { 6500, 13000, 19500, 26000, 39000,
+                                        52000, 58500, 65000, 78000, 86700 };
     static const unsigned cck[4] = { 1000, 2000, 5500, 11000 };
     unsigned phy = (rate >> 13) & 7, idx = rate & 0x3f, bw = (rate >> 7) & 3;
+    unsigned k;
 
     switch (phy) {
     case PHY_CCK:
@@ -1186,10 +1196,85 @@ static unsigned rate_kbps(uint16_t rate)
         return ofdm[idx & 7];
     case PHY_HT:
     case PHY_HT_GF:
-        return ht20[idx & 7] * ((idx >> 3) + 1) * (bw ? 27 : 13) / 13;
+        k = ht20[idx & 7] * ((idx >> 3) + 1) * (bw ? 27 : 13) / 13;
+        break;
     default:                            /* VHT: idx = nss << 4 | mcs */
-        return ht20[MIN(idx & 0xf, 7u)] * (((idx >> 4) & 3) + 1) *
-               (bw >= 2 ? 58 : bw ? 27 : 13) / 13;
+        k = vht20[MIN(idx & 0xf, 9u)] * (((idx >> 4) & 3) + 1) *
+            (bw >= 2 ? 58 : bw ? 27 : 13) / 13;
+        break;
+    }
+    return (rate & BIT(9)) ? k * 10 / 9 : k;    /* short guard interval */
+}
+
+/*
+ * Airtime (property "airtime", default on). Every transmission books the
+ * radio: a channel access (AIFS and the mean backoff for best effort),
+ * the PPDU at its rate, SIFS and the ACK or BlockAck; a retry books it
+ * again. air_free is when what has been booked ends. The driver may run
+ * at most AIR_FIFO_NS ahead of it: past that the data endpoints NAK, the
+ * way a real card's TX FIFO fills, until air_timer wakes them. So a
+ * lower rate or more retries now cost throughput, which before they did
+ * not (the medium has no notion of time). Own airtime only: two radios on
+ * one channel do not slow each other.
+ */
+#define AIR_ACCESS_US   (34 + 68)               /* AIFS(BE) + CWmin 15 / 2 slots */
+#define AIR_FIFO_NS     (4 * 1000 * 1000)
+
+static int64_t ppdu_us(uint16_t rate, size_t bytes)
+{
+    unsigned phy = (rate >> 13) & 7;
+    int64_t pre = phy == PHY_CCK ? ((rate & 8) ? 96 : 192) :
+                  phy == PHY_OFDM ? 20 : 40;
+    return pre + (int64_t)bytes * 8 * 1000 / MAX(rate_kbps(rate), 1000u);
+}
+
+/* One attempt of a frame that is not part of an A-MPDU, with its ACK
+ * (a 14-byte frame at 24 Mbit/s: 28 us) when one is wanted. */
+static int64_t frame_airtime_ns(uint16_t rate, size_t bytes, bool ack)
+{
+    return (AIR_ACCESS_US + ppdu_us(rate, bytes) + (ack ? 16 + 28 : 0)) * 1000;
+}
+
+static void air_book(VwifiMt76State *s, int64_t ns)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    if (!s->airtime) {
+        return;
+    }
+    s->air_free = MAX(s->air_free, now) + ns;
+    s->air_ns += ns;
+}
+
+/* Whether the driver is too far ahead of the air: then NAK the endpoint
+ * and wake it when the backlog is down to half the FIFO. */
+static bool air_full(VwifiMt76State *s, unsigned ep)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    if (!s->airtime || s->air_free - now <= AIR_FIFO_NS) {
+        return false;
+    }
+    if (!s->air_naked) {
+        s->air_waits++;
+    }
+    s->air_naked |= 1u << ep;
+    if (!timer_pending(s->air_timer)) {
+        timer_mod(s->air_timer, s->air_free - AIR_FIFO_NS / 2);
+    }
+    return true;
+}
+
+static void air_timer_cb(void *opaque)
+{
+    VwifiMt76State *s = opaque;
+    uint32_t m = s->air_naked;
+
+    s->air_naked = 0;
+    for (unsigned ep = 0; m; ep++, m >>= 1) {
+        if (m & 1) {
+            usb_wakeup(usb_ep_get(USB_DEVICE(s), USB_TOKEN_OUT, ep), 0);
+        }
     }
 }
 
@@ -1201,6 +1286,20 @@ static int64_t ampdu_airtime_ns(uint16_t rate, size_t bytes)
             16 + 20 + VWIFI_BA_LEN * 8 / 24) * 1000;
 }
 
+/* A whole A-MPDU: one channel access, the aggregate (a 4-byte delimiter
+ * and padding per subframe), the BlockAck, and the subframes it did not
+ * acknowledge sent again (agg.retry_bytes) in a second aggregate. */
+static int64_t agg_airtime_ns(VwifiMt76State *s)
+{
+    int64_t ns = AIR_ACCESS_US * 1000 +
+                 ampdu_airtime_ns(s->agg.rate, s->agg.bytes + 8 * s->agg.n);
+    if (s->agg.retry_bytes) {
+        ns += AIR_ACCESS_US * 1000 +
+              ampdu_airtime_ns(s->agg.rate, s->agg.retry_bytes);
+    }
+    return ns;
+}
+
 static void agg_flush(VwifiMt76State *s)
 {
     unsigned i, n = s->agg.n;
@@ -1210,9 +1309,15 @@ static void agg_flush(VwifiMt76State *s)
         return;
     }
     timer_del(s->agg_timer);
-    s->air_busy_until = now + ampdu_airtime_ns(s->agg.rate, s->agg.bytes);
+    if (s->airtime) {
+        air_book(s, agg_airtime_ns(s));
+        s->air_busy_until = s->air_free;
+    } else {
+        s->air_busy_until = now + ampdu_airtime_ns(s->agg.rate, s->agg.bytes);
+    }
     s->agg.n = 0;
     s->agg.bytes = 0;
+    s->agg.retry_bytes = 0;
     s->agg_ref++;
     for (i = 0; i < n; i++) {
         struct vwifi_frame_hdr h;
@@ -1247,7 +1352,8 @@ static void agg_bh(void *opaque)
  * once the current burst of USB transfers has been handled.
  */
 static void agg_add(VwifiMt76State *s, const uint8_t *f, int len,
-                    uint16_t rate, uint8_t tid, unsigned win, bool delivered)
+                    uint16_t rate, uint8_t tid, unsigned win, bool delivered,
+                    unsigned retries)
 {
     uint8_t rate_code = rate_to_code(rate);
 
@@ -1270,6 +1376,7 @@ static void agg_add(VwifiMt76State *s, const uint8_t *f, int len,
     s->agg.len[s->agg.n] = len;
     s->agg.n++;
     s->agg.bytes += len;
+    s->agg.retry_bytes += (size_t)retries * (len + 8);
     if (s->agg.n >= MIN(s->agg.win, win)) {
         agg_flush(s);
     } else if (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) < s->air_busy_until) {
@@ -1407,8 +1514,11 @@ static void tx_one(VwifiMt76State *s, const uint8_t *d, size_t n)
         uint16_t sn;
         if (ampdu && vwifi_ba_qos_data(frame, flen, &tid, &sn)) {
             unsigned bw = (ack_ctl >> 2) & 0x3f;  /* TXWI BA_WINDOW */
-            agg_add(s, frame, flen, rate, tid, bw ? bw + 1 : 1, lk != NULL);
+            agg_add(s, frame, flen, rate, tid, bw ? bw + 1 : 1, lk != NULL,
+                    retries);
         } else {
+            air_book(s, (retries + 1) *
+                        frame_airtime_ns(final_rate, flen, (ack_ctl & 1) != 0));
             struct vwifi_frame_hdr h;
             agg_flush(s);                         /* keep frames in order */
             medium_hdr(s, &h, flen, rate_to_code(final_rate));
@@ -1420,6 +1530,8 @@ static void tx_one(VwifiMt76State *s, const uint8_t *d, size_t n)
         s->tx_frames++;
     } else if (!tx_enabled(s)) {
         s->tx_unsent++;
+    } else {                                /* every attempt failed */
+        air_book(s, (retries + 1) * frame_airtime_ns(final_rate, flen, true));
     }
 
     /* Status: delivered (or not) after the attempts drawn above, at the
@@ -1769,6 +1881,7 @@ static void agg_drop(VwifiMt76State *s)
     }
     s->agg.n = 0;
     s->agg.bytes = 0;
+    s->agg.retry_bytes = 0;
 }
 
 static void mt76_handle_reset(USBDevice *dev)
@@ -1778,6 +1891,9 @@ static void mt76_handle_reset(USBDevice *dev)
     agg_drop(s);
     timer_del(s->agg_timer);
     s->air_busy_until = 0;
+    s->air_free = 0;
+    s->air_naked = 0;
+    timer_del(s->air_timer);
     memset(&s->ba_rx.sb, 0, sizeof(s->ba_rx.sb));
     s->ba_rx.agg_open = false;
 
@@ -1922,9 +2038,16 @@ static void mt76_handle_data(USBDevice *dev, USBPacket *p)
         }
     } else if (p->pid == USB_TOKEN_OUT) {
         size_t n = p->iov.size;
+        unsigned nr = p->ep->nr;
+        if ((nr >= 4 && nr <= 7) || nr == 9) {
+            if (air_full(s, nr)) {
+                p->status = USB_RET_NAK;        /* the TX FIFO is full */
+                return;
+            }
+        }
         g_autofree uint8_t *d = g_malloc(MAX(n, 1));
         usb_packet_copy(p, d, n);
-        switch (p->ep->nr) {
+        switch (nr) {
         case EP_CMD:
             handle_cmd_out(s, d, n);
             return;
@@ -1965,6 +2088,7 @@ static void mt76_realize(USBDevice *dev, Error **errp)
     s->far_regs = g_hash_table_new(g_direct_hash, g_direct_equal);
     s->mrx = g_malloc(MRX_SIZE);
     s->resume_bh = qemu_bh_new(medium_resume_bh, s);
+    s->air_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, air_timer_cb, s);
     s->bcn_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, bcn_tick, s);
     s->agg_bh = qemu_bh_new(agg_bh, s);
     s->agg_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, agg_bh, s);
@@ -1996,6 +2120,8 @@ static void mt76_realize(USBDevice *dev, Error **errp)
     object_property_add_uint64_ptr(OBJECT(s), "stat-tx-packed", &s->tx_packed, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-tx-hw-null", &s->tx_hw_null, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-rx-paused", &s->rx_paused, OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(OBJECT(s), "stat-air-ns", &s->air_ns, OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(OBJECT(s), "stat-air-waits", &s->air_waits, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-rx-backlog-max", &s->rx_backlog_max, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-rxq-wait-us", &s->rxq.wait_us, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-rxq-waits", &s->rxq.wait_n, OBJ_PROP_FLAG_READ);
@@ -2032,6 +2158,7 @@ static void mt76_unrealize(USBDevice *dev)
     g_hash_table_destroy(s->far_regs);
     g_free(s->mrx);
     qemu_bh_delete(s->resume_bh);
+    timer_free(s->air_timer);
     timer_free(s->bcn_timer);
     qemu_bh_delete(s->agg_bh);
     timer_free(s->agg_timer);
@@ -2047,6 +2174,7 @@ static const Property mt76_properties[] = {
     /* Draw retries against the hub's link reports (abi/vwifi_link.h);
      * off = every frame is ACKed on the first try, as before. */
     DEFINE_PROP_BOOL("retries", VwifiMt76State, model_retries, true),
+    DEFINE_PROP_BOOL("airtime", VwifiMt76State, airtime, true),
 };
 
 static const VMStateDescription vmstate_mt76 = {
