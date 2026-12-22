@@ -78,7 +78,8 @@ def make_frame(tx_mac: bytes,
                center_freq1: int = 0,
                center_freq2: int = 0,
                payload: bytes = b'\x00' * 32,
-               rate_code: int = 0x0B) -> bytes:
+               rate_code: int = 0x0B,
+               flags: int = 0) -> bytes:
     """Build a complete wire message: [len_be][hdr V2][payload].
 
     All channel fields default to 0 which is the "unknown / broadcast"
@@ -96,7 +97,7 @@ def make_frame(tx_mac: bytes,
         rate_code,
         -30,                    # rssi
         0, 0,                   # tsf_lo, tsf_hi
-        0,                      # flags (TTL=0; hub stamps it)
+        flags,                  # flags (TTL=0; hub stamps it)
         channel_freq,
         channel_flags,
         channel_bond_freq,
@@ -110,9 +111,12 @@ def make_frame(tx_mac: bytes,
 
 HELLO_MAGIC = 0x52495756   # "VWIR"
 HELLO_FLAG_PHYSICAL = 0x01
+HELLO_FLAG_LINKS = 0x02
+LINKS_MAGIC = 0x4c495756   # "VWIL"
+FRAME_F_DELIVERED = 0x04
 
 
-def make_hello(node_id: str, physical: bool = False) -> bytes:
+def make_hello(node_id: str, physical: bool = False, links: bool = False) -> bytes:
     """Build a hello/registration message: [len_be][HELLO_MAGIC][node_id\\0][flags?].
 
     `physical=True` appends the flag byte that marks the peer as a real
@@ -120,8 +124,9 @@ def make_hello(node_id: str, physical: bool = False) -> bytes:
     simulated physics model.
     """
     payload = struct.pack('<I', HELLO_MAGIC) + node_id.encode() + b'\x00'
-    if physical:
-        payload += bytes([HELLO_FLAG_PHYSICAL])
+    if physical or links:
+        payload += bytes([(HELLO_FLAG_PHYSICAL if physical else 0) |
+                          (HELLO_FLAG_LINKS if links else 0)])
     return struct.pack('!I', len(payload)) + payload
 
 
@@ -1416,6 +1421,96 @@ def test_phys_bridge_exempt_from_physics(h: Harness):
         ap.close(); physbr.close(); normal.close()
 
 
+def _read_link_reports(sock, timeout):
+    """Read length-prefixed messages for up to `timeout` s and return the
+    link reports among them, each as {mac: (kind, value)}."""
+    reports, buf = [], b''
+    end = time.time() + timeout
+    while time.time() < end:
+        sock.settimeout(max(0.01, end - time.time()))
+        try:
+            chunk = sock.recv(65536)
+        except socket.timeout:
+            break
+        if not chunk:
+            break
+        buf += chunk
+        while len(buf) >= 4:
+            (n,) = struct.unpack('!I', buf[:4])
+            if len(buf) < 4 + n:
+                break
+            body, buf = buf[4:4 + n], buf[4 + n:]
+            if n >= 6 and struct.unpack('<I', body[:4])[0] == LINKS_MAGIC:
+                (count,) = struct.unpack('<H', body[4:6])
+                rep = {}
+                for i in range(count):
+                    e = body[6 + 10 * i:16 + 10 * i]
+                    rep[e[:6]] = (e[6], struct.unpack('<h', e[8:10])[0])
+                reports.append(rep)
+    return reports
+
+
+def test_links_reports_and_delivered_frames(h: Harness):
+    h.section('Retries: link reports to peers that ask, and DELIVERED frames '
+              'skip the receiver\'s loss draw only')
+    h.restart_hub()
+    tx = h.data_conn()
+    rx = h.data_conn()
+    by = h.data_conn()
+    plain = h.data_conn()
+    try:
+        mac_tx = b'\x02\x00\x00\x07\x00\x01'
+        mac_rx = b'\x02\x00\x00\x07\x00\x02'
+        mac_by = b'\x02\x00\x00\x07\x00\x03'
+        mac_pl = b'\x02\x00\x00\x07\x00\x04'
+        tx.sendall(make_hello('lktx', links=True))
+        rx.sendall(make_hello('lkrx'))
+        by.sendall(make_hello('lkby'))
+        plain.sendall(make_hello('lkplain'))
+        chan = dict(channel_freq=CH6, channel_flags=CHF_2GHZ | CHF_HT20)
+        for s, m in ((tx, mac_tx), (rx, mac_rx), (by, mac_by), (plain, mac_pl)):
+            _tune(s, m, **chan)
+        r1 = h.ctl_cmd('SET_LOSS lktx lkrx 1.0')
+        r2 = h.ctl_cmd('SET_LOSS lktx lkby 1.0')
+        h.expect('OK' in r1 and 'OK' in r2, 'loss links set', repr((r1[:60], r2[:60])))
+        _drain_all([rx, by, plain])
+
+        reps = _read_link_reports(tx, 2.5)
+        last = reps[-1] if reps else {}
+        h.expect(bool(reps), 'a peer that asked gets link reports')
+        h.expect(last.get(mac_rx) == (2, 10000),
+                 'the report gives the fixed loss to the receiver (1/10000)',
+                 repr(last.get(mac_rx)))
+        h.expect(mac_tx not in last, 'the report leaves out the peer itself')
+        h.expect(not _read_link_reports(plain, 1.2),
+                 'a peer that did not ask gets no link reports')
+
+        # An 802.11 data frame to mac_rx: FC, duration, addr1, addr2, addr3.
+        def data(marker):
+            hdr = b'\x08\x00\x00\x00' + mac_rx + mac_tx + mac_tx + b'\x00\x00'
+            return (hdr + marker).ljust(64, b'\x00')
+
+        m1 = b'LK-DELIVERED-' + os.urandom(12)
+        tx.sendall(make_frame(mac_tx, payload=data(m1), flags=FRAME_F_DELIVERED, **chan))
+        got_rx, _ = _recv_with_marker(rx, m1, timeout=0.5)
+        got_by, _ = _recv_with_marker(by, m1, timeout=0.5)
+        h.expect(got_rx, 'a DELIVERED frame reaches its receiver despite 100% loss')
+        h.expect(not got_by, 'a bystander still draws its own loss for it')
+
+        m2 = b'LK-PLAIN-' + os.urandom(12)
+        tx.sendall(make_frame(mac_tx, payload=data(m2), **chan))
+        got_rx, _ = _recv_with_marker(rx, m2, timeout=0.5)
+        h.expect(not got_rx, 'without DELIVERED the hub draws the loss (control)')
+
+        h.ctl_cmd('SET_MODEL none')
+        _drain_all([tx])
+        reps = _read_link_reports(tx, 1.5)
+        h.expect(bool(reps) and reps[-1] == {},
+                 'with the model off the reports are empty', repr(reps[-1:]))
+    finally:
+        tx.close(); rx.close(); by.close(); plain.close()
+
+
 def test_hub_survives_garbage(h: Harness):
     h.section('Defensive: hub survives garbage on data socket')
     s = h.data_conn()
@@ -1586,6 +1681,7 @@ TESTS = [
     test_b_bridge_trunk_not_channel_filtered,
     # Physical bridge: real-radio links bypass the simulated physics
     test_phys_bridge_exempt_from_physics,
+    test_links_reports_and_delivered_frames,
     # Mode inference + channel utilisation ("site survey")
     test_mode_and_channel_in_list_peers,
     test_survey_channel_utilisation,

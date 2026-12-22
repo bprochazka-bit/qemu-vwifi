@@ -62,6 +62,7 @@
 
 #include "vwifi.h"
 #include "vwifi_ba.h"
+#include "vwifi_link.h"
 #include "vwifi_mt76_seed.h"
 #include "vwifi_ath9k_crypto.h"     /* the AES-CCM transform, shared */
 
@@ -128,6 +129,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(VwifiMt76State, VWIFI_MT76)
 #define   RXF_CTRL_RSV          BIT(16)
 #define REG_MIB_FIRST           0x1700
 #define REG_MIB_LAST            0x177c
+#define REG_TX_RTY_CFG          0x134c      /* retry limits: short [7:0], long [15:8] */
 #define REG_TX_STAT_FIFO        0x1718
 #define REG_TX_STAT_FIFO_EXT    0x1798
 #define REG_WCID_ADDR_BASE      0x1800
@@ -257,6 +259,7 @@ struct VwifiMt76State {
         size_t   bytes;
         uint8_t *frame[VWIFI_BA_WIN];
         uint16_t len[VWIFI_BA_WIN];
+        bool     delivered;         /* its receiver's attempts were drawn */
     } agg;
     QEMUBH   *agg_bh;
     QEMUTimer *agg_timer;
@@ -273,6 +276,14 @@ struct VwifiMt76State {
     uint64_t  rx_ampdu;                 /* A-MPDU subframes received */
     uint64_t  txs_lost;                 /* rate-only TX statuses dropped */
     uint64_t  txs_held_lost;            /* held-skb TX statuses dropped (ring full) */
+
+    /* Retries (abi/vwifi_link.h): the hub's last link report and what the
+     * attempts drawn against it came to. */
+    bool      model_retries;            /* property "retries" (default on) */
+    struct vwifi_links links;
+    uint64_t  tx_modelled;              /* frames whose attempts were drawn */
+    uint64_t  tx_retries;               /* extra attempts among them */
+    uint64_t  tx_failed;                /* ... and frames that never got through */
 };
 
 #define TRACE(s, fmt, ...) do { \
@@ -651,19 +662,23 @@ static void medium_announce(VwifiMt76State *s)
     medium_write(s, &h, NULL, 0);
 }
 
+/* The flags byte asks for the hub's link reports unless retries=off: the
+ * device then draws its own attempts (abi/vwifi_link.h). */
 static void medium_hello(VwifiMt76State *s)
 {
-    uint8_t buf[4 + 4 + 64];
+    uint8_t buf[4 + 4 + 64 + 1];
     uint32_t magic = VWIFI_HELLO_MAGIC;
     const char *id = (s->node_id && *s->node_id) ? s->node_id : "vwifi-mt76";
-    size_t idl = MIN(strlen(id) + 1, sizeof(buf) - 8);
-    uint32_t net = htonl(4 + (uint32_t)idl);
+    size_t idl = MIN(strlen(id) + 1, sizeof(buf) - 9);
+    uint32_t net = htonl(4 + (uint32_t)idl + 1);
 
     memcpy(buf, &net, 4);
     memcpy(buf + 4, &magic, 4);
     memcpy(buf + 8, id, idl);
     buf[8 + idl - 1] = 0;
-    qemu_chr_fe_write_all(&s->chr, buf, 8 + idl);
+    buf[8 + idl] = s->model_retries ? VWIFI_HELLO_FLAG_LINKS : 0;
+    s->links.n = 0;             /* a new hub sends its own report */
+    qemu_chr_fe_write_all(&s->chr, buf, 8 + idl + 1);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1123,7 +1138,8 @@ static void agg_flush(VwifiMt76State *s)
         medium_hdr(s, &h, s->agg.len[i], s->agg.rate_code);
         h.flags = VWIFI_FRAME_F_AMPDU |
                   ((uint32_t)s->agg_ref << VWIFI_FRAME_F_AMPDU_REF_SHIFT) |
-                  (i + 1 == n ? VWIFI_FRAME_F_AMPDU_LAST : 0);
+                  (i + 1 == n ? VWIFI_FRAME_F_AMPDU_LAST : 0) |
+                  (s->agg.delivered ? VWIFI_FRAME_F_DELIVERED : 0);
         if (tx_enabled(s)) {
             medium_write(s, &h, s->agg.frame[i], s->agg.len[i]);
         }
@@ -1150,13 +1166,14 @@ static void agg_bh(void *opaque)
  * once the current burst of USB transfers has been handled.
  */
 static void agg_add(VwifiMt76State *s, const uint8_t *f, int len,
-                    uint16_t rate, uint8_t tid, unsigned win)
+                    uint16_t rate, uint8_t tid, unsigned win, bool delivered)
 {
     uint8_t rate_code = rate_to_code(rate);
 
     win = MIN(win, (unsigned)VWIFI_BA_WIN);
     if (s->agg.n && (memcmp(s->agg.ra, f + 4, 6) || s->agg.tid != tid ||
                      s->agg.rate_code != rate_code ||
+                     s->agg.delivered != delivered ||
                      s->agg.bytes + len > AGG_MAX_BYTES)) {
         agg_flush(s);
     }
@@ -1166,6 +1183,7 @@ static void agg_add(VwifiMt76State *s, const uint8_t *f, int len,
         s->agg.rate_code = rate_code;
         s->agg.rate = rate;
         s->agg.win = win;
+        s->agg.delivered = delivered;
     }
     s->agg.frame[s->agg.n] = g_memdup2(f, len);
     s->agg.len[s->agg.n] = len;
@@ -1180,6 +1198,59 @@ static void agg_add(VwifiMt76State *s, const uint8_t *f, int len,
     } else {
         qemu_bh_schedule(s->agg_bh);        /* end of this burst */
     }
+}
+
+/* The MAC's next rate after a failed attempt: one step down (MCS 8, the
+ * lowest two-stream rate, falls back to MCS 0; VHT MCS 0 to one stream
+ * fewer), as mt76x02_tx_rate_fallback() assumes when it rebuilds the
+ * rate chain from the status FIFO's final rate and retry count. */
+static uint16_t rate_fallback(uint16_t rate)
+{
+    unsigned phy = (rate >> 13) & 7, idx = rate & 0x3f;
+
+    if (phy == PHY_HT || phy == PHY_HT_GF) {
+        idx = idx == 8 ? 0 : idx ? idx - 1 : 0;
+    } else if (phy == PHY_CCK || phy == PHY_OFDM) {
+        unsigned sp = idx & (phy == PHY_CCK ? 0x8 : 0);   /* CCK short preamble */
+        idx = ((idx & ~sp) ? (idx & ~sp) - 1 : 0) | sp;
+    } else {                                    /* VHT: nss << 4 | mcs */
+        unsigned nss = (idx >> 4) & 3, mcs = idx & 0xf;
+        if (mcs) {
+            mcs--;
+        } else if (nss) {
+            nss--;
+        }
+        idx = nss << 4 | mcs;
+    }
+    return (rate & ~0x3f) | idx;
+}
+
+/*
+ * Retries (abi/vwifi_link.h): a unicast frame that wants an ACK, to an
+ * address the hub's link report covers, gets its attempts drawn the way
+ * the MAC makes them - the TXWI rate, then one fallback step per retry, up
+ * to the retry limit the driver set (TX_RTY_CFG). Returns whether one got
+ * through; *retries and *final_rate are what the status FIFO reports. An
+ * A-MPDU subframe goes the same way: the MAC retries the subframes its
+ * BlockAck doesn't acknowledge.
+ */
+static bool tx_attempts(VwifiMt76State *s, const struct vwifi_link_entry *lk,
+                        uint16_t rate, unsigned *retries, uint16_t *final_rate)
+{
+    unsigned limit = s->regs[REG_TX_RTY_CFG / 4] & 0xff;
+
+    if (!limit) {
+        limit = 7;
+    }
+    for (unsigned a = 0; a <= limit; a++) {
+        *final_rate = rate;
+        *retries = a;
+        if (g_random_double() >= vwifi_link_fail(lk, rate_to_code(rate))) {
+            return true;
+        }
+        rate = rate_fallback(rate);
+    }
+    return false;
 }
 
 static void handle_tx_out(VwifiMt76State *s, const uint8_t *d, size_t n)
@@ -1226,24 +1297,50 @@ static void handle_tx_out(VwifiMt76State *s, const uint8_t *d, size_t n)
     }
 
     bool ampdu = (lduw_le_p(txwi) & TXWI_FLAGS_AMPDU) != 0;
-    if (tx_enabled(s)) {
+
+    /* Retries (tx_attempts above). Without a link report entry the frame
+     * is delivered on the first try, as before. */
+    const struct vwifi_link_entry *lk = NULL;
+    bool delivered = true;
+    unsigned retries = 0;
+    uint16_t final_rate = rate;
+    if (s->model_retries && (ack_ctl & 1) && flen >= 10 && !(frame[4] & 1)) {
+        lk = vwifi_links_find(&s->links, frame + 4);
+    }
+    if (lk) {
+        delivered = tx_attempts(s, lk, rate, &retries, &final_rate);
+        s->tx_modelled++;
+        s->tx_retries += retries;
+        if (!delivered) {
+            s->tx_failed++;
+        } else if (retries) {
+            frame[1] |= 0x08;               /* Retry; outside CCMP's AAD */
+        }
+    }
+
+    if (tx_enabled(s) && delivered) {
         uint8_t tid;
         uint16_t sn;
         if (ampdu && vwifi_ba_qos_data(frame, flen, &tid, &sn)) {
             unsigned bw = (ack_ctl >> 2) & 0x3f;  /* TXWI BA_WINDOW */
-            agg_add(s, frame, flen, rate, tid, bw ? bw + 1 : 1);
+            agg_add(s, frame, flen, rate, tid, bw ? bw + 1 : 1, lk != NULL);
         } else {
             struct vwifi_frame_hdr h;
             agg_flush(s);                         /* keep frames in order */
-            medium_hdr(s, &h, flen, rate_to_code(rate));
+            medium_hdr(s, &h, flen, rate_to_code(final_rate));
+            if (lk) {
+                h.flags |= VWIFI_FRAME_F_DELIVERED;
+            }
             medium_write(s, &h, frame, flen);
         }
         s->tx_frames++;
-    } else {
+    } else if (!tx_enabled(s)) {
         s->tx_unsent++;
     }
 
-    /* Status: delivered on the first try. A frame the driver queued
+    /* Status: delivered (or not) after the attempts drawn above, at the
+     * final rate - on the first try when nothing is modelled. A frame the
+     * driver queued
      * for an A-MPDU (TXWI AMPDU flag, set while a Block Ack session is
      * up) gets the FIFO's aggregate bit, as on the chip: the medium is
      * frame-level, so the subframes go out one by one and the Block Ack
@@ -1254,11 +1351,11 @@ static void handle_tx_out(VwifiMt76State *s, const uint8_t *d, size_t n)
     if (pktid) {
         bool acked = (ack_ctl & 1) != 0;
         bool aggr = ampdu;
-        uint32_t stat = 1u /* valid */ | BIT(5) /* success */ |
+        uint32_t stat = 1u /* valid */ | (delivered ? BIT(5) : 0) /* success */ |
                         (aggr ? BIT(6) : 0) |
                         (acked ? BIT(7) : 0) | ((uint32_t)wcid << 8) |
-                        ((uint32_t)rate << 16);
-        txs_push(s, stat, (uint32_t)pktid << 8);
+                        ((uint32_t)final_rate << 16);
+        txs_push(s, stat, (uint32_t)pktid << 8 | MIN(retries, 255u));
     }
 }
 
@@ -1450,6 +1547,16 @@ static void medium_process(VwifiMt76State *s, const uint8_t *msg, uint32_t len)
     struct vwifi_frame_hdr h;
     uint32_t hs;
 
+    if (len >= 4) {                 /* a link report (abi/vwifi_link.h) */
+        uint32_t magic;
+        memcpy(&magic, msg, 4);
+        if (magic == VWIFI_LINKS_MAGIC) {
+            if (vwifi_links_parse(&s->links, msg, len) < 0) {
+                TRACE(s, "malformed link report (%u bytes)", len);
+            }
+            return;
+        }
+    }
     if (len < VWIFI_HDR_SIZE_V1) return;
     memset(&h, 0, sizeof(h));
     memcpy(&h, msg, MIN(len, (uint32_t)VWIFI_HDR_SIZE));
@@ -1699,6 +1806,9 @@ static void mt76_realize(USBDevice *dev, Error **errp)
     object_property_add_uint64_ptr(OBJECT(s), "stat-tx-ampdu", &s->tx_ampdu, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-tx-ampdu-aggs", &s->tx_ampdu_aggs, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-rx-ampdu", &s->rx_ampdu, OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(OBJECT(s), "stat-tx-modelled", &s->tx_modelled, OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(OBJECT(s), "stat-tx-retries", &s->tx_retries, OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(OBJECT(s), "stat-tx-failed", &s->tx_failed, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-ba-sent", &s->ba_rx.ba_sent, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-bar-answered", &s->ba_rx.bar_answered, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-txs-lost", &s->txs_lost, OBJ_PROP_FLAG_READ);
@@ -1740,6 +1850,9 @@ static const Property mt76_properties[] = {
     DEFINE_PROP_STRING("node_id", VwifiMt76State, node_id),
     DEFINE_PROP_STRING("macaddr", VwifiMt76State, macaddr),
     DEFINE_PROP_BOOL("trace", VwifiMt76State, trace, false),
+    /* Draw retries against the hub's link reports (abi/vwifi_link.h);
+     * off = every frame is ACKed on the first try, as before. */
+    DEFINE_PROP_BOOL("retries", VwifiMt76State, model_retries, true),
 };
 
 static const VMStateDescription vmstate_mt76 = {

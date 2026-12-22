@@ -81,6 +81,7 @@
 #include <stdbool.h>
 
 #include "vwifi.h"
+#include "vwifi_link.h"
 
 /* -------------------------------------------------------------------
  *  Configuration constants
@@ -135,227 +136,11 @@
 #define TTL_BYTE_OFFSET         (HDR_OFF_FLAGS + 3)
 #define MIN_HDR_SIZE            VWIFI_HDR_SIZE_MIN
 
-/* -------------------------------------------------------------------
- *  Rate table: legacy + HT + VHT
- *
- *  Rate code → data rate in Mbps, and minimum SNR (dB) required for
- *  <10% frame error rate at 1500-byte frames.  Legacy thresholds are
- *  derived from the same curves wmediumd uses (IEEE 802.11a BER); HT
- *  and VHT thresholds follow standard 802.11n/ac link-budget tables.
- *
- *  Rate-code namespace (single byte, internal to this medium):
- *    0x00..0x1F  legacy: legacy PLCP codes (OFDM 802.11a/g, CCK 802.11b)
- *    0x80..0x87  HT20  NSS=1  MCS 0..7
- *    0x88..0x8F  HT20  NSS=2  MCS 0..7  (i.e. MCS 8..15)
- *    0x90..0x97  HT40  NSS=1  MCS 0..7
- *    0x98..0x9F  HT40  NSS=2  MCS 0..7  (i.e. MCS 8..15)
- *    0xA0..0xA9  VHT80 NSS=1  MCS 0..9
- *    0xB0..0xB9  VHT80 NSS=2  MCS 0..9
- *
- *  The driver currently only emits legacy codes; HT/VHT entries here
- *  let the physics layer respond correctly once the driver is taught
- *  to encode MCS rates from tx_info->control.rates[0]. Until then,
- *  unknown codes fall through to the 6 Mbps default in
- *  get_frame_error_prob() and behave exactly as before.
- * ------------------------------------------------------------------- */
-struct rate_info {
-    uint8_t     code;
-    double      mbps;
-    double      min_snr;    /* dB: below this, loss > 10% */
-};
-
-/*
- * SNR thresholds for ~10% FER at 1500-byte frames.
- * Sources: wmediumd per_packet_delivery(), 802.11a/n/ac simulation data,
- * standard MCS link-budget tables.
- */
-static const struct rate_info rate_table[] = {
-    /* ---- Legacy OFDM rates (802.11a/g) ---- */
-    { 0x0B,   6.0,   4.0 },    /* 6 Mbps   - BPSK 1/2 */
-    { 0x0F,   9.0,   5.0 },    /* 9 Mbps   - BPSK 3/4 */
-    { 0x0A,  12.0,   7.0 },    /* 12 Mbps  - QPSK 1/2 */
-    { 0x0E,  18.0,  10.0 },    /* 18 Mbps  - QPSK 3/4 */
-    { 0x09,  24.0,  14.0 },    /* 24 Mbps  - 16-QAM 1/2 */
-    { 0x0D,  36.0,  18.0 },    /* 36 Mbps  - 16-QAM 3/4 */
-    { 0x08,  48.0,  22.0 },    /* 48 Mbps  - 64-QAM 2/3 */
-    { 0x0C,  54.0,  25.0 },    /* 54 Mbps  - 64-QAM 3/4 */
-    /* ---- Legacy CCK rates (802.11b) ---- */
-    { 0x1B,   1.0,   2.0 },    /* 1 Mbps   - DBPSK */
-    { 0x1A,   2.0,   4.0 },    /* 2 Mbps   - DQPSK */
-    { 0x19,   5.5,   6.0 },    /* 5.5 Mbps - CCK */
-    { 0x18,  11.0,   9.0 },    /* 11 Mbps  - CCK */
-
-    /* ---- 802.11n HT20, single spatial stream (MCS 0..7) ---- */
-    { 0x80,   6.5,   5.0 },    /* HT20 NSS=1 MCS0  - BPSK 1/2 */
-    { 0x81,  13.0,   7.0 },    /* HT20 NSS=1 MCS1  - QPSK 1/2 */
-    { 0x82,  19.5,  10.0 },    /* HT20 NSS=1 MCS2  - QPSK 3/4 */
-    { 0x83,  26.0,  13.0 },    /* HT20 NSS=1 MCS3  - 16QAM 1/2 */
-    { 0x84,  39.0,  17.0 },    /* HT20 NSS=1 MCS4  - 16QAM 3/4 */
-    { 0x85,  52.0,  21.0 },    /* HT20 NSS=1 MCS5  - 64QAM 2/3 */
-    { 0x86,  58.5,  23.0 },    /* HT20 NSS=1 MCS6  - 64QAM 3/4 */
-    { 0x87,  65.0,  25.0 },    /* HT20 NSS=1 MCS7  - 64QAM 5/6 */
-
-    /* ---- 802.11n HT20, two spatial streams (MCS 8..15) ---- */
-    /* SU-MIMO needs ~3 dB more SNR than the equivalent NSS=1 MCS. */
-    { 0x88,  13.0,   8.0 },    /* HT20 NSS=2 MCS8  */
-    { 0x89,  26.0,  10.0 },    /* HT20 NSS=2 MCS9  */
-    { 0x8A,  39.0,  13.0 },    /* HT20 NSS=2 MCS10 */
-    { 0x8B,  52.0,  16.0 },    /* HT20 NSS=2 MCS11 */
-    { 0x8C,  78.0,  20.0 },    /* HT20 NSS=2 MCS12 */
-    { 0x8D, 104.0,  24.0 },    /* HT20 NSS=2 MCS13 */
-    { 0x8E, 117.0,  26.0 },    /* HT20 NSS=2 MCS14 */
-    { 0x8F, 130.0,  28.0 },    /* HT20 NSS=2 MCS15 */
-
-    /* ---- 802.11n HT40, single spatial stream ---- */
-    /* Same modulation as HT20 → same SNR threshold; double the rate. */
-    { 0x90,  13.5,   5.0 },    /* HT40 NSS=1 MCS0  */
-    { 0x91,  27.0,   7.0 },    /* HT40 NSS=1 MCS1  */
-    { 0x92,  40.5,  10.0 },    /* HT40 NSS=1 MCS2  */
-    { 0x93,  54.0,  13.0 },    /* HT40 NSS=1 MCS3  */
-    { 0x94,  81.0,  17.0 },    /* HT40 NSS=1 MCS4  */
-    { 0x95, 108.0,  21.0 },    /* HT40 NSS=1 MCS5  */
-    { 0x96, 121.5,  23.0 },    /* HT40 NSS=1 MCS6  */
-    { 0x97, 135.0,  25.0 },    /* HT40 NSS=1 MCS7  */
-
-    /* ---- 802.11n HT40, two spatial streams ---- */
-    { 0x98,  27.0,   8.0 },
-    { 0x99,  54.0,  10.0 },
-    { 0x9A,  81.0,  13.0 },
-    { 0x9B, 108.0,  16.0 },
-    { 0x9C, 162.0,  20.0 },
-    { 0x9D, 216.0,  24.0 },
-    { 0x9E, 243.0,  26.0 },
-    { 0x9F, 270.0,  28.0 },
-
-    /* ---- 802.11ac VHT 80 MHz, single spatial stream (MCS 0..9) ---- */
-    /* MCS 8/9 add 256-QAM modulation → much higher SNR floors. */
-    { 0xA0,  32.5,   5.0 },    /* VHT80 NSS=1 MCS0  */
-    { 0xA1,  65.0,   7.0 },    /* VHT80 NSS=1 MCS1  */
-    { 0xA2,  97.5,  10.0 },    /* VHT80 NSS=1 MCS2  */
-    { 0xA3, 130.0,  13.0 },    /* VHT80 NSS=1 MCS3  */
-    { 0xA4, 195.0,  17.0 },    /* VHT80 NSS=1 MCS4  */
-    { 0xA5, 260.0,  21.0 },    /* VHT80 NSS=1 MCS5  */
-    { 0xA6, 292.5,  23.0 },    /* VHT80 NSS=1 MCS6  */
-    { 0xA7, 325.0,  25.0 },    /* VHT80 NSS=1 MCS7  */
-    { 0xA8, 390.0,  28.0 },    /* VHT80 NSS=1 MCS8  - 256QAM 3/4 */
-    { 0xA9, 433.3,  30.0 },    /* VHT80 NSS=1 MCS9  - 256QAM 5/6 */
-
-    /* ---- 802.11ac VHT 80 MHz, two spatial streams ---- */
-    { 0xB0,  65.0,   8.0 },
-    { 0xB1, 130.0,  10.0 },
-    { 0xB2, 195.0,  13.0 },
-    { 0xB3, 260.0,  16.0 },
-    { 0xB4, 390.0,  20.0 },
-    { 0xB5, 520.0,  24.0 },
-    { 0xB6, 585.0,  26.0 },
-    { 0xB7, 650.0,  28.0 },
-    { 0xB8, 780.0,  31.0 },
-    { 0xB9, 866.7,  33.0 },
-
-    /* ---- 802.11ac VHT 160 MHz, single spatial stream ----
-     * Same modulation/coding as VHT80 (same min_snr); double the rate.
-     * Wide channels also incur ~3 dB more noise from the larger band,
-     * but for our use case (low-error simulated medium) we keep
-     * thresholds aligned with VHT80 so rate-control behavior is the
-     * dominant effect. */
-    { 0xC0,  65.0,   5.0 },    /* VHT160 NSS=1 MCS0  */
-    { 0xC1, 130.0,   7.0 },
-    { 0xC2, 195.0,  10.0 },
-    { 0xC3, 260.0,  13.0 },
-    { 0xC4, 390.0,  17.0 },
-    { 0xC5, 520.0,  21.0 },
-    { 0xC6, 585.0,  23.0 },
-    { 0xC7, 650.0,  25.0 },
-    { 0xC8, 780.0,  28.0 },
-    { 0xC9, 866.7,  30.0 },
-
-    /* ---- 802.11ac VHT 160 MHz, two spatial streams ---- */
-    { 0xD0, 130.0,   8.0 },
-    { 0xD1, 260.0,  10.0 },
-    { 0xD2, 390.0,  13.0 },
-    { 0xD3, 520.0,  16.0 },
-    { 0xD4, 780.0,  20.0 },
-    { 0xD5, 1040.0, 24.0 },
-    { 0xD6, 1170.0, 26.0 },
-    { 0xD7, 1300.0, 28.0 },
-    { 0xD8, 1560.0, 31.0 },
-    { 0xD9, 1733.3, 33.0 },
-
-    /* ---- 802.11ax HE-SU 80 MHz, single spatial stream (MCS 0..11) ----
-     * MCS 10/11 add 1024-QAM, which needs substantially higher SNR
-     * than VHT's 256-QAM ceiling. Thresholds for 0..9 mirror VHT80
-     * (HE uses the same modulation/coding for that range); 10/11
-     * follow published 1024-QAM tables (~32/35 dB). */
-    { 0xE0,  36.0,   5.0 },    /* HE80 NSS=1 MCS0  */
-    { 0xE1,  72.1,   7.0 },
-    { 0xE2, 108.1,  10.0 },
-    { 0xE3, 144.1,  13.0 },
-    { 0xE4, 216.2,  17.0 },
-    { 0xE5, 288.2,  21.0 },
-    { 0xE6, 324.3,  23.0 },
-    { 0xE7, 360.3,  25.0 },
-    { 0xE8, 432.4,  28.0 },
-    { 0xE9, 480.4,  30.0 },
-    { 0xEA, 540.4,  32.0 },    /* HE80 NSS=1 MCS10 - 1024QAM 3/4 */
-    { 0xEB, 600.5,  35.0 },    /* HE80 NSS=1 MCS11 - 1024QAM 5/6 */
-
-    /* ---- 802.11ax HE-SU 80 MHz, two spatial streams ---- */
-    { 0xF0,  72.1,   8.0 },
-    { 0xF1, 144.1,  10.0 },
-    { 0xF2, 216.2,  13.0 },
-    { 0xF3, 288.2,  16.0 },
-    { 0xF4, 432.4,  20.0 },
-    { 0xF5, 576.5,  24.0 },
-    { 0xF6, 648.5,  26.0 },
-    { 0xF7, 720.6,  28.0 },
-    { 0xF8, 864.7,  31.0 },
-    { 0xF9, 960.8,  33.0 },
-    { 0xFA, 1080.9, 35.0 },
-    { 0xFB, 1201.0, 38.0 },
-};
-#define NUM_RATES   (int)(sizeof(rate_table) / sizeof(rate_table[0]))
-
-/*
- * Frame error probability as a function of SNR margin (dB above threshold).
- * Approximation: FER ≈ 1.0 when margin < -3dB, drops roughly exponentially
- * toward 0 as margin increases.
- *
- * This is a simplified model.  For a given rate with min_snr threshold T
- * and an actual link SNR of S:
- *   margin = S - T
- *   if margin < -3:  FER = 1.0  (always drop)
- *   if margin > 10:  FER = 0.0  (never drop)
- *   otherwise:       FER = exp(-0.5 * margin)  (smooth transition)
- *
- * This gives roughly:
- *   margin -3 → FER ≈ 1.0
- *   margin  0 → FER ≈ 0.60
- *   margin  2 → FER ≈ 0.37
- *   margin  5 → FER ≈ 0.08
- *   margin  8 → FER ≈ 0.018
- *   margin 10 → FER ≈ 0.007
- */
-static double get_frame_error_prob(uint8_t rate_code, double snr_db)
-{
-    int i;
-    double min_snr = 4.0;  /* default: assume 6 Mbps if unknown rate */
-
-    for (i = 0; i < NUM_RATES; i++) {
-        if (rate_table[i].code == rate_code) {
-            min_snr = rate_table[i].min_snr;
-            break;
-        }
-    }
-
-    double margin = snr_db - min_snr;
-
-    if (margin > 10.0)
-        return 0.0;
-    if (margin < -3.0)
-        return 1.0;
-
-    return exp(-0.5 * margin);
-}
+/* The rate table and the frame-error curve live in abi/vwifi_link.h, shared
+ * with the radios that model their own retries. */
+#define rate_table              vwifi_rate_table
+#define NUM_RATES               VWIFI_NUM_RATES
+#define get_frame_error_prob    vwifi_fer
 
 /* -------------------------------------------------------------------
  *  Propagation model
@@ -742,6 +527,9 @@ struct peer {
     uint16_t    last_hdr_version;
     uint32_t    last_payload_len;
     uint64_t    frames_seen;
+    /* The peer models its own retries and gets link reports
+     * (VWIFI_HELLO_FLAG_LINKS, abi/vwifi_link.h). */
+    bool        wants_links;
 };
 
 static struct peer peers[MAX_PEERS];
@@ -857,6 +645,7 @@ static int add_peer(int fd, int is_bridge, const char *label)
     peers[idx].channel_flags = 0;
     peers[idx].center_freq1 = 0;
     peers[idx].center_freq2 = 0;
+    peers[idx].wants_links = false;
     snprintf(peers[idx].label, sizeof(peers[idx].label), "%s", label);
     peer_node[idx] = -1;
     fprintf(stderr, "hub: peer %d connected: %s (fd=%d, %s)\n",
@@ -991,6 +780,8 @@ static void learn_peer_mac(int pidx, const uint8_t *payload,
 }
 
 /* Hello message handling */
+static void send_link_report(int pidx);
+
 static void process_hello(int pidx, const uint8_t *payload, uint32_t len)
 {
     if (len < 5) return;
@@ -1006,10 +797,13 @@ static void process_hello(int pidx, const uint8_t *payload, uint32_t len)
     if (len > after_id)
         flags = payload[after_id];
     bool physical = (flags & VWIFI_HELLO_FLAG_PHYSICAL) != 0;
+    bool links = (flags & VWIFI_HELLO_FLAG_LINKS) != 0;
 
-    fprintf(stderr, "hub: peer %d: hello node_id='%s'%s\n", pidx, nid,
-            physical ? " (physical radio)" : "");
+    fprintf(stderr, "hub: peer %d: hello node_id='%s'%s%s\n", pidx, nid,
+            physical ? " (physical radio)" : "",
+            links ? " (models retries)" : "");
     bind_peer_to_node(pidx, nid);
+    peers[pidx].wants_links = links;
 
     /* Record whether this node is a real radio so its links bypass the
      * simulated physics. Set explicitly (not just when true) so a node_id
@@ -1017,6 +811,8 @@ static void process_hello(int pidx, const uint8_t *payload, uint32_t len)
     int ni = peer_node[pidx];
     if (ni >= 0)
         nodes[ni].physical = physical;
+    if (links)
+        send_link_report(pidx);
 }
 
 /* -------------------------------------------------------------------
@@ -1060,6 +856,64 @@ static int peer_send_frame(int idx, const uint8_t *buf, uint32_t len)
         return -1;
     }
     return 1;
+}
+
+/* -------------------------------------------------------------------
+ *  Link reports (abi/vwifi_link.h): what a peer that models its own
+ *  retries needs to draw them - the loss parameters of its links to every
+ *  other modelled node, one entry per address of that node. Empty when
+ *  the model is off or the peer (or the other node) is a real radio, so
+ *  the peer then treats every frame as delivered, as before.
+ * ------------------------------------------------------------------- */
+static uint64_t links_reports_sent = 0;
+
+static void send_link_report(int pidx)
+{
+    uint8_t buf[4 + VWIFI_LINKS_MSG_MAX];
+    struct vwifi_link_entry *ent =
+        (struct vwifi_link_entry *)(buf + 4 + VWIFI_LINKS_HDR_LEN);
+    uint32_t magic = VWIFI_LINKS_MAGIC, net_len;
+    uint16_t count = 0;
+    int tx_ni = peer_node[pidx];
+
+    if (model.type != MODEL_NONE && tx_ni >= 0 && !nodes[tx_ni].physical) {
+        for (int ni = 0; ni < MAX_NODES && count < VWIFI_LINKS_MAX; ni++) {
+            if (ni == tx_ni || !nodes[ni].active || nodes[ni].physical ||
+                nodes[ni].num_macs == 0)
+                continue;
+            uint8_t kind = VWIFI_LINK_NONE;
+            long v = 0;
+            double fixed = get_fixed_loss(tx_ni, ni);
+            if (!isnan(fixed)) {
+                kind = VWIFI_LINK_FIXED;
+                v = lround(fixed * 10000.0);
+                if (v < 0) v = 0;
+                if (v > 10000) v = 10000;
+            } else {
+                double snr = get_link_snr(tx_ni, ni);
+                if (isnan(snr))
+                    continue;
+                kind = VWIFI_LINK_SNR;
+                v = lround(snr * 4.0);
+                if (v < INT16_MIN) v = INT16_MIN;
+                if (v > INT16_MAX) v = INT16_MAX;
+            }
+            for (int m = 0; m < nodes[ni].num_macs && count < VWIFI_LINKS_MAX; m++) {
+                if (nodes[ni].macs[m].probe_only)
+                    continue;
+                struct vwifi_link_entry e = { .kind = kind, .value = (int16_t)v };
+                memcpy(e.mac, nodes[ni].macs[m].addr, 6);
+                memcpy(&ent[count++], &e, sizeof(e));
+            }
+        }
+    }
+    net_len = htonl((uint32_t)(VWIFI_LINKS_HDR_LEN +
+                               count * sizeof(struct vwifi_link_entry)));
+    memcpy(buf, &net_len, 4);
+    memcpy(buf + 4, &magic, 4);
+    memcpy(buf + 8, &count, 2);
+    if (peer_send_frame(pidx, buf, 4 + ntohl(net_len)) == 1)
+        links_reports_sent++;
 }
 
 /* -------------------------------------------------------------------
@@ -1498,6 +1352,20 @@ static void forward_message(int sender_idx, const uint8_t *msg,
         tmp[4 + TTL_BYTE_OFFSET] = DEFAULT_TTL;
     }
 
+    /* A frame whose sender drew its own attempts (abi/vwifi_link.h) has
+     * already reached its receiver: no second loss draw for that node. */
+    int delivered_ni = -1;
+    if (payload_len >= VWIFI_HDR_SIZE + 10) {
+        uint32_t fflags;
+        memcpy(&fflags, tmp + 4 + HDR_OFF_FLAGS, 4);
+        const uint8_t *ra = tmp + 4 + VWIFI_HDR_SIZE + 4;
+        if ((fflags & VWIFI_FRAME_F_DELIVERED) && !(ra[0] & 1)) {
+            struct node_phys *rn = find_node_by_mac(ra);
+            if (rn)
+                delivered_ni = (int)(rn - nodes);
+        }
+    }
+
     /* --- Forward to each peer with physics filtering --- */
     for (i = 0; i < num_peers; i++) {
         if (i == sender_idx)
@@ -1550,8 +1418,9 @@ static void forward_message(int sender_idx, const uint8_t *msg,
             !nodes[sender_ni].physical && !nodes[rx_ni].physical)
         {
             double fixed = get_fixed_loss(sender_ni, rx_ni);
+            bool drawn = (rx_ni != delivered_ni);
             if (!isnan(fixed)) {
-                if (rand_uniform() < fixed) {
+                if (drawn && rand_uniform() < fixed) {
                     nodes[rx_ni].rx_dropped++;
                     total_frames_dropped++;
                     continue;
@@ -1560,7 +1429,7 @@ static void forward_message(int sender_idx, const uint8_t *msg,
                 double snr = get_link_snr(sender_ni, rx_ni);
                 if (!isnan(snr)) {
                     double fer = get_frame_error_prob(rate_code, snr);
-                    if (rand_uniform() < fer) {
+                    if (drawn && rand_uniform() < fer) {
                         nodes[rx_ni].rx_dropped++;
                         total_frames_dropped++;
                         continue;
@@ -2228,10 +2097,11 @@ static int ctl_process_command(int fd, char *line)
     if (strncasecmp(cmd, "STATS", 5) == 0) {
         ctl_respond(fd, "OK fwd=%" PRIu64 " drop=%" PRIu64
                     " tx_drop=%" PRIu64
-                    " peers=%d nodes=%d links=%d\n",
+                    " peers=%d nodes=%d links=%d link_reports=%" PRIu64 "\n",
                     total_frames_forwarded, total_frames_dropped,
                     total_frames_tx_dropped,
-                    num_peers, num_nodes, num_link_overrides);
+                    num_peers, num_nodes, num_link_overrides,
+                    links_reports_sent);
         return 0;
     }
 
@@ -2933,6 +2803,19 @@ int main(int argc, char **argv)
         /* Reconnect dropped upstreams */
         if (num_upstreams > 0)
             try_reconnect_upstreams();
+
+        /* Link reports to the peers that model their own retries: every
+         * second, so model, position and SNR changes reach them. */
+        {
+            static uint64_t last_links_us;
+            uint64_t now = mono_us();
+            if (now - last_links_us >= 1000000) {
+                last_links_us = now;
+                for (i = 0; i < num_peers; i++)
+                    if (peers[i].wants_links && peers[i].fd >= 0)
+                        send_link_report(i);
+            }
+        }
 
         /* Accept Unix data clients */
         if (pfds[0].revents & POLLIN) {

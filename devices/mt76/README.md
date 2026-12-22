@@ -9,8 +9,17 @@ hub, as with `vwifi-ath9k`.
 ```
 -chardev socket,id=wm,path=/run/vwifi/<medium>.sock
 -device qemu-xhci,id=xhci
--device vwifi-mt76,id=wifi0,bus=xhci.0,chardev=wm,node_id=<name>[,macaddr=00:0c:43:..][,trace=on]
+-device vwifi-mt76,id=wifi0,bus=xhci.0,chardev=wm,node_id=<name>[,macaddr=00:0c:43:..][,trace=on][,retries=off]
 ```
+
+`retries` (default on): the device asks the hub for link reports and draws
+each unicast frame's attempts the way the MAC makes them. It starts at the
+TXWI rate, falls back one rate step per retry and stops at the retry limit
+the driver set in `TX_RTY_CFG`. The status FIFO then reports the final rate,
+the retry count and success or failure, and a failed frame isn't sent.
+A-MPDU subframes go the same way. The QOM properties `stat-tx-modelled`,
+`stat-tx-retries` and `stat-tx-failed` count them. See "Retries" in
+[`medium/README.md`](../../medium/README.md#retries).
 
 Under libvirt, give the `-device` as JSON in `<qemu:commandline>`, like `usb-vbt`. Nyxus does
 this when the radio model is `vwifi-mt76`. The VM needs a USB controller.
@@ -27,7 +36,7 @@ them.
 | 2. Data path to the hub: scan, open join, DHCP, ping, HTTP; monitor mode and injection | done |
 | 3a. Hardware CCMP: WCID and shared-key tables, PN from WCID_IV or TXWI | done (WPA2-PSK tested) |
 | 3b. AP mode: beacons from 0xc000 at TBTT, group frames through the beacon engine | done (hostapd WPA2, Windows client) |
-| 3c. A-MPDU / block ack | done: Block Ack sessions form (ADDBA/BAR from mac80211 and the Windows driver); aggregates are gathered like the MAC does and marked on the medium; the recipient answers with BlockAck frames; RX reports A-MPDU subframes; rate control reaches MCS 15. Retries are not modelled: every frame counts as acked on the first try |
+| 3c. A-MPDU / block ack | done: Block Ack sessions form (ADDBA/BAR from mac80211 and the Windows driver); aggregates are gathered like the MAC does and marked on the medium; the recipient answers with BlockAck frames; RX reports A-MPDU subframes; rate control reaches MCS 15. Retries are modelled against the hub's link reports (`retries`, above) |
 | 4. Windows vendor driver | done: binds, scans, open and WPA2 joins, DHCP, ping, HTTP |
 | 5. Nyxus NIC model option | done: Nyxus f357ead offers `vwifi-mt76` as a Wi-Fi model (JSON on usb.0, chardev to the medium) |
 

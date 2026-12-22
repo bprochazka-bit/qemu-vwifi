@@ -10,7 +10,7 @@ Q="${1:?usage: $0 /path/to/qemu}"
 T="$Q/hw/net/vwifi-mt76"
 mkdir -p "$T"
 cp -v "$HERE"/src/vwifi_mt76_usb.c "$HERE"/src/vwifi_mt76_seed.h "$HERE"/src/meson.build "$HERE"/src/Kconfig "$T/"
-cp -v "$ABI/vwifi.h" "$ABI/vwifi_ba.h" "$T/"
+cp -v "$ABI/vwifi.h" "$ABI/vwifi_ba.h" "$ABI/vwifi_link.h" "$T/"
 cp -v "$HERE/../ath9k/src/vwifi_ath9k_crypto.h" "$T/"   # shared AES-CCM
 grep -q "subdir('vwifi-mt76')" "$Q/hw/net/meson.build" || \
     printf "\n# Emulated MT7612U USB Wi-Fi adapter (vwifi-mt76)\nsubdir('vwifi-mt76')\n" >> "$Q/hw/net/meson.build"

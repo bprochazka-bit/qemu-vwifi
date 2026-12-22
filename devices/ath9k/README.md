@@ -249,6 +249,23 @@ standalone beacon-only mode with an auto-generated MAC address.
   `macaddr` when you need stable, non-colliding addresses across
   several VMs sharing a medium.
 
+### `retries`
+
+```bash
+-device vwifi-ath9k,chardev=medium,node_id=ap1,retries=off
+```
+
+- On by default: the device asks the hub for link reports and draws each
+  unicast frame's attempts itself. A plain frame uses the descriptor's
+  rate series and tries (`AR_XmitDataTries0..3`). An A-MPDU subframe gets
+  one attempt, and ath9k retries the ones the BlockAck leaves out. The TX
+  status carries `AR_FrmXmitOK` or `AR_ExcessiveRetries`, `AR_DataFailCnt`
+  and `AR_FinalTxIdx` as the hardware's would. See "Retries" in
+  [`medium/README.md`](../../medium/README.md#retries).
+- `off`: every frame is ACKed on the first try (the earlier behaviour);
+  the hub's model still drops frames, but nothing retries them.
+- The exit log line counts `modelled`, `retries` and `failed`.
+
 ### Full multi-VM example
 
 Two VMs sharing one medium hub, each with a stable id and MAC:

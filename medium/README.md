@@ -184,6 +184,29 @@ LOAD_CONFIG <path>                               # replay commands from a file
 QUIT                                             # close this connection
 ```
 
+### Retries
+
+The propagation model (`SET_MODEL`, `SET_SNR`, `SET_LOSS`) drops frames,
+but on its own nobody retries them. A radio that models retries asks for
+**link reports** in its hello (`VWIFI_HELLO_FLAG_LINKS`). `vwifi-ath9k`
+and `vwifi-mt76` do, unless started with `retries=off`. Each second the
+hub sends such a radio the loss parameters of its links to every other
+simulated node: a fixed loss, or an SNR.
+
+For a unicast frame that wants an ACK, the radio then draws the attempts
+itself, the way the hardware makes them (rate series and retry limits,
+falling back in rate). It reports the outcome to its driver, so rate
+control and `iw station dump`'s `tx retries`/`tx failed` behave as on
+real hardware. It sends the frame once, only if an attempt got through,
+with the Retry bit set if that wasn't the first, and flagged
+`VWIFI_FRAME_F_DELIVERED`. The hub skips its own loss draw for that
+frame's receiver; other nodes overhearing it still get one.
+
+With the model `none` the reports are empty and nothing changes. Physical
+radios (the bridge) are never in a report. The format is in
+[`abi/vwifi_link.h`](../abi/vwifi_link.h). `STATS` counts the reports sent
+(`link_reports=`).
+
 ### Node mode and channel
 
 `LIST_PEERS` reports each node's inferred interface **mode** and its

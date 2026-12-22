@@ -41,6 +41,7 @@
 #include "vwifi_ath9k_tkip.h"
 #include "vwifi.h"
 #include "vwifi_ba.h"
+#include "vwifi_link.h"
 
 /* -------------------------------------------------------------------
  *  Compile-time knobs
@@ -210,6 +211,14 @@ struct VwifiAth9kState {
     uint32_t tx_hdr_flags;          /* flags for the frame being sent */
     uint16_t tx_ampdu_ref;          /* reference of the aggregate being sent */
     struct vwifi_ba_rx ba_rx;       /* Block Ack recipient (BlockAck responses) */
+
+    /* Retries (abi/vwifi_link.h): the hub's last link report, and what
+     * the attempts drawn against it came to. */
+    bool     model_retries;         /* property "retries" (default on) */
+    struct vwifi_links links;
+    uint64_t tx_modelled;           /* frames whose attempts were drawn */
+    uint64_t tx_retries;            /* extra attempts among them */
+    uint64_t tx_failed;             /* ... and frames that never got through */
 
 };
 
@@ -459,17 +468,18 @@ static void vwifi_ath9k_drain_rxbuf(VwifiAth9kState *s);
  * Wire format per the vwifi v2 standard (see vwifi.h):
  *   [uint32 net len][uint32 VWIFI_HELLO_MAGIC][node_id\0][flags?]
  *
- * We deliberately omit the trailing optional flags byte, so the hub
- * reads flags = 0 -- i.e. NOT VWIFI_HELLO_FLAG_PHYSICAL. This is a
+ * The flags byte never carries VWIFI_HELLO_FLAG_PHYSICAL: this is a
  * simulated station, not a real radio, so it must stay subject to the
  * hub's propagation model (synthetic FER drops and RSSI rewrite); only
- * the physical bridge sets that flag to be exempted.
+ * the physical bridge sets that flag to be exempted. It carries
+ * VWIFI_HELLO_FLAG_LINKS unless retries=off: the device then draws its own
+ * attempts against the hub's link reports (abi/vwifi_link.h).
  */
 static void vwifi_ath9k_send_hello(VwifiAth9kState *s)
 {
     size_t   id_len;
     uint32_t payload_len, net_len, hello_magic = HELLO_MAGIC;
-    uint8_t  hello_buf[4 + 4 + 32];
+    uint8_t  hello_buf[4 + 4 + 32 + 1];
 
     if (!s->node_id || s->node_id[0] == '\0')
         return;
@@ -478,12 +488,14 @@ static void vwifi_ath9k_send_hello(VwifiAth9kState *s)
     if (id_len > sizeof(hello_buf) - 8)
         id_len = sizeof(hello_buf) - 8;
 
-    payload_len = 4 + (uint32_t)id_len;
+    payload_len = 4 + (uint32_t)id_len + 1;
     net_len     = htonl(payload_len);
     memcpy(hello_buf, &net_len, 4);
     memcpy(hello_buf + 4, &hello_magic, 4);
     memcpy(hello_buf + 8, s->node_id, id_len);
     hello_buf[8 + id_len - 1] = '\0';
+    hello_buf[8 + id_len] = s->model_retries ? VWIFI_HELLO_FLAG_LINKS : 0;
+    s->links.n = 0;             /* a new hub sends its own report */
 
     qemu_chr_fe_write_all(&s->chr, hello_buf, 4 + payload_len);
 }
@@ -866,8 +878,10 @@ static void vwifi_ath9k_process_tx_queue(VwifiAth9kState *s, int qnum)
      * for every legacy (non-aggregated) frame, so this leaves the legacy
      * TX path unchanged.
      */
-    uint16_t agg_seqnos[VWIFI_ATH9K_MAX_AGGR];
+    uint16_t agg_seqnos[VWIFI_ATH9K_MAX_AGGR];   /* delivered subframes */
     int      agg_n = 0;
+    int      agg_seen = 0;                       /* all subframes */
+    uint8_t  agg_rate = 0;                       /* its series-0 rate */
     /*
      * The last descriptor this walk touched. Real QCU hardware keeps its
      * pointer on it after the queue drains, and on the next TXE re-reads
@@ -891,6 +905,11 @@ static void vwifi_ath9k_process_tx_queue(VwifiAth9kState *s, int qnum)
 
     while (desc_addr != 0 && count < ATH9K_VIRT_MAX_DESC_WALK) {
         uint32_t ds_txstatus9;
+        /* This frame's attempts (see "Retries" below): by default one,
+         * and it got through. */
+        bool     tx_delivered = true;
+        unsigned tx_attempts = 1, tx_final_idx = 0, tx_final_fails = 0;
+        bool     tx_modelled = false;
 
         if (pci_dma_read(&s->parent_obj, desc_addr + DESC_OFF_LINK,
                          &ds_link, 4) != 0) {
@@ -984,9 +1003,18 @@ static void vwifi_ath9k_process_tx_queue(VwifiAth9kState *s, int qnum)
                              desc_addr + DESC_OFF_TX_CTL3,
                              &ds_ctl3, 4) == 0) {
                 tx_rate = le32_to_cpu(ds_ctl3) & 0xFF;
-                if (tx_rate == 0) {
-                    tx_rate = VWIFI_DEFAULT_RATE;
+            }
+            /* ath9k fills the rate series only in an aggregate's first
+             * subframe descriptor; the rest go at the same rate. */
+            if (ds_ctl1 & AR_IsAggr) {
+                if (tx_rate) {
+                    agg_rate = tx_rate;
+                } else {
+                    tx_rate = agg_rate;
                 }
+            }
+            if (tx_rate == 0) {
+                tx_rate = VWIFI_DEFAULT_RATE;
             }
 
             /* Read TX encryption type from descriptor ctl6 (AR_EncrType).
@@ -1060,9 +1088,76 @@ static void vwifi_ath9k_process_tx_queue(VwifiAth9kState *s, int qnum)
                  * unpadded-prefix) header, so reading it here — before the
                  * crypto/padding transforms below — is safe.
                  */
-                if ((ds_ctl1 & AR_IsAggr) && agg_n < VWIFI_ATH9K_MAX_AGGR) {
-                    agg_seqnos[agg_n++] =
-                        vwifi_ath9k_frame_seqno(frame_buf, gathered);
+                /*
+                 * Retries (abi/vwifi_link.h). A unicast frame that wants
+                 * an ACK, to an address the hub's link report covers: draw
+                 * its attempts the way the hardware makes them - each rate
+                 * series in turn, AR_XmitDataTries times - and send it only
+                 * if one got through. An aggregate's subframe gets one
+                 * attempt at series 0: the BlockAck reports the ones that
+                 * failed and ath9k retries those in a later aggregate.
+                 */
+                const struct vwifi_link_entry *lk = NULL;
+                if (s->model_retries && gathered >= 10 &&
+                    !(ds_ctl1 & AR_NoAck) && !(frame_buf[4] & 1)) {
+                    lk = vwifi_links_find(&s->links, frame_buf + 4);
+                }
+                if (lk) {
+                    uint32_t ds_ctl2 = 0;
+                    pci_dma_read(&s->parent_obj, desc_addr + DESC_OFF_TX_CTL2,
+                                 &ds_ctl2, 4);
+                    ds_ctl2 = le32_to_cpu(ds_ctl2);
+                    tx_modelled = true;
+                    tx_delivered = false;
+                    tx_attempts = 0;
+                    tx_final_idx = 0;
+                    tx_final_fails = 0;
+                    for (int ser = 0; ser < 4 && !tx_delivered; ser++) {
+                        unsigned tries = (ds_ctl2 >> (16 + 4 * ser)) & 0xF;
+                        uint8_t r = (le32_to_cpu(ds_ctl3) >> (8 * ser)) & 0xFF;
+                        if (ds_ctl1 & AR_IsAggr) {
+                            tries = ser == 0;
+                            r = tx_rate;
+                        } else if (ser == 0 && (tries == 0 || r == 0)) {
+                            tries = 1;              /* malformed: one try */
+                            r = tx_rate;
+                        }
+                        if (tries == 0 || r == 0) {
+                            break;
+                        }
+                        tx_final_idx = ser;
+                        for (unsigned t = 0; t < tries; t++) {
+                            tx_attempts++;
+                            if (g_random_double() >= vwifi_link_fail(lk, r)) {
+                                tx_delivered = true;
+                                tx_final_fails = t;
+                                tx_rate = r;
+                                break;
+                            }
+                            tx_final_fails = t + 1;
+                        }
+                    }
+                    s->tx_modelled++;
+                    if (tx_attempts > 1) {
+                        s->tx_retries += tx_attempts - 1;
+                    }
+                    if (!tx_delivered) {
+                        /* An aggregate's subframe isn't lost: ath9k sends
+                         * it again (one more attempt). */
+                        if (ds_ctl1 & AR_IsAggr) {
+                            s->tx_retries++;
+                        } else {
+                            s->tx_failed++;
+                        }
+                    }
+                }
+
+                if (ds_ctl1 & AR_IsAggr) {
+                    agg_seen++;
+                    if (tx_delivered && agg_n < VWIFI_ATH9K_MAX_AGGR) {
+                        agg_seqnos[agg_n++] =
+                            vwifi_ath9k_frame_seqno(frame_buf, gathered);
+                    }
                 }
 
                 /*
@@ -1187,12 +1282,12 @@ static void vwifi_ath9k_process_tx_queue(VwifiAth9kState *s, int qnum)
                 if (ota_len > 0 && ota_len < send_len) {
                     send_len = ota_len;
                 }
-                if (send_len > 0) {
+                if (send_len > 0 && tx_delivered) {
                     /* A-MPDU subframe: mark it on the medium, so the
                      * recipient sees the aggregate and answers its end
                      * with a BlockAck (abi/vwifi.h). */
                     if (ds_ctl1 & AR_IsAggr) {
-                        if (agg_n == 1) {
+                        if (agg_n == 1) {     /* first one sent */
                             s->tx_ampdu_ref++;
                         }
                         s->tx_hdr_flags = VWIFI_FRAME_F_AMPDU |
@@ -1200,6 +1295,15 @@ static void vwifi_ath9k_process_tx_queue(VwifiAth9kState *s, int qnum)
                              VWIFI_FRAME_F_AMPDU_REF_SHIFT) |
                             ((ds_ctl1 & AR_MoreAggr) ? 0
                                                      : VWIFI_FRAME_F_AMPDU_LAST);
+                    }
+                    if (tx_modelled) {
+                        /* The attempt that got through (retries above):
+                         * the hub doesn't draw it again. The Retry bit is
+                         * outside CCMP's AAD, so setting it now is fine. */
+                        s->tx_hdr_flags |= VWIFI_FRAME_F_DELIVERED;
+                        if (tx_attempts > 1 && send_len >= 2) {
+                            frame_buf[1] |= 0x08;
+                        }
                     }
                     vwifi_ath9k_send_rate(s, frame_buf, send_len, tx_rate);
                     s->tx_hdr_flags = 0;
@@ -1262,8 +1366,9 @@ static void vwifi_ath9k_process_tx_queue(VwifiAth9kState *s, int qnum)
              * words are never consulted, so they keep the plain
              * AR_TxDone/AR_FrmXmitOK written above/below.
              */
-            if ((ds_ctl1 & AR_IsAggr) && !(ds_ctl1 & AR_MoreAggr) &&
-                agg_n > 0) {
+            bool agg_end = (ds_ctl1 & AR_IsAggr) && !(ds_ctl1 & AR_MoreAggr);
+            bool agg_lost = agg_end && agg_seen > 0 && agg_n == 0;
+            if (agg_end && agg_n > 0) {
                 uint16_t seq_st;
                 uint32_t ba_low, ba_high;
 
@@ -1282,19 +1387,39 @@ static void vwifi_ath9k_process_tx_queue(VwifiAth9kState *s, int qnum)
                               desc_addr + DESC_OFF_TX_STATUS4,
                               &txs4, 4);
 
-                vwifi_ath9k_trace("TX A-MPDU complete: %d subframes, "
-                            "seq_st=%u ba=%08x%08x", agg_n, seq_st,
+                vwifi_ath9k_trace("TX A-MPDU complete: %d of %d subframes, "
+                            "seq_st=%u ba=%08x%08x", agg_n, agg_seen, seq_st,
                             ba_high, ba_low);
+            }
+            if (agg_end) {
                 agg_n = 0;  /* aggregate finished; ready for the next one */
+                agg_seen = 0;
             }
 
             uint32_t txs0 = cpu_to_le32(s0);
 
-            /* status1: frame status + rate info
-             *   AR_FrmXmitOK (bit 0) = 1 (ACK received)
-             *   AR_DataFailCnt[11:8] = 0 (no retries)
-             *   AR_FinalTxIdx[22:21] = 0 (used rate series 0) */
-            uint32_t txs1 = cpu_to_le32(AR_FrmXmitOK);
+            /* status1: frame status
+             *   AR_FrmXmitOK (bit 0): ACKed. Without retry modelling,
+             *   always, on the first try at series 0.
+             *   AR_DataFailCnt[11:8]: failed tries at the final series.
+             *   AR_ExcessiveRetries: every try failed.
+             * status9: AR_FinalTxIdx[22:21], the series it ended on.
+             * An aggregate's outcome is its BlockAck (above); if not one
+             * subframe got through there is none, and the aggregate is
+             * reported failed - "ok" without a BlockAck makes ath9k
+             * reset the station. */
+            uint32_t st1;
+            if (agg_lost || (!tx_delivered && !(ds_ctl1 & AR_IsAggr))) {
+                st1 = AR_ExcessiveRetries;
+            } else {
+                st1 = AR_FrmXmitOK;
+            }
+            if (!(ds_ctl1 & AR_IsAggr)) {
+                st1 |= ((uint32_t)MIN(tx_final_fails, 15u) << AR_DataFailCnt_S) &
+                       AR_DataFailCnt;
+                s9 |= ((uint32_t)tx_final_idx << AR_FinalTxIdx_S) & AR_FinalTxIdx;
+            }
+            uint32_t txs1 = cpu_to_le32(st1);
 
             /* status5: combined TX RSSI for rate control
              *   AR_TxRSSIAnt10[7:0] = chain 1 RSSI (same for single-chain)
@@ -2023,6 +2148,20 @@ static bool vwifi_ath9k_process_msg(VwifiAth9kState *s,
     struct vwifi_frame_hdr hdr;
     const uint8_t *frame;
     uint32_t hdr_size;
+
+    /* A link report from the hub (abi/vwifi_link.h): shorter than any
+     * frame header, so it is recognised first. */
+    if (msg_len >= 4) {
+        uint32_t magic;
+        memcpy(&magic, msg, 4);
+        if (magic == VWIFI_LINKS_MAGIC) {
+            if (vwifi_links_parse(&s->links, msg, msg_len) < 0) {
+                vwifi_ath9k_warn("MEDIUM RX: malformed link report (%u bytes)",
+                                 msg_len);
+            }
+            return false;
+        }
+    }
 
     /* Accept v1 (28 bytes) or v2 (40 bytes) headers */
     if (msg_len < VWIFI_HDR_SIZE_MIN) {
@@ -2971,10 +3110,12 @@ static void vwifi_ath9k_exit(PCIDevice *pci_dev)
                   "vwifi-ath9k: device destroyed – "
                   "reads: %" PRIu64 " writes: %" PRIu64 " "
                   "TX: %" PRIu64 " RX: %" PRIu64 " "
-                  "medium-TX: %" PRIu64 " medium-RX: %" PRIu64 "\n",
+                  "medium-TX: %" PRIu64 " medium-RX: %" PRIu64 " "
+                  "modelled: %" PRIu64 " retries: %" PRIu64 " failed: %" PRIu64 "\n",
                   s->read_count, s->write_count,
                   s->tx_frames_processed, s->rx_frames_injected,
-                  s->tx_frames_to_medium, s->rx_frames_from_medium);
+                  s->tx_frames_to_medium, s->rx_frames_from_medium,
+                  s->tx_modelled, s->tx_retries, s->tx_failed);
 }
 
 /* -------------------------------------------------------------------
@@ -3026,6 +3167,9 @@ static const Property vwifi_ath9k_properties[] = {
     DEFINE_PROP_CHR("chardev", VwifiAth9kState, chr),
     DEFINE_PROP_STRING("macaddr", VwifiAth9kState, macaddr),
     DEFINE_PROP_STRING("node_id", VwifiAth9kState, node_id),
+    /* Draw retries against the hub's link reports (abi/vwifi_link.h);
+     * off = every frame is ACKed on the first try, as before. */
+    DEFINE_PROP_BOOL("retries", VwifiAth9kState, model_retries, true),
 };
 
 static void vwifi_ath9k_class_init(ObjectClass *klass, const void *data)

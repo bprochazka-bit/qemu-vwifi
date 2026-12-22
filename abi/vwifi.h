@@ -118,6 +118,10 @@ typedef __s8 int8_t;
  * filtering still applies (a real radio only hears its own channel). */
 #define VWIFI_HELLO_MAGIC          0x52495756  /* "VWIR" */
 #define VWIFI_HELLO_FLAG_PHYSICAL  0x01
+/* VWIFI_HELLO_FLAG_LINKS: the peer models its own retries and wants the
+ * hub's link reports (abi/vwifi_link.h). Only peers that set it get them:
+ * a peer that predates them would take one for a bad frame. */
+#define VWIFI_HELLO_FLAG_LINKS     0x02
 
 /* ================================================================
  *  Frame header – prepended to every 802.11 frame on the wire
@@ -190,6 +194,11 @@ struct vwifi_frame_hdr {
  */
 #define VWIFI_FRAME_F_AMPDU         0x00000001u /* A-MPDU subframe */
 #define VWIFI_FRAME_F_AMPDU_LAST    0x00000002u /* ... and the aggregate's last */
+/* VWIFI_FRAME_F_DELIVERED: the sender already decided this unicast frame
+ * reaches its receiver (addr1) - it drew its attempts against the hub's
+ * link report and this is the one that got through (abi/vwifi_link.h).
+ * The hub skips its loss draw for the node owning addr1. */
+#define VWIFI_FRAME_F_DELIVERED     0x00000004u
 #define VWIFI_FRAME_F_AMPDU_REF_SHIFT 8
 #define VWIFI_FRAME_F_AMPDU_REF_MASK  0x00ffff00u /* aggregate reference (16 bits) */
 #define VWIFI_FRAME_F_MASK          0x00ffffffu /* TTL excluded */
