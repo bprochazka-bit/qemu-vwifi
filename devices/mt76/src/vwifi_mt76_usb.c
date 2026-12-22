@@ -106,6 +106,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(VwifiMt76State, VWIFI_MT76)
 #define REG_BEACON_BASE         0xc000
 #define BCN_SLOTS               8
 #define TXWI_FLAGS_TS           BIT(3)
+#define TXWI_FLAGS_AMPDU        BIT(4)      /* sent within an A-MPDU (BA session) */
 #define TXWI_ACK_NSEQ           BIT(1)
 #define REG_CH_IDLE             0x1130
 #define REG_CH_BUSY             0x1134
@@ -243,6 +244,7 @@ struct VwifiMt76State {
     uint64_t  tx_frames, rx_frames, rx_filtered, cmds;
     uint64_t  tx_encrypted, rx_decrypted, rx_mic_fail;
     uint64_t  tx_unsent;                /* frames handed to us but not sent */
+    uint64_t  tx_ampdu;                 /* frames sent as A-MPDU subframes */
     uint64_t  txs_lost;                 /* rate-only TX statuses dropped */
     uint64_t  txs_held_lost;            /* held-skb TX statuses dropped (ring full) */
 };
@@ -1090,12 +1092,24 @@ static void handle_tx_out(VwifiMt76State *s, const uint8_t *d, size_t n)
         s->tx_unsent++;
     }
 
-    /* Status: delivered on the first try. */
+    /* Status: delivered on the first try. A frame the driver queued
+     * for an A-MPDU (TXWI AMPDU flag, set while a Block Ack session is
+     * up) gets the FIFO's aggregate bit, as on the chip: the medium is
+     * frame-level, so the subframes go out one by one and the Block Ack
+     * the recipient would return is implied (every subframe acked).
+     * Without the bit mt76x02 reports these as non-A-MPDU statuses for
+     * A-MPDU frames, which minstrel_ht discards, so rate control never
+     * sees its probes and stays at low MCS. */
     if (pktid) {
         bool acked = (ack_ctl & 1) != 0;
+        bool aggr = (lduw_le_p(txwi) & TXWI_FLAGS_AMPDU) != 0;
         uint32_t stat = 1u /* valid */ | BIT(5) /* success */ |
+                        (aggr ? BIT(6) : 0) |
                         (acked ? BIT(7) : 0) | ((uint32_t)wcid << 8) |
                         ((uint32_t)rate << 16);
+        if (aggr) {
+            s->tx_ampdu++;
+        }
         txs_push(s, stat, (uint32_t)pktid << 8);
     }
 }
@@ -1470,6 +1484,7 @@ static void mt76_realize(USBDevice *dev, Error **errp)
     object_property_add_uint64_ptr(OBJECT(s), "stat-rx-decrypted", &s->rx_decrypted, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-rx-mic-fail", &s->rx_mic_fail, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-tx-unsent", &s->tx_unsent, OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(OBJECT(s), "stat-tx-ampdu", &s->tx_ampdu, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-txs-lost", &s->txs_lost, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-txs-held-lost", &s->txs_held_lost, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-rx-dropped", &s->rxq.dropped, OBJ_PROP_FLAG_READ);

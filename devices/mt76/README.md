@@ -27,7 +27,7 @@ them.
 | 2. Data path to the hub: scan, open join, DHCP, ping, HTTP; monitor mode and injection | done |
 | 3a. Hardware CCMP: WCID and shared-key tables, PN from WCID_IV or TXWI | done (WPA2-PSK tested) |
 | 3b. AP mode: beacons from 0xc000 at TBTT, group frames through the beacon engine | done (hostapd WPA2, Windows client) |
-| 3c. A-MPDU / block ack, TX status retries | not modelled: each MPDU goes to the medium on its own (BA sessions are software and work), and every frame counts as ACKed on the first try |
+| 3c. A-MPDU / block ack | done: Block Ack sessions form (ADDBA/BAR from mac80211 and the Windows driver), A-MPDU subframes get aggregate TX statuses, rate control reaches MCS 15. Retries are not modelled: every frame counts as acked on the first try |
 | 4. Windows vendor driver | done: binds, scans, open and WPA2 joins, DHCP, ping, HTTP |
 | 5. Nyxus NIC model option | done: Nyxus f357ead offers `vwifi-mt76` as a Wi-Fi model (JSON on usb.0, chardev to the medium) |
 
@@ -118,8 +118,25 @@ full 30-minute run.
     driver discards as "no ack", and the held skb would never be released.
     mt76x2u's status timeout does not rescue such skbs.
   - The Windows driver doesn't read the FIFO.
+- **A-MPDU**:
+  - Block Ack sessions are negotiated by the drivers over the medium (ADDBA request and
+    response, then a BAR), with no device involvement. Both Linux and the Windows driver set
+    them up right after association.
+  - While a session is up, the driver marks each frame for aggregation (TXWI flag bit 4).
+  - The medium is frame-level, so the device sends the subframes one by one. Their statuses
+    carry the FIFO's aggregate bit (bit 6) with every subframe acked: the Block Ack the
+    recipient would return is implied. vwifi-ath9k treats aggregates the same way.
+  - The aggregate bit matters. mt76x02 marks an A-MPDU frame's status as an A-MPDU status
+    only when the bit is set, and minstrel_ht discards anything else for aggregated frames,
+    rate probes included. Without the bit, rate control stalled at MCS 8-10 (about 85
+    Mbit/s). With it, rates reach MCS 15 (HT20, 2 streams) and throughput reaches 120-140
+    Mbit/s.
+  - On receive, subframes arrive as ordinary frames and mt76's reorder buffer handles them.
+  - RXINFO's A-MPDU bit is not set: the medium header has no aggregate marker, so monitor
+    captures show no A-MPDU radiotap field. Nor are BlockAck frames put on the medium.
 - **Counters** can be read with `qom-get` (`stat-*` properties; `test/stats.py`).
   - `tx-unsent` counts frames the driver handed over but the device did not send.
+  - `tx-ampdu` counts frames sent as A-MPDU subframes.
   - `txs-lost` counts dropped rate-only statuses. `txs-held-lost` counts dropped
     held-skb statuses and should stay 0. It counts only once the driver has read the FIFO,
     so a Windows guest's unread statuses don't show up as losses.
