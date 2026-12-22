@@ -203,7 +203,16 @@ OBJECT_DECLARE_SIMPLE_TYPE(VwifiMt76State, VWIFI_MT76)
 #define TXS_LEN     256         /* ring; rate-only statuses use 64 of it */
 #define TXS_RATE_MAX 64
 #define RX_MSG_MAX  (4 + 32 + VWIFI_MAX_FRAME_SIZE + 4 + 4)
-#define MRX_SIZE    (8 * VWIFI_MSG_SLOT_SIZE)
+/* What the hub sent and the guest has not yet had room for. Messages are
+ * taken from it only while the RX queue has more than RXQ_HEADROOM slots
+ * free (kept for MCU answers and statuses), so a burst the guest is slow
+ * to read waits here instead of being dropped; ~130 ms of a full-rate
+ * downlink. Only when it is full does the device stop reading the socket,
+ * and the hub then drops for this peer (its tx_drop). The kernel caps the
+ * socket buffers at net.core.wmem_max (208 KiB by default), so the hub's
+ * own 1 MiB request is not what it gets. */
+#define MRX_SIZE    (4 * 1024 * 1024)
+#define RXQ_HEADROOM 32
 
 typedef struct Mt76Queue {
     uint8_t  *buf[QLEN];
@@ -260,7 +269,8 @@ struct VwifiMt76State {
     /* medium */
     bool      medium_connected;
     uint8_t  *mrx;
-    uint32_t  mrx_used;
+    uint32_t  mrx_used;         /* bytes in mrx: unprocessed from mrx_head */
+    uint32_t  mrx_head;
 
     /* A-MPDU being gathered: frames the driver marked for aggregation
      * (TXWI AMPDU flag) to one receiver, TID and rate, sent together
@@ -289,6 +299,11 @@ struct VwifiMt76State {
     uint64_t  tx_encrypted, rx_decrypted, rx_mic_fail;
     uint64_t  tx_packed;        /* frames after the first in a bulk transfer */
     uint64_t  tx_hw_null;       /* frames sent from the hardware null template */
+    uint64_t  rx_paused;        /* medium reads stopped: backlog full */
+    uint64_t  rx_backlog_max;   /* bytes waiting in mrx, high-water mark */
+    QEMUBH   *resume_bh;        /* resumes the medium once the guest read */
+    bool      draining;
+    bool      rx_paused_now;
     VwifiCcmCache ccm;          /* CCMP keys, schedules expanded once */
     uint64_t  tx_unsent;                /* frames handed to us but not sent */
     uint64_t  tx_ampdu;                 /* frames sent as A-MPDU subframes */
@@ -1637,10 +1652,73 @@ static void medium_process(VwifiMt76State *s, const uint8_t *msg, uint32_t len)
     rx_deliver(s, &h, msg + hs, h.frame_len);
 }
 
+static bool rxq_full(VwifiMt76State *s)
+{
+    return s->rxq.tail - s->rxq.head >= QLEN - RXQ_HEADROOM;
+}
+
 static int chr_can_read(void *opaque)
 {
     VwifiMt76State *s = opaque;
-    return (int)(MRX_SIZE - s->mrx_used);
+    uint32_t room = MRX_SIZE - s->mrx_used;
+
+    if (room < VWIFI_MAX_MSG_SIZE + 4 && s->mrx_head) {
+        memmove(s->mrx, s->mrx + s->mrx_head, s->mrx_used - s->mrx_head);
+        s->mrx_used -= s->mrx_head;
+        s->mrx_head = 0;
+        room = MRX_SIZE - s->mrx_used;
+    }
+    if (room < VWIFI_MAX_MSG_SIZE + 4) {
+        if (!s->rx_paused_now) {
+            s->rx_paused++;                     /* backlog full */
+            s->rx_paused_now = true;
+        }
+        return 0;
+    }
+    s->rx_paused_now = false;
+    return (int)room;
+}
+
+/* Process the whole messages in mrx while the RX queue has room. */
+static void medium_drain(VwifiMt76State *s)
+{
+    /* q_push's usb_wakeup can complete an IN transfer synchronously, and
+     * that can schedule a resume: never re-enter. */
+    if (s->draining) {
+        return;
+    }
+    uint32_t off = s->mrx_head;
+
+    s->draining = true;
+    while (s->mrx_used - off >= 4 && !rxq_full(s)) {
+        uint32_t l = ldl_be_p(s->mrx + off);
+        if (l > VWIFI_MAX_MSG_SIZE) {
+            off = s->mrx_used;                  /* lost sync: drop it all */
+            break;
+        }
+        if (s->mrx_used - off < 4 + l) break;
+        medium_process(s, s->mrx + off + 4, l);
+        off += 4 + l;
+    }
+    if (off == s->mrx_used) {
+        s->mrx_head = s->mrx_used = 0;
+    } else {
+        s->mrx_head = off;
+    }
+    s->rx_backlog_max = MAX(s->rx_backlog_max,
+                            (uint64_t)(s->mrx_used - s->mrx_head));
+    s->draining = false;
+}
+
+static void medium_resume_bh(void *opaque)
+{
+    VwifiMt76State *s = opaque;
+
+    if (!s->medium_connected) {
+        return;
+    }
+    medium_drain(s);
+    qemu_chr_fe_accept_input(&s->chr);
 }
 
 static void chr_read(void *opaque, const uint8_t *buf, int size)
@@ -1650,17 +1728,7 @@ static void chr_read(void *opaque, const uint8_t *buf, int size)
     size = MIN(size, (int)(MRX_SIZE - s->mrx_used));
     memcpy(s->mrx + s->mrx_used, buf, size);
     s->mrx_used += size;
-    while (s->mrx_used >= 4) {
-        uint32_t l = ldl_be_p(s->mrx);
-        if (l > VWIFI_MAX_MSG_SIZE) {
-            s->mrx_used = 0;
-            break;
-        }
-        if (s->mrx_used < 4 + l) break;
-        medium_process(s, s->mrx + 4, l);
-        memmove(s->mrx, s->mrx + 4 + l, s->mrx_used - 4 - l);
-        s->mrx_used -= 4 + l;
-    }
+    medium_drain(s);
     qemu_chr_fe_accept_input(&s->chr);
 }
 
@@ -1671,14 +1739,14 @@ static void chr_event(void *opaque, QEMUChrEvent ev)
     switch (ev) {
     case CHR_EVENT_OPENED:
         s->medium_connected = true;
-        s->mrx_used = 0;
+        s->mrx_used = s->mrx_head = 0;
         medium_hello(s);
         medium_announce(s);
         qemu_log_mask(LOG_GUEST_ERROR, "vwifi-mt76: medium connected\n");
         break;
     case CHR_EVENT_CLOSED:
         s->medium_connected = false;
-        s->mrx_used = 0;
+        s->mrx_used = s->mrx_head = 0;
         qemu_log_mask(LOG_GUEST_ERROR, "vwifi-mt76: medium disconnected\n");
         break;
     default:
@@ -1844,7 +1912,12 @@ static void mt76_handle_data(USBDevice *dev, USBPacket *p)
 
     if (p->pid == USB_TOKEN_IN) {
         switch (p->ep->nr) {
-        case EP_RX:   q_pop(&s->rxq, p);   return;
+        case EP_RX:
+            q_pop(&s->rxq, p);
+            if (s->mrx_used - s->mrx_head >= 4 && !rxq_full(s)) {
+                qemu_bh_schedule(s->resume_bh); /* take from the backlog */
+            }
+            return;
         case EP_RESP: q_pop(&s->respq, p); return;
         }
     } else if (p->pid == USB_TOKEN_OUT) {
@@ -1891,6 +1964,7 @@ static void mt76_realize(USBDevice *dev, Error **errp)
     s->cfg = g_malloc0(CFG_SPACE);
     s->far_regs = g_hash_table_new(g_direct_hash, g_direct_equal);
     s->mrx = g_malloc(MRX_SIZE);
+    s->resume_bh = qemu_bh_new(medium_resume_bh, s);
     s->bcn_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, bcn_tick, s);
     s->agg_bh = qemu_bh_new(agg_bh, s);
     s->agg_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, agg_bh, s);
@@ -1921,6 +1995,8 @@ static void mt76_realize(USBDevice *dev, Error **errp)
     object_property_add_uint64_ptr(OBJECT(s), "stat-rx-dropped", &s->rxq.dropped, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-tx-packed", &s->tx_packed, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-tx-hw-null", &s->tx_hw_null, OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(OBJECT(s), "stat-rx-paused", &s->rx_paused, OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(OBJECT(s), "stat-rx-backlog-max", &s->rx_backlog_max, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-rxq-wait-us", &s->rxq.wait_us, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-rxq-waits", &s->rxq.wait_n, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(OBJECT(s), "stat-rxq-wait-max-us", &s->rxq.wait_max_us, OBJ_PROP_FLAG_READ);
@@ -1955,6 +2031,7 @@ static void mt76_unrealize(USBDevice *dev)
     g_free(s->cfg);
     g_hash_table_destroy(s->far_regs);
     g_free(s->mrx);
+    qemu_bh_delete(s->resume_bh);
     timer_free(s->bcn_timer);
     qemu_bh_delete(s->agg_bh);
     timer_free(s->agg_timer);

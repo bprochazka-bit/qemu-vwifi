@@ -195,7 +195,10 @@ A-MPDU on the medium (2026-12-21), Linux guests on one hub:
     held-skb statuses and should stay 0. It counts only once the driver has read the FIFO,
     so a Windows guest's unread statuses don't show up as losses.
   - `rx-dropped` counts frames dropped because the guest wasn't reading fast enough
-    (a 256-entry queue).
+    (a 256-entry queue). It should stay 0: the device takes messages from the hub only while
+    the queue has room, and keeps the rest in a 4 MiB backlog (`rx-backlog-max`, bytes).
+    `rx-paused` counts the times that filled too and the device stopped reading the hub's
+    socket; the hub then drops for this peer (`tx_drop` in its LIST_PEERS).
 
 ## Layout
 
