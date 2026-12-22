@@ -263,9 +263,13 @@ static int inject_mcs = -1;
 static int inject_rateless;
 
 /* Raise the interface MTU this high at startup so a full-size downlink
- * frame (radiotap + 802.11 header + 1500-byte payload, ~1540 bytes) can
- * be injected without EMSGSIZE ("Message too long"). */
-#define INJECT_MTU  2400
+ * frame can be injected without EMSGSIZE ("Message too long"): radiotap +
+ * 802.11 header + the largest A-MSDU (7935 bytes). An HT AP whose driver
+ * builds A-MSDUs (mac80211 does so with or without a Block Ack session,
+ * e.g. on mt76) sends 3-4 KB frames; an MTU of 2400 drops every one of
+ * them and the downlink dies. Monitor interfaces created as such have no
+ * MTU cap; one switched to monitor keeps the 2304 cap, hence the list. */
+#define INJECT_MTU  8100
 
 /* CLI configuration */
 static const char *hub_path;
@@ -302,6 +306,9 @@ static uint64_t stats_drop_enobufs;     /* injects dropped: driver TX queue full
 static uint64_t stats_drop_eagain;      /* injects dropped: socket would block */
 static uint64_t stats_drop_err;         /* injects dropped: other write() error */
 static uint64_t stats_ba_forwarded;     /* -K: BlockAcks forwarded to the hub */
+static uint64_t stats_hub_ba_dropped;   /* BlockAcks from the hub, not injected */
+static uint64_t stats_ph_ampdu;         /* A-MPDU subframes heard on the air */
+static int is_blockack_frame(const uint8_t *frame, size_t frame_len);
 static uint64_t stats_addba_blocked;
 static uint64_t stats_addba_declined;   /* ADDBA Requests answered "declined" */    /* A-MPDU (ADDBA/DELBA) frames dropped */
 
@@ -355,7 +362,7 @@ static void stats_report(double elapsed_ms)
             "bridge: stats %.1fs | hub->phys %.0f fps %.2f Mbps%s "
             "drop(enobufs=%llu eagain=%llu err=%llu) | "
             "phys->hub %.0f fps %.2f Mbps | echoes %llu | ba=%llu addba-blk=%llu "
-            "declined=%llu\n",
+            "declined=%llu hub-ba-drop=%llu air-ampdu=%llu\n",
             s,
             d_hp / s, good, airbuf,
             (unsigned long long)d_deno, (unsigned long long)d_deag,
@@ -364,7 +371,9 @@ static void stats_report(double elapsed_ms)
             (unsigned long long)d_echo,
             (unsigned long long)(stats_ba_forwarded - p_ba),
             (unsigned long long)stats_addba_blocked,
-            (unsigned long long)stats_addba_declined);
+            (unsigned long long)stats_addba_declined,
+            (unsigned long long)stats_hub_ba_dropped,
+            (unsigned long long)stats_ph_ampdu);
     } else {
         fprintf(stderr,
             "bridge: stats (cumulative) | hub->phys %llu frames %llu bytes "
@@ -1157,10 +1166,22 @@ static int open_raw_socket(const char *iface)
      * list and keep the highest the driver accepts. Best effort: if none
      * take, warn -- the operator can clamp MSS on the AP instead. */
     {
-        static const int mtu_try[] = { INJECT_MTU, 2304, 2048, 1800, 1600 };
-        int set_mtu = 0;
+        static const int mtu_try[] = { INJECT_MTU, 4000, 2400, 2304, 2048,
+                                       1800, 1600 };
+        int set_mtu = 0, cur_mtu = 0;
+        {
+            struct ifreq ifr;
+            memset(&ifr, 0, sizeof(ifr));
+            strncpy(ifr.ifr_name, iface, IFNAMSIZ - 1);
+            if (ioctl(fd, SIOCGIFMTU, &ifr) == 0)
+                cur_mtu = ifr.ifr_mtu;
+        }
         for (size_t i = 0; i < sizeof(mtu_try) / sizeof(mtu_try[0]); i++) {
             struct ifreq ifr;
+            if (cur_mtu >= mtu_try[i]) {         /* already enough: keep it */
+                set_mtu = cur_mtu;
+                break;
+            }
             memset(&ifr, 0, sizeof(ifr));
             strncpy(ifr.ifr_name, iface, IFNAMSIZ - 1);
             ifr.ifr_mtu = mtu_try[i];
@@ -1169,8 +1190,12 @@ static int open_raw_socket(const char *iface)
                 break;
             }
         }
-        if (set_mtu)
-            fprintf(stderr, "bridge: %s MTU set to %d\n", iface, set_mtu);
+        if (set_mtu && set_mtu < 4000)
+            fprintf(stderr, "bridge: %s MTU %d: A-MSDUs from the AP will not "
+                    "fit (create the interface as a monitor interface to lift "
+                    "the cap)\n", iface, set_mtu);
+        else if (set_mtu)
+            fprintf(stderr, "bridge: %s MTU %d\n", iface, set_mtu);
         else
             fprintf(stderr, "bridge: could not raise %s MTU (driver cap): %s "
                     "-- large downlink frames will fail; clamp MSS on the AP "
@@ -1236,6 +1261,8 @@ static void reopen_raw_socket(void)
 #define RT_FHSS             4
 #define RT_DBM_ANTSIGNAL    5
 #define RT_DBM_ANTNOISE     6
+#define RT_MCS              19
+#define RT_AMPDU_STATUS     20
 #define RT_EXT              31
 
 /* Radiotap FLAGS bits */
@@ -1253,9 +1280,21 @@ struct radiotap_info {
     int      has_signal;
     int      has_tsft;
     int      has_flags;
+    /* HT MCS (bit 19) */
+    int      has_mcs;
+    uint8_t  mcs;           /* index 0-31 */
+    uint8_t  mcs_bw40;
+    /* A-MPDU status (bit 20): this frame was a subframe of an aggregate */
+    int      has_ampdu;
+    uint32_t ampdu_ref;
+    uint16_t ampdu_flags;
 };
 
-/* Field sizes for radiotap bits 0-6 (size, alignment) */
+#define RT_AMPDU_LAST_KNOWN 0x0004
+#define RT_AMPDU_IS_LAST    0x0008
+
+/* Field sizes for radiotap bits 0-20 (size, alignment). Every field up to
+ * the last one read must be known, to find the ones after it. */
 static const struct { uint8_t size; uint8_t align; } rt_fields[] = {
     [RT_TSFT]          = { 8, 8 },  /* u64 */
     [RT_FLAGS]         = { 1, 1 },  /* u8  */
@@ -1264,8 +1303,22 @@ static const struct { uint8_t size; uint8_t align; } rt_fields[] = {
     [RT_FHSS]          = { 2, 2 },  /* u8 hop_set + u8 hop_pattern */
     [RT_DBM_ANTSIGNAL] = { 1, 1 },  /* s8  */
     [RT_DBM_ANTNOISE]  = { 1, 1 },  /* s8  */
+    [7]                = { 2, 2 },  /* lock quality */
+    [8]                = { 2, 2 },  /* TX attenuation */
+    [9]                = { 2, 2 },  /* dB TX attenuation */
+    [10]               = { 1, 1 },  /* dBm TX power */
+    [11]               = { 1, 1 },  /* antenna */
+    [12]               = { 1, 1 },  /* dB antenna signal */
+    [13]               = { 1, 1 },  /* dB antenna noise */
+    [14]               = { 2, 2 },  /* RX flags */
+    [15]               = { 2, 2 },  /* TX flags */
+    [16]               = { 1, 1 },  /* RTS retries */
+    [17]               = { 1, 1 },  /* data retries */
+    [18]               = { 8, 4 },  /* XChannel */
+    [RT_MCS]           = { 3, 1 },  /* known, flags, index */
+    [RT_AMPDU_STATUS]  = { 8, 4 },  /* reference, flags, delim CRC, reserved */
 };
-#define RT_NUM_KNOWN_FIELDS 7
+#define RT_NUM_KNOWN_FIELDS 21
 
 /*
  * Align cursor to required boundary (relative to radiotap header start).
@@ -1348,6 +1401,19 @@ static size_t parse_radiotap(const uint8_t *buf, size_t len,
         case RT_DBM_ANTSIGNAL:
             info->signal_dbm = (int8_t)buf[cursor];
             info->has_signal = 1;
+            break;
+        case RT_MCS:
+            if (buf[cursor] & 0x02) {           /* MCS index known */
+                info->mcs = buf[cursor + 2];
+                info->mcs_bw40 = (buf[cursor] & 0x01) &&
+                                 (buf[cursor + 1] & 0x03) == 1;
+                info->has_mcs = 1;
+            }
+            break;
+        case RT_AMPDU_STATUS:
+            memcpy(&info->ampdu_ref, buf + cursor, 4);
+            memcpy(&info->ampdu_flags, buf + cursor + 4, 2);
+            info->has_ampdu = 1;
             break;
         default:
             break;
@@ -1674,6 +1740,16 @@ static void process_hub_message(const uint8_t *payload, uint32_t payload_len)
         if (verbose)
             fprintf(stderr, "bridge: hub->phys: bad frame_len=%u\n",
                     frame_len);
+        return;
+    }
+
+    /* BlockAck frames from the hub are the emulated radios' responses to
+     * aggregates (abi/vwifi_ba.h): they belong within SIFS of the
+     * aggregate they answer, which an injected copy cannot meet, and
+     * every air station they could be meant for has its own radio to
+     * answer with. Same as ACKs, which the medium does not carry. */
+    if (frame_len >= 16 && is_blockack_frame(frame, frame_len)) {
+        stats_hub_ba_dropped++;
         return;
     }
 
@@ -2084,10 +2160,15 @@ static void handle_phys_data(void)
     /* tx_mac = Address 2 (transmitter) at offset 10 */
     memcpy(hdr.tx_mac, frame + 10, 6);
 
-    /* Rate */
-    hdr.rate_code = rt_info.has_rate
-                  ? rt_rate_to_code(rt_info.rate)
-                  : VWIFI_DEFAULT_RATE;
+    /* Rate: legacy from the rate field, HT from the MCS field (1-2 streams) */
+    if (rt_info.has_mcs && rt_info.mcs < 16)
+        hdr.rate_code = (rt_info.mcs_bw40 ? VWIFI_RC_HT40_NSS1_BASE
+                                          : VWIFI_RC_HT20_NSS1_BASE) +
+                        rt_info.mcs;
+    else
+        hdr.rate_code = rt_info.has_rate
+                      ? rt_rate_to_code(rt_info.rate)
+                      : VWIFI_DEFAULT_RATE;
 
     /* RSSI */
     hdr.rssi = rt_info.has_signal
@@ -2109,8 +2190,21 @@ static void handle_phys_data(void)
     hdr.center_freq1      = chan_cfg.center_freq1;
     hdr.center_freq2      = chan_cfg.center_freq2;
 
-    /* flags: TTL = 0, rest reserved */
+    /* flags: TTL = 0. A subframe of an air A-MPDU keeps the marker
+     * (abi/vwifi.h), so the virtual AP's radio reports it as one and a
+     * capture shows the aggregate. The last subframe is only known when
+     * the capture radio says so; mt76 says so (it reports A-MPDU details
+     * with the last-known flag), others leave the aggregate to close
+     * when the next one starts. */
     hdr.flags = 0;
+    if (rt_info.has_ampdu) {
+        hdr.flags = VWIFI_FRAME_F_AMPDU |
+                    ((rt_info.ampdu_ref & 0xffff) << VWIFI_FRAME_F_AMPDU_REF_SHIFT);
+        if ((rt_info.ampdu_flags & RT_AMPDU_LAST_KNOWN) &&
+            (rt_info.ampdu_flags & RT_AMPDU_IS_LAST))
+            hdr.flags |= VWIFI_FRAME_F_AMPDU_LAST;
+        stats_ph_ampdu++;
+    }
 
     /* Send: [uint32_t len (net order)][header][frame] */
     msg_len = (uint32_t)(sizeof(hdr) + frame_len);

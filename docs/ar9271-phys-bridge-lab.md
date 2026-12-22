@@ -408,6 +408,27 @@ injection. Raising MCS or `-D` will not move them.
   off: the bridge answers every ADDBA Request between an air station and the AP
   with "declined" (status 37) instead of dropping it, which matters - a dropped
   request left the requester's queue held ~1 s per attempt (pings to 900 ms).
+  *MT7612U single card (2026-12-21, test rig, not production):* the chip
+  answers an air station's A-MPDUs with real BlockAcks in monitor mode, from
+  its own scoreboard (63-64 of 64 bits set), with no more setup than the mask
+  ACK (own address + `MBSS_IDX_BYTE`; no WCID entry needed). With `-a`, ADDBA
+  completes both ways and uplink aggregation works end to end: the bridge
+  carries the radiotap A-MPDU status into the medium header, so the AP's radio
+  reports the subframes, and drops the BlockAcks the emulated radios put on the
+  medium (the card's own already went out). Downlink stays one MPDU per
+  injection (the stock driver doesn't aggregate injected frames), so a session
+  buys nothing there, and a frame the card gives up on leaves a hole in the
+  station's reorder buffer that nothing repairs (no BAR: the AP's radio reports
+  every subframe acked). Over a busy channel 11 with a 1x1 AR9271 student:
+  uplink 6.7-16.9 Mbit/s with `-a`, 3.5-10.3 without; downlink 5.8-10.9 against
+  3.2-14.4 (noisy).
+- **A-MSDU needs a large inject MTU.** mac80211 builds A-MSDUs (up to 3839 or
+  7935 bytes) for any HT station whenever the driver supports it, with or
+  without a Block Ack session; mt76 does, ath9k does not. A 2400-byte MTU then
+  fails every such frame ("inject send: Message too long") and TCP downlink
+  dies. The bridge now asks for 8100 and never lowers a larger MTU; an
+  interface created as a monitor interface (`iw phy ... interface add ... type
+  monitor`) takes it, one switched to monitor stays capped at 2304.
 - **Downlink loss isn't retransmitted at L2** (NO_ACK); rely on a clean channel,
   separated radios, and upper-layer retries.
 - **USB radios flap** under sustained load; the bridge self-heals (reopens the
