@@ -220,6 +220,11 @@ struct VwifiAth9kState {
     /* Retries (abi/vwifi_link.h): the hub's last link report, and what
      * the attempts drawn against it came to. */
     bool     model_retries;         /* property "retries" (default on) */
+    bool     airtime;               /* property "airtime" (default on) */
+    int64_t  air_free;              /* ns: what has been booked on air ends */
+    QEMUTimer *air_timer;           /* resumes the paused TX queues */
+    uint32_t air_paused;            /* those queues */
+    uint64_t air_ns, air_waits;
     struct vwifi_links links;
     uint64_t tx_modelled;           /* frames whose attempts were drawn */
     uint64_t tx_retries;            /* extra attempts among them */
@@ -905,8 +910,83 @@ static bool vwifi_ath9k_rx_decrypt_tkip(VwifiAth9kState *s, const uint8_t *src,
     return false;
 }
 
+/*
+ * Airtime (property "airtime", default on). Every transmission books the
+ * radio: a channel access (AIFS + mean CWmin backoff, best effort), the
+ * PPDU at its rate, SIFS and the ACK, again for each attempt; an
+ * aggregate's subframes book their bytes, and its last one the access,
+ * preamble and BlockAck. A data queue (0-3) whose walk would run more than
+ * AIR_FIFO_NS ahead of the booked airtime stops at the next frame (never
+ * inside an aggregate) with TXE still set, as a busy QCU would, and
+ * air_timer resumes it once half of that is left. So a lower rate costs
+ * throughput; before, the medium had no notion of time. Own airtime only.
+ */
+#define AIR_ACCESS_US   (34 + 68)
+#define AIR_FIFO_NS     (4 * 1000 * 1000)
+
+static double vwifi_ath9k_rate_mbps(uint8_t code)
+{
+    for (int i = 0; i < VWIFI_NUM_RATES; i++) {
+        if (vwifi_rate_table[i].code == code) {
+            return vwifi_rate_table[i].mbps;
+        }
+    }
+    return 6.0;
+}
+
+static int64_t vwifi_ath9k_ppdu_ns(uint8_t code, size_t bytes, bool preamble)
+{
+    int64_t pre = code >= 0x80 ? 40 : (code & 0xf0) == 0x10 ? 192 : 20;
+    return (preamble ? pre * 1000 : 0) +
+           (int64_t)((double)bytes * 8 * 1000 / vwifi_ath9k_rate_mbps(code));
+}
+
+static void vwifi_ath9k_air_book(VwifiAth9kState *s, int64_t ns)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    if (!s->airtime) {
+        return;
+    }
+    s->air_free = MAX(s->air_free, now) + ns;
+    s->air_ns += ns;
+}
+
+static bool vwifi_ath9k_air_full(VwifiAth9kState *s, int qnum)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    if (!s->airtime || qnum > 3 || s->air_free - now <= AIR_FIFO_NS) {
+        return false;
+    }
+    if (!s->air_paused) {
+        s->air_waits++;
+    }
+    s->air_paused |= 1u << qnum;
+    if (!timer_pending(s->air_timer)) {
+        timer_mod(s->air_timer, s->air_free - AIR_FIFO_NS / 2);
+    }
+    return true;
+}
+
+static void vwifi_ath9k_process_tx_queue(VwifiAth9kState *s, int qnum);
+
+static void vwifi_ath9k_air_timer(void *opaque)
+{
+    VwifiAth9kState *s = opaque;
+    uint32_t m = s->air_paused;
+
+    s->air_paused = 0;
+    for (int q = 0; m; q++, m >>= 1) {
+        if ((m & 1) && (s->regs[AR_Q_TXE / 4] & (1u << q))) {
+            vwifi_ath9k_process_tx_queue(s, q);
+        }
+    }
+}
+
 static void vwifi_ath9k_process_tx_queue(VwifiAth9kState *s, int qnum)
 {
+    bool air_stop = false;
     uint32_t desc_addr = s->tx_queues[qnum].txdp;
     uint32_t ds_link, ds_data, ds_ctl0, ds_ctl1;
     uint16_t frame_len, buf_len;
@@ -953,6 +1033,7 @@ static void vwifi_ath9k_process_tx_queue(VwifiAth9kState *s, int qnum)
         bool     tx_delivered = true;
         unsigned tx_attempts = 1, tx_final_idx = 0, tx_final_fails = 0;
         bool     tx_modelled = false;
+        uint8_t  air_rate = VWIFI_DEFAULT_RATE;  /* the rate it went at */
 
         if (pci_dma_read(&s->parent_obj, desc_addr + DESC_OFF_LINK,
                          &ds_link, 4) != 0) {
@@ -1000,6 +1081,11 @@ static void vwifi_ath9k_process_tx_queue(VwifiAth9kState *s, int qnum)
             }
             desc_addr = ds_link;
             continue;
+        }
+
+        if (agg_seen == 0 && vwifi_ath9k_air_full(s, qnum)) {
+            air_stop = true;                    /* the air is booked ahead */
+            break;
         }
 
         frame_len = ds_ctl0 & AR_FrameLen;
@@ -1195,6 +1281,7 @@ static void vwifi_ath9k_process_tx_queue(VwifiAth9kState *s, int qnum)
                     }
                 }
 
+                air_rate = tx_rate;
                 if (ds_ctl1 & AR_IsAggr) {
                     agg_seen++;
                     if (tx_delivered && agg_n < VWIFI_ATH9K_MAX_AGGR) {
@@ -1486,6 +1573,19 @@ static void vwifi_ath9k_process_tx_queue(VwifiAth9kState *s, int qnum)
             pci_dma_write(&s->parent_obj,
                           desc_addr + DESC_OFF_TX_STATUS9,
                           &txs9, 4);
+
+            if (ds_ctl1 & AR_IsAggr) {
+                vwifi_ath9k_air_book(s, vwifi_ath9k_ppdu_ns(air_rate,
+                                                            frame_len + 8, false));
+                if (agg_end) {
+                    vwifi_ath9k_air_book(s, (AIR_ACCESS_US + 40 + 16 + 32) * 1000);
+                }
+            } else {
+                bool ack = !(ds_ctl1 & AR_NoAck);
+                vwifi_ath9k_air_book(s, (int64_t)MAX(tx_attempts, 1u) *
+                    ((AIR_ACCESS_US + (ack ? 16 + 28 : 0)) * 1000 +
+                     vwifi_ath9k_ppdu_ns(air_rate, frame_len, true)));
+            }
         }
 
         s->tx_frames_processed++;
@@ -1496,6 +1596,11 @@ static void vwifi_ath9k_process_tx_queue(VwifiAth9kState *s, int qnum)
     if (count > 0) {
         s->isr_s0 |= (1 << qnum);
         vwifi_ath9k_raise_irq(s, AR_ISR_TXOK);
+    }
+
+    if (air_stop) {             /* parked on the next frame; TXE stays set */
+        s->tx_queues[qnum].txdp = desc_addr;
+        return;
     }
 
     /* Park the queue pointer like the hardware does: on the next
@@ -2996,6 +3101,8 @@ static void vwifi_ath9k_init_registers(VwifiAth9kState *s)
     s->tx_frames_processed = 0;
     s->rx_frames_injected = 0;
     s->tx_frames_to_medium = 0;
+    s->air_free = 0;
+    s->air_paused = 0;
     s->rx_frames_from_medium = 0;
 
     /* Medium state. medium_connected is owned by the chardev event
@@ -3099,6 +3206,7 @@ static void vwifi_ath9k_realize(PCIDevice *pci_dev, Error **errp)
     }
 
     /* Create beacon timer (Phase 2 standalone self-injection) */
+    s->air_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, vwifi_ath9k_air_timer, s);
     s->beacon_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL,
                                    vwifi_ath9k_beacon_timer_cb, s);
 
@@ -3140,6 +3248,7 @@ static void vwifi_ath9k_exit(PCIDevice *pci_dev)
 
     vwifi_ath9k_beacon_timer_stop(s);
     timer_free(s->beacon_timer);
+    timer_free(s->air_timer);
     vwifi_ath9k_swba_timer_stop(s);
     timer_free(s->swba_timer);
 
@@ -3160,12 +3269,13 @@ static void vwifi_ath9k_exit(PCIDevice *pci_dev)
                   "medium-TX: %" PRIu64 " medium-RX: %" PRIu64 " "
                   "modelled: %" PRIu64 " retries: %" PRIu64 " failed: %" PRIu64 " "
                   "ccmp-accel: %" PRIu64 " ccmp-soft: %" PRIu64 " "
-                  "chan-announces: %" PRIu64 "\n",
+                  "chan-announces: %" PRIu64 " air-ms: %" PRIu64 " air-waits: %" PRIu64 "\n",
                   s->read_count, s->write_count,
                   s->tx_frames_processed, s->rx_frames_injected,
                   s->tx_frames_to_medium, s->rx_frames_from_medium,
                   s->tx_modelled, s->tx_retries, s->tx_failed,
-                  s->ccm.hw_frames, s->ccm.sw_frames, s->chan_announces);
+                  s->ccm.hw_frames, s->ccm.sw_frames, s->chan_announces,
+                  s->air_ns / 1000000, s->air_waits);
     vwifi_ccm_cache_free(&s->ccm);
 }
 
@@ -3221,6 +3331,7 @@ static const Property vwifi_ath9k_properties[] = {
     /* Draw retries against the hub's link reports (abi/vwifi_link.h);
      * off = every frame is ACKed on the first try, as before. */
     DEFINE_PROP_BOOL("retries", VwifiAth9kState, model_retries, true),
+    DEFINE_PROP_BOOL("airtime", VwifiAth9kState, airtime, true),
 };
 
 static void vwifi_ath9k_class_init(ObjectClass *klass, const void *data)

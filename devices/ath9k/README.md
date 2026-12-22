@@ -266,6 +266,24 @@ standalone beacon-only mode with an auto-generated MAC address.
   the hub's model still drops frames, but nothing retries them.
 - The exit log line counts `modelled`, `retries` and `failed`.
 
+### `airtime`
+
+```bash
+-device vwifi-ath9k,chardev=medium,node_id=ap1,airtime=off
+```
+
+- On by default: every transmission books the radio for its time on air (a
+  channel access with the mean best-effort backoff, the PPDU at its rate,
+  SIFS and the ACK, again for each attempt; an aggregate pays the access,
+  preamble and BlockAck once). A data queue (0-3) that would run more than
+  4 ms ahead stops at the next frame with TXE still set, as a busy QCU
+  would, and resumes when 2 ms is left. So throughput follows the rate: two
+  guests at MCS 7 (65 Mbit/s) move 56.5 / 56.6 Mbit/s, a client forced to
+  MCS 3 (26 Mbit/s) 22.9.
+- `off`: no notion of time (566 / 631 and 545 Mbit/s in the same test).
+- Own airtime only: radios on one channel don't slow each other.
+- The exit log line counts `air-ms` and `air-waits`.
+
 ### Full multi-VM example
 
 Two VMs sharing one medium hub, each with a stable id and MAC:
