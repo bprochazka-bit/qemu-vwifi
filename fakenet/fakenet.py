@@ -43,6 +43,11 @@ import sys
 import threading
 import time
 
+try:
+    import fakeweb
+except ImportError:                       # running without the site generator
+    fakeweb = None
+
 SO_ORIGINAL_DST = 80
 TCP_PORT = 10000
 NTP_PORT = 10123
@@ -488,18 +493,29 @@ def http_response(host, path, method, headers):
         extra = "Last-Modified: %s\r\n" % time.strftime(
             "%a, %d %b %Y %H:%M:%S GMT", time.gmtime(time.time() - 7200))
     else:
-        title = host or "Welcome"
-        body = ("<!doctype html><html><head><title>%s</title></head><body>"
-                "<h1>%s</h1></body></html>" % (title, title)).encode()
+        site = None
+        if fakeweb:
+            try:
+                site = fakeweb.respond(host, path, method, headers)
+            except Exception as e:                       # noqa: BLE001
+                log("fakeweb %s%s: %s" % (host, path[:60], e))
+        if site:
+            status, ct, body, extra = site
+        else:
+            title = host or "Welcome"
+            body = ("<!doctype html><html><head><title>%s</title></head>"
+                    "<body><h1>%s</h1></body></html>" % (title, title)
+                    ).encode()
     server = "Microsoft-IIS/10.0" if "microsoft" in host or "msft" in host \
         else ("AkamaiGHost" if "apple" in host else
               ("gws" if "google" in host else "nginx"))
     hdr = ("HTTP/1.1 %s\r\nServer: %s\r\nDate: %s\r\nContent-Type: %s\r\n"
            "Content-Length: %d\r\n%sConnection: keep-alive\r\n"
-           "Cache-Control: no-cache\r\n\r\n" % (
+           "%s\r\n" % (
                status, server, time.strftime("%a, %d %b %Y %H:%M:%S GMT",
                                               time.gmtime()), ct, len(body),
-               extra))
+               extra, "" if "Cache-Control" in extra else
+               "Cache-Control: no-cache\r\n"))
     return status.split()[0], (hdr.encode() + (b"" if method == "HEAD"
                                                 else body))
 
