@@ -125,6 +125,15 @@ typedef __s8 int8_t;
 /* VWIFI_HELLO_FLAG_AIR: the peer models its own airtime and wants the hub's
  * air reports for its channel (abi/vwifi_link.h, "Shared airtime"). */
 #define VWIFI_HELLO_FLAG_AIR       0x04
+/* VWIFI_HELLO_FLAG_NODE: the peer is a single radio (one station/AP), not an
+ * inter-hub bridge trunk. It matters only on a TCP connection: a TCP peer is
+ * a bridge by default -- that is the transport inter-hub trunks use, and such
+ * a trunk is never channel-filtered -- but a remote single card
+ * (vwifi-connect) also arrives over TCP, and must instead be treated as an
+ * ordinary node: channel-filtered, physics-modelled and MAC-bound, exactly
+ * like a local Unix-socket peer. On a Unix peer, which is already a node,
+ * the flag is a harmless no-op. */
+#define VWIFI_HELLO_FLAG_NODE      0x08
 
 /* ================================================================
  *  Frame header – prepended to every 802.11 frame on the wire

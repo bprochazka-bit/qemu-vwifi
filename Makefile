@@ -61,13 +61,18 @@ HOST_BINS := \
 	$(BUILD)/vwifi-host-relay \
 	$(BUILD)/vwifi-ctl
 
-USERSPACE_BINS := $(MEDIUM_BINS) $(HOST_BINS)
+# The remote client: connect to a medium over TCP and expose a local card.
+CONNECT_BINS := \
+	$(BUILD)/vwifi-connect
 
-.PHONY: all userspace medium host-tools
+USERSPACE_BINS := $(MEDIUM_BINS) $(HOST_BINS) $(CONNECT_BINS)
+
+.PHONY: all userspace medium host-tools connect
 all: userspace
 userspace: $(USERSPACE_BINS)
 medium: $(MEDIUM_BINS)
 host-tools: $(HOST_BINS)
+connect: $(CONNECT_BINS)
 
 $(BUILD):
 	@mkdir -p $(BUILD)
@@ -86,6 +91,9 @@ $(BUILD)/vwifi-host-relay: host/tools/vwifi_host_relay.c $(ABI)/vwifi.h | $(BUIL
 	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ $<
 
 $(BUILD)/vwifi-ctl: host/tools/vwifi_ctl.c $(ABI)/vwifi.h $(ABI)/vwifi_host_ioctl.h | $(BUILD)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ $<
+
+$(BUILD)/vwifi-connect: connect/linux/vwifi_connect.c $(ABI)/vwifi.h $(ABI)/vwifi_host_ioctl.h | $(BUILD)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ $<
 
 # ---------- Legacy medium hubs ----------

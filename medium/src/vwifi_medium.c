@@ -805,10 +805,24 @@ static void process_hello(int pidx, const uint8_t *payload, uint32_t len)
     bool physical = (flags & VWIFI_HELLO_FLAG_PHYSICAL) != 0;
     bool links = (flags & VWIFI_HELLO_FLAG_LINKS) != 0;
     bool air = (flags & VWIFI_HELLO_FLAG_AIR) != 0;
+    bool as_node = (flags & VWIFI_HELLO_FLAG_NODE) != 0;
 
-    fprintf(stderr, "hub: peer %d: hello node_id='%s'%s%s\n", pidx, nid,
+    /* A TCP peer is a bridge trunk by default (the transport inter-hub
+     * trunks use). A remote single radio -- vwifi-connect -- arrives over
+     * TCP too, and declares itself with FLAG_NODE so the hub treats it as
+     * an ordinary channel-filtered, physics-modelled node rather than an
+     * unfiltered trunk. A Unix peer is already a node, so this only ever
+     * demotes, never promotes. */
+    bool demoted = false;
+    if (as_node && peers[pidx].is_bridge) {
+        peers[pidx].is_bridge = 0;
+        demoted = true;
+    }
+
+    fprintf(stderr, "hub: peer %d: hello node_id='%s'%s%s%s\n", pidx, nid,
             physical ? " (physical radio)" : "",
-            links ? " (models retries)" : "");
+            links ? " (models retries)" : "",
+            demoted ? " (single radio over TCP)" : "");
     bind_peer_to_node(pidx, nid);
     peers[pidx].wants_links = links;
     peers[pidx].wants_air = air;

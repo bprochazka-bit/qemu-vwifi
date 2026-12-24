@@ -112,6 +112,7 @@ def make_frame(tx_mac: bytes,
 HELLO_MAGIC = 0x52495756   # "VWIR"
 HELLO_FLAG_PHYSICAL = 0x01
 HELLO_FLAG_LINKS = 0x02
+HELLO_FLAG_NODE = 0x08
 LINKS_MAGIC = 0x4c495756   # "VWIL"
 HELLO_FLAG_AIR = 0x04
 AIR_MAGIC = 0x41495756     # "VWIA"
@@ -119,18 +120,22 @@ FRAME_F_DELIVERED = 0x04
 
 
 def make_hello(node_id: str, physical: bool = False, links: bool = False,
-               air: bool = False) -> bytes:
+               air: bool = False, node: bool = False) -> bytes:
     """Build a hello/registration message: [len_be][HELLO_MAGIC][node_id\\0][flags?].
 
     `physical=True` appends the flag byte that marks the peer as a real
     radio (the phys bridge), so the hub exempts its links from the
-    simulated physics model.
+    simulated physics model. `node=True` sets FLAG_NODE, which tells the
+    hub a peer arriving over TCP is a single radio (vwifi-connect), to be
+    channel-filtered like a local node rather than treated as an inter-hub
+    trunk.
     """
     payload = struct.pack('<I', HELLO_MAGIC) + node_id.encode() + b'\x00'
-    if physical or links or air:
+    if physical or links or air or node:
         payload += bytes([(HELLO_FLAG_PHYSICAL if physical else 0) |
                           (HELLO_FLAG_LINKS if links else 0) |
-                          (HELLO_FLAG_AIR if air else 0)])
+                          (HELLO_FLAG_AIR if air else 0) |
+                          (HELLO_FLAG_NODE if node else 0)])
     return struct.pack('!I', len(payload)) + payload
 
 
@@ -1379,6 +1384,45 @@ def test_b_bridge_trunk_not_channel_filtered(h: Harness):
         a.close(); br.close()
 
 
+def test_node_flag_demotes_tcp_peer_to_radio(h: Harness):
+    h.section('B: FLAG_NODE makes a TCP peer a channel-filtered single radio')
+    h.restart_hub(tcp_port=54331)
+    a  = h.data_conn()       # local single radio on ch1
+    nd = h.bridge_conn()     # arrives over TCP -> a bridge trunk by default...
+    try:
+        mac_a  = b'\x02\x00\x00\x05\x00\xaa'
+        mac_nd = b'\x02\x00\x00\x05\x00\xbb'
+
+        # ...but it registers as a single radio (vwifi-connect), so the hub
+        # must treat it as an ordinary node: channel-filtered, not a trunk.
+        nd.sendall(make_hello('remote-radio', node=True))
+        nd.sendall(make_frame(mac_nd, channel_freq=CH36,
+                              channel_flags=CHF_5GHZ | CHF_HT20))
+        _tune(a, mac_a, channel_freq=CH1, channel_flags=CHF_2GHZ | CHF_HT20)
+        _drain_all([a, nd])
+
+        # The control channel reports it as a node (bridge=0), not a trunk.
+        diag = h.ctl_cmd('DIAG')
+        line = next((l for l in diag.splitlines()
+                     if 'node=remote-radio' in l), '')
+        h.expect('bridge=0' in line,
+                 'FLAG_NODE peer is a node (bridge=0) despite arriving over TCP',
+                 line[:200] or repr(diag[:200]))
+
+        # A transmits on ch1. A trunk would receive it (previous test); this
+        # node is tuned to ch36 and must NOT, i.e. it is channel-filtered.
+        marker = b'NODE-CH1-' + os.urandom(16)
+        a.sendall(make_frame(mac_a, channel_freq=CH1,
+                             channel_flags=CHF_2GHZ | CHF_HT20,
+                             payload=marker.ljust(64, b'\x00')))
+        got, n = _recv_with_marker(nd, marker, timeout=0.5)
+        h.expect(not got,
+                 'single-radio TCP peer is channel-filtered (drops cross-channel)',
+                 f'unexpectedly received {n} bytes with the marker')
+    finally:
+        a.close(); nd.close()
+
+
 def test_phys_bridge_exempt_from_physics(h: Harness):
     h.section('Bridge: a physical-radio peer is exempt from the simulated '
               'physics model')
@@ -1752,6 +1796,7 @@ TESTS = [
     test_c1_channel_announcement,
     # B: inter-hub bridge trunk must not be channel-filtered
     test_b_bridge_trunk_not_channel_filtered,
+    test_node_flag_demotes_tcp_peer_to_radio,
     # Physical bridge: real-radio links bypass the simulated physics
     test_phys_bridge_exempt_from_physics,
     test_links_reports_and_delivered_frames,

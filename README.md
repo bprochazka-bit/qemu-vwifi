@@ -34,6 +34,7 @@ exists to enforce — see [`abi/README.md`](abi/README.md) for why.
 | [`abi/`](abi/) | The shared contracts. `vwifi.h` (medium wire protocol), `vwifi_abi.h` (vwifi-virt device ↔ guest driver), `vwifi_host_ioctl.h` (host module control) |
 | [`medium/`](medium/) | The hub (`vwifi-medium`), the tools that attach to it (phys bridge, linkbench), the web controller, and the regression harness |
 | [`host/`](host/) | `vwifi_host.ko` — mac80211 radios for the host machine — plus `vwifi-host-relay` and `vwifi-ctl` |
+| [`connect/`](connect/) | `vwifi-connect`: join a *remote* machine to a medium over TCP, exposing a local emulated card (Linux now, Windows planned) |
 | [`devices/ath9k/`](devices/ath9k/) | `vwifi-ath9k`: a QEMU model of an Atheros AR9285, driven by the unmodified in-tree Linux `ath9k` driver |
 | [`devices/vwifi/`](devices/vwifi/) | `vwifi-virt`: a QEMU device with a purpose-built ABI, for guests where no suitable real NIC can be emulated |
 | [`drivers/vwifi/`](drivers/vwifi/) | Guest drivers for `vwifi-virt` — a Linux `cfg80211` driver and a Windows WDI miniport |
