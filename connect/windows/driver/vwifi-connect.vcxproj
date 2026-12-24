@@ -1,0 +1,91 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  vwifi-connect.sys — software Wi-Fi miniport (userspace-service backend).
+
+  Reuses the backend-agnostic WDI upper half from the PCI driver
+  (..\..\..\drivers\vwifi\windows\src) and swaps the lower half:
+
+    REUSED verbatim : oids.c, monitor.c, wdi_*.c, tlv_mem.cpp, tlv_shim.cpp
+    NEW here        : src\backend_service.c   (was hardware.c + rings.c)
+    FORKED (TODO)   : driver.c and data.c need a create-path / TX-path
+                      seam swap (PCI bring-up -> VwcBackendCreate; DMA TX
+                      -> arena TX). See README.md. They are intentionally
+                      NOT listed below yet, so this project does not claim
+                      to build a complete driver — it is the agreed
+                      skeleton. Add the forked copies under src\ and list
+                      them here once written.
+
+  Build: EWDK or VS2022 + WDK 10.0.22621+ (ExAllocatePool2). Debug|x64.
+-->
+<Project DefaultTargets="Build" ToolsVersion="17.0"
+         xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64">
+      <Configuration>Debug</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{B1C2D3E4-0000-4a00-9000-00000000C0DE}</ProjectGuid>
+    <TargetVersion>Windows10</TargetVersion>
+    <ConfigurationType>Driver</ConfigurationType>
+    <DriverType>WDM</DriverType>
+    <DriverTargetPlatform>Desktop</DriverTargetPlatform>
+  </PropertyGroup>
+
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <ImportGroup Label="PropertySheets">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props"
+            Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" />
+  </ImportGroup>
+
+  <PropertyGroup>
+    <TargetName>vwifi-connect</TargetName>
+  </PropertyGroup>
+
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <!-- transport header (..\, i.e. connect\windows), the shared ABI,
+           the reused driver's private header + TLV shim, and the WDI TLV
+           headers the upper half needs. -->
+      <AdditionalIncludeDirectories>$(MSBuildThisFileDirectory)..;$(MSBuildThisFileDirectory)..\..\..\abi;$(MSBuildThisFileDirectory)..\..\..\drivers\vwifi\windows\src;$(WdiTlvIncludeDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>NDIS_MINIPORT_DRIVER;NDIS650_MINIPORT=1;NDIS_WDM=1;VWIFI_CONNECT=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <ClCompile Condition="'$(Configuration)'=='Debug'">
+      <PreprocessorDefinitions>DBG=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
+
+  <ItemGroup>
+    <!-- NEW: the software lower half. -->
+    <ClCompile Include="src\backend_service.c" />
+
+    <!-- REUSED upper half (backend-agnostic). -->
+    <ClCompile Include="..\..\..\drivers\vwifi\windows\src\oids.c" />
+    <ClCompile Include="..\..\..\drivers\vwifi\windows\src\monitor.c" />
+    <ClCompile Include="..\..\..\drivers\vwifi\windows\src\wdi_common.c" />
+    <ClCompile Include="..\..\..\drivers\vwifi\windows\src\wdi_connect.c" />
+    <ClCompile Include="..\..\..\drivers\vwifi\windows\src\wdi_data.c" />
+    <ClCompile Include="..\..\..\drivers\vwifi\windows\src\wdi_keys.c" />
+    <ClCompile Include="..\..\..\drivers\vwifi\windows\src\wdi_ops.c" />
+    <ClCompile Include="..\..\..\drivers\vwifi\windows\src\wdi_peer.c" />
+    <ClCompile Include="..\..\..\drivers\vwifi\windows\src\wdi_scan.c" />
+    <ClCompile Include="..\..\..\drivers\vwifi\windows\src\wdi_tal.c" />
+    <ClCompile Include="..\..\..\drivers\vwifi\windows\src\tlv_mem.cpp" />
+    <ClCompile Include="..\..\..\drivers\vwifi\windows\src\tlv_shim.cpp" />
+
+    <!-- TODO: forked driver.c + data.c (create/TX seam) go here. -->
+  </ItemGroup>
+
+  <ItemGroup>
+    <Inf Include="inf\vwifi-connect.inx" />
+  </ItemGroup>
+
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

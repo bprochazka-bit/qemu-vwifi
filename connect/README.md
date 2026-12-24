@@ -29,7 +29,7 @@ command to set the whole thing up and tear it down.
 | Path | What it is |
 |---|---|
 | `linux/vwifi_connect.c` | The Linux client. Builds to `vwifi-connect`. |
-| `windows/` | *(planned)* the Windows client, over the `vwifi.sys` WDI miniport. |
+| `windows/` | The Windows client: design + a blind first cut (driver + service). See [`windows/README.md`](windows/README.md). |
 
 ## Prerequisites (Linux)
 
@@ -99,8 +99,13 @@ that do **not** set the flag (real inter-hub bridges) are unaffected.
 The kernel module itself emits no hello, so the client sends it — the same
 pattern the phys bridge uses for its `FLAG_PHYSICAL` registration.
 
-## Windows (planned)
+## Windows
 
-The Windows client will expose a local card through the `vwifi.sys` WDI
-miniport (`../drivers/vwifi/`) and speak the same TCP + hello protocol to
-the medium. It is a separate, larger effort and is not built here yet.
+The Windows client exposes a local card through a software WDI miniport
+and speaks the same TCP + hello protocol to the medium. Its design and a
+blind first cut (the driver skeleton + the userspace service, which
+reuses the portable `vwifi-virt` device core) live in
+[`windows/`](windows/). It is not yet buildable end to end — no Windows
+toolchain here — so start with [`windows/README.md`](windows/README.md),
+which lays out the architecture, what is reused vs new, the gating
+dependencies, and the first experiment to run on a real WDK.

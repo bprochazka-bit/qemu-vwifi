@@ -359,6 +359,13 @@ struct vwifi_dev {
     const char *node_id;
     bool        verbose;
 
+    /* Extra flag byte appended to the hub hello (VWIFI_HELLO_FLAG_*).
+     * 0 for the native QEMU/vfio paths. A backend whose uplink is a TCP
+     * connection to a remote hub sets VWIFI_HELLO_FLAG_NODE here (via
+     * vwifi_set_hello_flags), so the hub treats this single radio as a
+     * channel-filtered node rather than an inter-hub bridge trunk. */
+    uint8_t     hello_flags;
+
     /* MMIO register shadow. */
     uint32_t regs[VWIFI_MMIO_SIZE / 4];
 
@@ -537,12 +544,15 @@ void vwifi_medium_hello(struct vwifi_dev *d)
 
     if (id_len > sizeof(buf) - 8) id_len = sizeof(buf) - 8;
 
-    payload_len = 4 + (uint32_t)id_len;
+    /* Optional trailing flags byte (see vwifi_dev.hello_flags). */
+    payload_len = 4 + (uint32_t)id_len + (d->hello_flags ? 1u : 0u);
     len_be = htonl(payload_len);
 
     memcpy(buf + off, &len_be, 4); off += 4;
     memcpy(buf + off, &magic,  4); off += 4;
     memcpy(buf + off, id, id_len); off += id_len;
+    if (d->hello_flags)
+        buf[off++] = d->hello_flags;
 
     (void)d->ops->medium_send(d->be, buf, off);
 
@@ -3403,6 +3413,7 @@ void vwifi_dev_init(struct vwifi_dev *d,
     d->be      = be;
     d->node_id = node_id;
     d->verbose = verbose;
+    d->hello_flags = 0;
     memcpy(d->sta_mac, default_mac, 6);
 
     ring_reset(&d->ctrl_req, "ctrl-req", sizeof(struct vwifi_ctrl_req_desc));
@@ -3411,6 +3422,11 @@ void vwifi_dev_init(struct vwifi_dev *d,
     ring_reset(&d->rx,       "rx",       sizeof(struct vwifi_rx_desc));
 
     vwifi_device_reset(d, false);
+}
+
+void vwifi_set_hello_flags(struct vwifi_dev *d, uint8_t flags)
+{
+    d->hello_flags = flags;
 }
 
 size_t vwifi_dev_sizeof(void) { return sizeof(struct vwifi_dev); }
