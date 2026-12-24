@@ -242,8 +242,19 @@ typedef struct _VWIFI_SCAN_TASK
  * reason 15 -- 4-way handshake timeout.
  *
  * Same value as the handshake hold, and for a related reason: what
- * both are buying is room between one completion and the next. */
-#define VWIFI_SCAN_POST_CONNECT_GRACE_MS 200
+ * both are buying is room between one completion and the next.
+ *
+ * Raised from 200 ms to 3 s after the vwifi-connect software backend
+ * measured a fourth case the real QEMU device never showed: with the
+ * backend's (faster, differently ordered) timing, a no-op scan
+ * completion at +200 ms still landed inside the host's peer-config
+ * window and the peer was never configured -- open-network associate
+ * succeeded, link up, but no RX data indicated and no DHCP lease. At
+ * +3 s the peer configures, held RX drains, and DHCP + ping complete
+ * end to end. Still well under the refusal path's 10 s hold cap, and a
+ * longer grace only ever adds room, so it is safe for the QEMU device
+ * too (its one post-connect background scan merely completes later). */
+#define VWIFI_SCAN_POST_CONNECT_GRACE_MS 3000
 
 /* ============================================================
  * Indicate the accumulated BSS entries
