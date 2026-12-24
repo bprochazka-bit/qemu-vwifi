@@ -24,7 +24,21 @@
 
 #include <string.h>
 #include <errno.h>
-#include <arpa/inet.h>   /* htonl/ntohl — no other network deps */
+/*
+ * htonl/ntohl for the wire length prefix. POSIX puts these in
+ * <arpa/inet.h>, which does not exist on Windows. The portable core is
+ * deliberately free of platform network headers (and of <winsock2.h> in
+ * particular), so on Windows — where every target is little-endian, just
+ * like the hosts the Linux/QEMU build runs on — map them to the MSVC
+ * byte-swap intrinsic, which produces byte-for-byte identical output.
+ */
+#if defined(_WIN32)
+#  include <stdlib.h>     /* _byteswap_ulong */
+#  define htonl(x) _byteswap_ulong((unsigned long)(x))
+#  define ntohl(x) _byteswap_ulong((unsigned long)(x))
+#else
+#  include <arpa/inet.h>  /* htonl/ntohl — no other network deps */
+#endif
 
 #include "vwifi_device.h"
 #include "vwifi_abi.h"      /* device <-> guest driver PCI contract */
