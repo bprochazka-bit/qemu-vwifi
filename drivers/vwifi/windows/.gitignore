@@ -1,0 +1,4 @@
+# Debug dumps from the wdi-state helper scripts — never source
+wdi-state-*.txt
+wdi-state-*.console.txt
+wdi-types.txt

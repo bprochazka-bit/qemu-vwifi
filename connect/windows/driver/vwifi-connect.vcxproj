@@ -36,6 +36,9 @@
     <ConfigurationType>Driver</ConfigurationType>
     <DriverType>WDM</DriverType>
     <DriverTargetPlatform>Desktop</DriverTargetPlatform>
+    <!-- WDK kernel-mode toolset; without it MSBuild defaults to v100
+         (MSB8020). Provided by the WDK/EWDK build integration. -->
+    <PlatformToolset>WindowsKernelModeDriver10.0</PlatformToolset>
   </PropertyGroup>
 
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
@@ -55,16 +58,40 @@
            the reused driver's private header + TLV shim, and the WDI TLV
            headers the upper half needs. -->
       <AdditionalIncludeDirectories>$(MSBuildThisFileDirectory)..;$(MSBuildThisFileDirectory)..\..\..\abi;$(MSBuildThisFileDirectory)..\..\..\drivers\vwifi\windows\src;$(WdiTlvIncludeDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
-      <PreprocessorDefinitions>NDIS_MINIPORT_DRIVER;NDIS650_MINIPORT=1;NDIS_WDM=1;VWIFI_CONNECT=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <!-- VWIFI_WDI_VERSION: pin the advertised WDI version to the OS's
+           inbox WDI host version so NDIS does not log EVENT_NDIS_BAD_VERSION
+           (event 5006). The 26H2 EWDK's WDI_VERSION_LATEST (1.1.13) is
+           newer than the host; the Win10 22H2 host reports peer version
+           0x0001010a (1.1.10) in the DbgPrint trace, so match it. Override
+           per target OS if you build for a different one. -->
+      <PreprocessorDefinitions>NDIS_MINIPORT_DRIVER;NDIS650_MINIPORT=1;NDIS_WDM=1;VWIFI_CONNECT=1;VWIFI_WDI_VERSION=WDI_VERSION_1_1_10;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <ClCompile Condition="'$(Configuration)'=='Debug'">
       <PreprocessorDefinitions>DBG=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
+    <Link>
+      <!-- ndis.lib: NDIS miniport imports (not auto-linked by the WDK
+           targets). $(WdiTlvLib): the WDI 1.0 TLV generator/parser
+           static lib the reused tlv_*.cpp call into; build.cmd/b_drv.bat
+           set WdiTlvLib to its full path in the kit
+           (Lib\<ver>\km\x64\wlan\1.0\TLVGeneratorParser.lib). -->
+      <AdditionalDependencies>ndis.lib;$(WdiTlvLib);%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
   </ItemDefinitionGroup>
 
   <ItemGroup>
-    <!-- NEW: the software lower half. -->
+    <!-- NEW: the software lower half (reg page + arena + IOCTLs + the
+         software VwifiRingsAllocate/Free and VwifiHw* bring-up). -->
     <ClCompile Include="src\backend_service.c" />
+
+    <!-- SHARED with the PCI driver, compiled with VWIFI_CONNECT defined:
+         driver.c (DriverEntry, NDIS/WDI registration, handlers) and
+         data.c (TX path) need no fork — their register writes route
+         through the VwifiWrite32 hook — and rings.c contributes only its
+         generic ring walkers (its DMA allocator is #ifndef VWIFI_CONNECT). -->
+    <ClCompile Include="..\..\..\drivers\vwifi\windows\src\driver.c" />
+    <ClCompile Include="..\..\..\drivers\vwifi\windows\src\data.c" />
+    <ClCompile Include="..\..\..\drivers\vwifi\windows\src\rings.c" />
 
     <!-- REUSED upper half (backend-agnostic). -->
     <ClCompile Include="..\..\..\drivers\vwifi\windows\src\oids.c" />
@@ -79,8 +106,6 @@
     <ClCompile Include="..\..\..\drivers\vwifi\windows\src\wdi_tal.c" />
     <ClCompile Include="..\..\..\drivers\vwifi\windows\src\tlv_mem.cpp" />
     <ClCompile Include="..\..\..\drivers\vwifi\windows\src\tlv_shim.cpp" />
-
-    <!-- TODO: forked driver.c + data.c (create/TX seam) go here. -->
   </ItemGroup>
 
   <ItemGroup>

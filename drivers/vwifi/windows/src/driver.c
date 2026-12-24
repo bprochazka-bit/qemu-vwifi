@@ -324,10 +324,19 @@ VwifiFillRegistrationAttributes(
     Reg->Header.Revision = NDIS_MINIPORT_ADAPTER_REGISTRATION_ATTRIBUTES_REVISION_2;
     Reg->Header.Size = NDIS_SIZEOF_MINIPORT_ADAPTER_REGISTRATION_ATTRIBUTES_REVISION_2;
     Reg->MiniportAdapterContext = (NDIS_HANDLE)Adapter;
+#ifdef VWIFI_CONNECT
+    /* Root-enumerated software miniport: no DMA bus-mastering, and no PCI
+     * bus behind it. Asking for BUS_MASTER/PCI here would have NDIS look
+     * for resources a root device never gets. */
+    Reg->AttributeFlags = NDIS_MINIPORT_ATTRIBUTES_HARDWARE_DEVICE;
+    Reg->CheckForHangTimeInSeconds = 4;
+    Reg->InterfaceType = NdisInterfaceInternal;
+#else
     Reg->AttributeFlags = NDIS_MINIPORT_ATTRIBUTES_BUS_MASTER |
                           NDIS_MINIPORT_ATTRIBUTES_HARDWARE_DEVICE;
     Reg->CheckForHangTimeInSeconds = 4;
     Reg->InterfaceType = NdisInterfacePci;
+#endif
 }
 
 _Use_decl_annotations_
@@ -353,6 +362,7 @@ VwifiAdapterCreate(
     /* Not zero: zero is a valid operation mode, and this field means
      * "nothing pending". */
     adapter->PendingOpMode = -1;
+    adapter->DesiredOpMode = -1;
     InitializeListHead(&adapter->PendingReqList);
     KeInitializeSpinLock(&adapter->PendingReqLock);
     /* Guards the frames indicated to the WLAN component but not yet
@@ -884,7 +894,20 @@ DriverEntry(
     w.Header.Type     = NDIS_OBJECT_TYPE_MINIPORT_WDI_CHARACTERISTICS;
     w.Header.Revision = NDIS_MINIPORT_DRIVER_WDI_CHARACTERISTICS_REVISION_1;
     w.Header.Size     = NDIS_SIZEOF_MINIPORT_WDI_CHARACTERISTICS_REVISION_1;
+    /*
+     * WdiVersion is negotiated against the OS's inbox WDI host. Building
+     * with a kit newer than the target OS makes WDI_VERSION_LATEST
+     * (e.g. 1.1.13 in the 26H2 kit) exceed what an older Win10 host
+     * accepts, and NdisMRegisterWdiMiniportDriver then fails the adapter
+     * with NDIS_STATUS_BAD_VERSION ("The version number is incorrect for
+     * this driver", event 5006). A build may pin a compatible value via
+     * VWIFI_WDI_VERSION; the default keeps the PCI build unchanged.
+     */
+#ifdef VWIFI_WDI_VERSION
+    w.WdiVersion      = VWIFI_WDI_VERSION;
+#else
     w.WdiVersion      = WDI_VERSION_LATEST;
+#endif
     w.AllocateAdapterHandler         = VwifiWdiAllocateAdapter;
     w.FreeAdapterHandler             = VwifiWdiFreeAdapter;
     w.OpenAdapterHandler             = VwifiWdiOpenAdapter;
@@ -906,6 +929,13 @@ DriverEntry(
         VWIFI_ERR("NdisMRegisterWdiMiniportDriver failed 0x%x", status);
         return status;
     }
+
+#ifdef VWIFI_CONNECT
+    /* Hand the driver handle to the software backend: its control device
+     * (NdisRegisterDeviceEx, in VwcBackendCreate) needs it, and every
+     * adapter is created after this point. */
+    VwcSetDriverHandle(g_DriverHandle);
+#endif
 
     return STATUS_SUCCESS;
 }

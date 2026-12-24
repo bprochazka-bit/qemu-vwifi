@@ -211,6 +211,12 @@ VwifiTalApplyOpMode(_Inout_ PVWIFI_ADAPTER Adapter,
         return;
     }
 
+    /* Remember what the stack asked for, before we try to honour it. If the
+     * control send below fails (the vwifi-connect backend with no service
+     * attached yet), OpMode stays put but the intent is recorded, so the
+     * post-attach replay can finish the job once the medium is reachable. */
+    InterlockedExchange(&Adapter->DesiredOpMode, (LONG)mode);
+
     if (Adapter->OpMode == mode) {
         return;
     }

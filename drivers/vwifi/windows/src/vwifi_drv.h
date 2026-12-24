@@ -479,6 +479,16 @@ typedef struct _VWIFI_ADAPTER
      * for the work item that can actually send it. -1 (or any negative)
      * means nothing is pending. See VwifiTalApplyOpMode. */
     volatile LONG       PendingOpMode;
+    /* The last operation mode the TAL asked VwifiTalApplyOpMode to set,
+     * recorded even when the control send failed (e.g. the vwifi-connect
+     * software backend has no userspace service attached yet, so the
+     * bring-up SET_OP_MODE times out). A -1 means the TAL has not asked.
+     * The connect component's post-attach worker replays this once the
+     * service attaches, so an adapter that associated while stuck in
+     * VWIFI_MODE_IDLE lands in the mode the stack actually wanted and its
+     * RX demux routes data frames up. Harmless for the PCI driver, whose
+     * SET_OP_MODE always succeeds so OpMode already equals it. */
+    volatile LONG       DesiredOpMode;
     ULONG               RawFilter;      /* VWIFI_RAW_F_* */
     USHORT              CurrentFreq;    /* MHz */
 
@@ -619,6 +629,22 @@ typedef struct _VWIFI_ADAPTER
  * MMIO register helpers (memory-mapped, little-endian)
  * ============================================================ */
 
+#ifdef VWIFI_CONNECT
+/*
+ * Software-backend seam (vwifi-connect.sys only). The lower half is a
+ * userspace service, not a PCI device, so the register page is ordinary
+ * RAM and the device never sees a write by itself. VwifiWrite32 below
+ * additionally hands every write to VwifiBackendDoorbell, which queues it
+ * for the service's PUMP IOCTL; the service replays it with
+ * vwifi_reg_write(), which is where the device core does ring work. This
+ * is the one change the reused upper/lower-half sources need, and it is
+ * invisible to the PCI driver (which never defines VWIFI_CONNECT).
+ * Both are defined in connect/windows/driver/src/backend_service.c.
+ */
+VOID VwifiBackendDoorbell(_In_ ULONG Offset, _In_ ULONG Value);
+VOID VwcSetDriverHandle(_In_ NDIS_HANDLE DriverHandle);
+#endif
+
 FORCEINLINE ULONG
 VwifiRead32(_In_ PVWIFI_ADAPTER Adapter, _In_ ULONG Offset)
 {
@@ -631,6 +657,9 @@ VwifiWrite32(_In_ PVWIFI_ADAPTER Adapter, _In_ ULONG Offset, _In_ ULONG Value)
 {
     WRITE_REGISTER_ULONG(
         (PULONG)((PUCHAR)Adapter->MmioVirtualAddress + Offset), Value);
+#ifdef VWIFI_CONNECT
+    VwifiBackendDoorbell(Offset, Value);
+#endif
 }
 
 /* ============================================================

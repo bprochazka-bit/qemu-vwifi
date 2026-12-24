@@ -41,6 +41,16 @@
  * uncached memory would cost real throughput.
  * ============================================================ */
 
+/*
+ * The DMA-coherent allocator below (down to VwifiRingsFree) is the PCI
+ * driver's. The software driver (vwifi-connect.sys) has no DMA adapter:
+ * it carves the same rings/pools out of one shared arena and supplies
+ * its own VwifiRingsAllocate / VwifiRingsFree in backend_service.c, so
+ * this whole block is compiled out there. Everything below the #endif —
+ * the generic ring walkers — is shared verbatim by both drivers.
+ */
+#ifndef VWIFI_CONNECT
+
 NDIS_STATUS
 VwifiDmaAlloc(
     _Inout_ PVWIFI_ADAPTER Adapter,
@@ -262,6 +272,8 @@ VwifiRingsFree(_Inout_ PVWIFI_ADAPTER Adapter)
         Adapter->CtrlRspPayloadVa = NULL;
     }
 }
+
+#endif /* !VWIFI_CONNECT — PCI/DMA allocator; generic walkers follow */
 
 /* ============================================================
  * VwifiRingsProgramMmio — write each ring's physical address and
