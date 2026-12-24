@@ -256,6 +256,28 @@ typedef struct _VWIFI_SCAN_TASK
  * too (its one post-connect background scan merely completes later). */
 #define VWIFI_SCAN_POST_CONNECT_GRACE_MS 3000
 
+/* The same grace, but for a scan held behind a connect to a SECURE BSS.
+ *
+ * On an open network a longer grace only ever adds room, so the value
+ * above is deliberately generous. A secure BSS inverts the trade: the
+ * held scan is an outstanding OID, NDIS serialises OID requests, and
+ * so until it is answered the handshake's OID_WDI_SET_ADD_CIPHER_KEYS
+ * cannot be delivered AND the component does not configure the peer.
+ * The AP, meanwhile, is counting: hostapd retransmits EAPOL-Key
+ * message 1 about once a second and abandons the association after
+ * ~4 s with reason 15 (4-way handshake timeout). A 3 s grace leaves
+ * under a second for peer-config + the whole four-way, and the live
+ * trace against Harborview-Office lost the race exactly there -- four
+ * M1s buffered against an unconfigured peer, then a peer-initiated
+ * disassociation.
+ *
+ * So for a secure association the scan is answered sooner: late enough
+ * to clear the peer-config window (0 ms is the one value measured to
+ * break it), early enough that peer-config, the key OIDs and the
+ * four-way all finish inside the AP's timeout. Open keeps the generous
+ * value; nothing about its timing changed. */
+#define VWIFI_SCAN_POST_CONNECT_GRACE_SECURE_MS 800
+
 /* ============================================================
  * Indicate the accumulated BSS entries
  * ============================================================ */
@@ -1276,18 +1298,22 @@ VwifiScanReleaseDeferred(_Inout_ PVWIFI_ADAPTER Adapter,
      * See VWIFI_SCAN_POST_CONNECT_GRACE_MS for what the grace buys. */
     if (!Immediately && task->Watchdog) {
         LARGE_INTEGER due;
+        /* A secure BSS answers sooner: the held scan is an outstanding
+         * OID that blocks the handshake's key OIDs and stalls
+         * peer-config, and the AP times the four-way out at ~4 s. */
+        ULONG graceMs = Adapter->HandshakePending
+                            ? VWIFI_SCAN_POST_CONNECT_GRACE_SECURE_MS
+                            : VWIFI_SCAN_POST_CONNECT_GRACE_MS;
 
-        due.QuadPart =
-            -((LONGLONG)VWIFI_SCAN_POST_CONNECT_GRACE_MS * 10000LL);
-        task->DeferHoldMs = VWIFI_SCAN_POST_CONNECT_GRACE_MS;
+        due.QuadPart = -((LONGLONG)graceMs * 10000LL);
+        task->DeferHoldMs = graceMs;
         (VOID)NdisCancelTimerObject(task->Watchdog);
         NdisSetTimerObject(task->Watchdog, due, 0, NULL);
 
         VWIFI_INFO("connect finished -- the %u scan task(s) held behind "
                    "it are answered in %u ms, not now: finishing a scan "
                    "job on top of CONNECT_COMPLETE costs the peer config",
-                   task->TransactionCount,
-                   VWIFI_SCAN_POST_CONNECT_GRACE_MS);
+                   task->TransactionCount, graceMs);
         return;
     }
 

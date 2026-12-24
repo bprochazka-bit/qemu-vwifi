@@ -153,6 +153,34 @@ VwifiPeerCreate(_Inout_ PVWIFI_ADAPTER Adapter,
     Adapter->DataPathApi->PeerCreateIndication(Adapter->DataPathHandle,
                                                WdiPortId, p->PeerId, addr);
 
+    /* On a secure association, lift the peer-create TX pause now rather
+     * than at peer-config.
+     *
+     * Creating a peer pauses its TX on WDI_TX_PAUSE_REASON_PEER_CREATE,
+     * and VwifiPeerOnConfig is normally where the miniport lifts it --
+     * which is right for an open network, where peer-config follows
+     * association immediately. On WPA2 it is a deadlock: the component
+     * does not configure the peer for data until the pairwise key is
+     * installed, the key is the output of the 4-way handshake, and the
+     * handshake's EAPOL-Key reply (message 2, then 4) cannot be sent
+     * while TX is paused. The symptom was message 1 delivered and
+     * answered SUCCESS with the supplicant never replying -- M2 stuck
+     * behind the pause.
+     *
+     * Lifting it here lets EAPOL out. It does not open the controlled
+     * port: the component still gates data frames itself and hands down
+     * nothing but EAPOL until the link is authorized, so only the
+     * handshake flows until the key arrives. Peer-config will restart
+     * the peer again later; a redundant restart clears an already-clear
+     * pause and pumps an empty queue, both no-ops. An open association
+     * is left on the old timing -- there is no handshake to unblock. */
+    if (Adapter->HandshakePending) {
+        VWIFI_INFO("peer create: secure BSS (handshake pending) -- lifting the "
+                   "peer-create TX pause now so EAPOL can be sent before "
+                   "peer-config");
+        VwifiTalTxRestartPeer(Adapter, WdiPortId, p->PeerId);
+    }
+
     *PeerIdOut = p->PeerId;
     return NDIS_STATUS_SUCCESS;
 }
