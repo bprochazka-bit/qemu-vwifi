@@ -6,6 +6,7 @@
   "sink_ip": "198.51.100.10",
   "upstream_dns": ["1.1.1.1", "8.8.8.8"],
   "local_zones": ["harborviewrealty.com", "joe-cloud.jura.com"],
+  "web_upstream": {"address": "127.0.0.1:8000", "registry": "/etc/backlot/sites.yaml"},
   "records": {
     "listings.harborviewrealty.com": "198.51.100.10"
   }

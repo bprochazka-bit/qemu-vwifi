@@ -427,6 +427,112 @@ class CertAuthority:
 
 
 # ---------------------------------------------------------------------------
+# Web upstream: a site fleet (cf2 / backlot) for the hostnames it serves
+# ---------------------------------------------------------------------------
+
+# Connectivity checks are always answered here, even on hosts the fleet has
+# (www.google.com/gen_204 ...): a wrong answer makes devices think they're
+# behind a captive portal.
+PROBE_PATHS = ("/generate_204", "/gen_204", "/connecttest.txt", "/ncsi.txt",
+               "/hotspot-detect.html", "/success.txt", "/canonical.html",
+               "/check_network_status.txt", "/redirect")
+HOP_HEADERS = ("connection", "keep-alive", "proxy-connection", "te", "trailer",
+               "transfer-encoding", "upgrade", "content-length", "host")
+
+
+class WebUpstream:
+    """Pass HTTP(S) for the fleet's hostnames to the fleet web service.
+
+    fakenet still terminates TLS (with its CA, which the lab trusts) and
+    answers DNS; the fleet just serves the pages. Its registry (sites.yaml)
+    says which hostnames it has; www./bare variants map onto each other.
+    Config: "web_upstream": {"address": "127.0.0.1:8000",
+                             "registry": "/etc/backlot/sites.yaml"}
+    """
+
+    def __init__(self, cfg):
+        host, _, port = cfg.get("address", "127.0.0.1:8000").rpartition(":")
+        self.addr = (host or "127.0.0.1", int(port or 8000))
+        self.registry = cfg.get("registry", "/etc/backlot/sites.yaml")
+        self.hosts = set()
+        self._mtime = None
+        self._checked = 0
+        self._lock = threading.Lock()
+        self._reload()
+
+    def _reload(self):
+        try:
+            mtime = os.path.getmtime(self.registry)
+        except OSError:
+            return
+        if mtime == self._mtime:
+            return
+        try:
+            import yaml
+            with open(self.registry) as f:
+                doc = yaml.safe_load(f) or {}
+        except Exception as e:                           # noqa: BLE001
+            log("web upstream: registry %s unreadable: %s" % (self.registry, e))
+            return
+        hosts = set()
+        for site in doc.get("sites") or []:
+            if site.get("enabled", True) is False:
+                continue
+            for h in (site.get("hostnames") or []) + \
+                    (site.get("redirect_hostnames") or []):
+                hosts.add(str(h).lower().strip("."))
+        self.hosts, self._mtime = hosts, mtime
+        log("web upstream: %d hostnames from %s -> %s:%d" % (
+            len(hosts), self.registry, self.addr[0], self.addr[1]))
+
+    def target(self, host, path):
+        """The fleet hostname for this request, or None to answer here."""
+        now = time.time()
+        if now - self._checked > 30:
+            with self._lock:
+                self._checked = now
+                self._reload()
+        h = (host or "").lower().split(":")[0].strip(".")
+        if not h or path.split("?", 1)[0] in PROBE_PATHS:
+            return None
+        if h in self.hosts:
+            return h
+        if h.startswith("www.") and h[4:] in self.hosts:
+            return h[4:]
+        if "www." + h in self.hosts:
+            return "www." + h
+        return None
+
+    def forward(self, target, method, path, headers, body, client, scheme):
+        """Returns (status, response bytes) or None if the fleet is down."""
+        import http.client
+        out = {k: v for k, v in headers.items() if k not in HOP_HEADERS}
+        out.update({"host": target, "x-forwarded-proto": scheme,
+                    "x-forwarded-host": target, "x-forwarded-for": client,
+                    "x-forwarded-port": "443" if scheme == "https" else "80"})
+        try:
+            c = http.client.HTTPConnection(*self.addr, timeout=60)
+            c.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
+            for k, v in out.items():
+                c.putheader(k, v)
+            c.putheader("Content-Length", str(len(body)))
+            c.endheaders(body or None)
+            r = c.getresponse()
+            data = r.read()
+            c.close()
+        except (OSError, http.client.HTTPException) as e:
+            log("web upstream %s%s: %s" % (target, path[:60], e))
+            return None
+        lines = ["HTTP/1.1 %d %s" % (r.status, r.reason)]
+        for k, v in r.getheaders():
+            if k.lower() not in HOP_HEADERS:
+                lines.append("%s: %s" % (k, v))
+        lines += ["Content-Length: %d" % len(data), "Connection: keep-alive"]
+        head = ("\r\n".join(lines) + "\r\n\r\n").encode("latin1", "replace")
+        return str(r.status), head + (b"" if method == "HEAD" else data)
+
+
+# ---------------------------------------------------------------------------
 # TCP catch-all
 # ---------------------------------------------------------------------------
 
@@ -617,7 +723,15 @@ class CatchAll(socketserver.BaseRequestHandler):
             buf = bytearray(rest[need:])
             host = headers.get("host") or getattr(self, "sni", None) or \
                 self.dst_ip
-            code, resp = http_response(host, path, method, headers)
+            up = getattr(self.server, "web", None)
+            target = up.target(host, path) if up else None
+            fwd = up.forward(target, method, path, headers, bytes(rest[:need]),
+                             self.client, scheme) if target else None
+            if fwd:
+                code, resp = fwd
+                host = "%s [fleet]" % host
+            else:
+                code, resp = http_response(host, path, method, headers)
             s.sendall(resp)
             log("%s %s %s %s%s %s (%d up) ua=%s" % (
                 scheme, self.tag, method, host, path[:80], code, need,
@@ -845,6 +959,7 @@ def main():
     servers.append(dt)
     t = TServer(("0.0.0.0", TCP_PORT), CatchAll)
     t.ca = ca
+    t.web = WebUpstream(cfg["web_upstream"]) if cfg.get("web_upstream") else None
     servers.append(t)
     servers.append(UServer(("0.0.0.0", NTP_PORT), NTPHandler))
     servers.append(UServer(("0.0.0.0", SIP_PORT), SIPHandler))

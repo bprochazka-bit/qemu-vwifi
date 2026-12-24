@@ -35,3 +35,24 @@ Configuration (`fakenet.json.example`): `bridge` (the lab WAN bridge),
 `listen_cidr` / `listen_ip` (the ISP gateway the lab router points at),
 `mode`, `sink_ip` (where `local_zones` resolve in real mode),
 `upstream_dns`, `local_zones`, `records` (fixed name -> IPv4).
+
+## Web pages
+
+Browsers (Mozilla/... or Dalvik user agents) get a generated site for any
+host no special answer covers (`fakeweb.py`): home, section, article and
+search pages with links between sites, plus their CSS, scripts, font and
+photo-sized images. A URL always gives the same page.
+
+A real site fleet can serve the hosts it knows instead. With
+
+```json
+"web_upstream": {"address": "127.0.0.1:8000", "registry": "/etc/backlot/sites.yaml"}
+```
+
+requests (HTTP, or HTTPS after fakenet's TLS) for any hostname in that
+registry (cf2 / backlot `sites.yaml`; `www.` and bare names map onto each
+other) are passed to the fleet's web service in fakenet's namespace with
+`X-Forwarded-Proto/Host/For`. Connectivity-check paths (`/generate_204`,
+`/connecttest.txt`, `/hotspot-detect.html` ...) are still answered here,
+and if the fleet is down the request falls back to fakeweb. The registry
+is re-read when it changes. Log lines for passed requests carry `[fleet]`.
