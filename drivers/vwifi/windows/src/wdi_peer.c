@@ -314,6 +314,17 @@ VwifiPeerOnConfig(_Inout_ PVWIFI_ADAPTER Adapter,
      * lift that. This is the first moment it is true to do so: the
      * component has just said it has finished setting the peer up. */
     VwifiTalTxRestartPeer(Adapter, PortId, PeerId);
+
+    /* Now that the peer is configured, answer any scan held behind the
+     * connect. The hold exists only to keep a finished scan job from
+     * landing on top of CONNECT_COMPLETE and costing this very callback
+     * (see VwifiScanReleaseDeferred); once peer-config has run that risk
+     * is gone, so release immediately rather than waiting out the grace.
+     * On a secure BSS this is what unblocks OID_WDI_SET_ADD_CIPHER_KEYS
+     * promptly -- a held scan is an outstanding OID and NDIS serialises
+     * the key OID behind it -- so the four-way's key install is not made
+     * to wait the full grace. A no-op when no scan is held. */
+    VwifiScanReleaseDeferred(Adapter, TRUE);
 }
 
 VOID

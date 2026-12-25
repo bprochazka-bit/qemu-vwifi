@@ -1298,12 +1298,23 @@ VwifiScanReleaseDeferred(_Inout_ PVWIFI_ADAPTER Adapter,
      * See VWIFI_SCAN_POST_CONNECT_GRACE_MS for what the grace buys. */
     if (!Immediately && task->Watchdog) {
         LARGE_INTEGER due;
-        /* A secure BSS answers sooner: the held scan is an outstanding
-         * OID that blocks the handshake's key OIDs and stalls
-         * peer-config, and the AP times the four-way out at ~4 s. */
-        ULONG graceMs = Adapter->HandshakePending
-                            ? VWIFI_SCAN_POST_CONNECT_GRACE_SECURE_MS
-                            : VWIFI_SCAN_POST_CONNECT_GRACE_MS;
+        /* One generous grace for open and secure alike. The earlier
+         * secure-only shorter grace (800 ms) was a regression: it was
+         * reasoned from the OID-serialisation worry (a held scan blocks
+         * OID_WDI_SET_ADD_CIPHER_KEYS), but on the connect service
+         * peer-config fires LATER than 800 ms -- the same slow timing
+         * that made the open grace 3000 ms -- so answering the scan at
+         * 800 ms lands it BEFORE peer-config and kills peer-config
+         * outright. With no peer-config there is no four-way and no key
+         * OID to block in the first place. The four-way's EAPOL M1..M4
+         * travel the data path, not the OID channel, so a held scan does
+         * not delay them, and the AP's ~4 s timeout is satisfied by M4,
+         * not by our key install. The key OID is kept from waiting the
+         * full grace by releasing this hold the instant peer-config
+         * fires -- VwifiPeerOnConfig calls VwifiScanReleaseDeferred with
+         * Immediately=TRUE, which answers the held scan right after the
+         * peer is configured (never before). */
+        ULONG graceMs = VWIFI_SCAN_POST_CONNECT_GRACE_MS;
 
         due.QuadPart = -((LONGLONG)graceMs * 10000LL);
         task->DeferHoldMs = graceMs;
