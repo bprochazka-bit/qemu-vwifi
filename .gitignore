@@ -38,3 +38,4 @@ vwifi-test-cert.cer
 # Python bytecode cache (medium/controller, medium/tests)
 __pycache__/
 *.pyc
+*.o.d
