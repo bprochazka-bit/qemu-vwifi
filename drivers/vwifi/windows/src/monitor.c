@@ -363,6 +363,8 @@ VwifiSetOpMode(_Inout_ PVWIFI_ADAPTER Adapter, ULONG Mode)
     NDIS_STATUS st;
 
     m.mode = Mode;
+    /* Recorded first: a device that is not there yet is told later. */
+    InterlockedExchange(&Adapter->DesiredOpMode, (LONG)Mode);
     st = VwifiCtrlSendSync(Adapter, VWIFI_OP_SET_OP_MODE,
                            &m, sizeof(m), NULL, &out_len);
     if (st == NDIS_STATUS_SUCCESS) {

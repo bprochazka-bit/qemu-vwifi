@@ -81,34 +81,25 @@
     VWC_AU(VWIFI_CTRL_RSP_RING_SIZE * VWIFI_CTRL_PAYLOAD_SIZE))
 
 /* ------------------------------------------------------------------
- * Backend state. One instance: this is a single software adapter. A
- * pointer lives on the adapter context; the control device finds it
- * through g_backend because IRPs arrive on the device, not the adapter.
+ * State, in three lifetimes.
+ *
+ * MEMORY (register page + arena) lasts as long as the driver. The
+ * service maps it, and an adapter can be disabled under a running
+ * service: were the pages freed with the adapter, the service would be
+ * left writing into pool that belongs to somebody else.
+ *
+ * BACKEND: one adapter, HwInitialize to HwShutdown.
+ *
+ * SESSION: one service, ATTACH to the closing of its handle -- which the
+ * system does for it if it crashes. Bound to the backend it attached to;
+ * when that adapter goes away the session goes stale, its requests fail
+ * with STATUS_DEVICE_REMOVED, and the service closes and starts over.
+ *
+ * Locks: g_sessionGate (a binary semaphore, PASSIVE_LEVEL) serialises
+ * attach, detach and adapter start/stop against each other. g_lock
+ * guards the pointers and the pump queue at DISPATCH_LEVEL.
  * ------------------------------------------------------------------ */
 typedef struct _VWC_BACKEND {
-    /* Shared register page (VWIFI_MMIO_SIZE). The service reads it; the
-     * driver's VwifiRead32/Write32 use it as the MMIO shadow. */
-    PVOID   RegKernelVa;
-    PMDL    RegMdl;
-    PVOID   RegUserVa;                 /* mapped into the service process */
-
-    /* Shared ring arena. The upper half lays rings out in it; the
-     * programmed ring-base registers hold arena offsets. */
-    PVOID   ArenaKernelVa;
-    PMDL    ArenaMdl;
-    PVOID   ArenaUserVa;
-    ULONG   ArenaSize;
-
-    /* The service process, so the mapping can be validated/torn down.
-     * Map (ATTACH) and unmap (CLEANUP/DETACH) both run on the service's
-     * own thread, i.e. already in this process context, so no
-     * KeStackAttachProcess (and no ntifs.h) is needed. */
-    PEPROCESS ServiceProcess;
-
-    /* Doorbell (PUMP) queue: register writes the service has not yet
-     * seen. Filled by VwifiBackendDoorbell at DISPATCH_LEVEL, drained by
-     * a pended PUMP IRP. */
-    KSPIN_LOCK Lock;
     struct vwifi_connect_regwrite Pending[VWIFI_CONNECT_PUMP_MAX];
     ULONG   PendingCount;
     PIRP    PumpIrp;                   /* the outstanding inverted call */
@@ -120,18 +111,42 @@ typedef struct _VWC_BACKEND {
     PDEVICE_OBJECT ControlDevice;      /* \Device\vwifi-connect */
     NDIS_HANDLE    NdisDeviceHandle;
     PVOID   Adapter;                   /* PVWIFI_ADAPTER, opaque here */
-    BOOLEAN Attached;
 
-    /* Post-ATTACH refresh. GET_CAPS cannot run on the ATTACH IOCTL thread
-     * (that thread IS the service's; it must return and start pumping
-     * before any control request can be answered), so ATTACH queues this
-     * work item and it drives GET_CAPS / SET_STA_MAC on a system thread.
-     * PostAttachQueued makes it one-shot. */
+    BOOLEAN Attached;                  /* a service is there to pump */
+    BOOLEAN Ready;                     /* ...and the rings are programmed */
+
+    /* Per-session bring-up that needs the service answering (caps, MAC,
+     * operation mode), so it cannot run on the ATTACH thread. */
     PIO_WORKITEM PostAttachWork;
-    LONG         PostAttachQueued;
+    volatile LONG PostAttachBusy;
 } VWC_BACKEND, *PVWC_BACKEND;
 
 static PVWC_BACKEND g_backend;   /* single instance */
+
+static struct {
+    PVOID RegVa,  ArenaVa;
+    PMDL  RegMdl, ArenaMdl;
+} g_mem;
+
+static struct {
+    PFILE_OBJECT File;                 /* NULL: no session */
+    PEPROCESS    Process;
+    PVOID        RegUserVa, ArenaUserVa;
+    PVWC_BACKEND Backend;              /* NULL: stale */
+} g_session;
+
+static KSPIN_LOCK g_lock;
+static KEVENT     g_sessionGate;
+
+static VOID VwcGateEnter(VOID)
+{
+    KeWaitForSingleObject(&g_sessionGate, Executive, KernelMode, FALSE, NULL);
+}
+
+static VOID VwcGateLeave(VOID)
+{
+    KeSetEvent(&g_sessionGate, IO_NO_INCREMENT, FALSE);
+}
 
 /* The WDI miniport driver handle from NdisMRegisterWdiMiniportDriver
  * (driver.c's DriverEntry). NdisRegisterDeviceEx needs it; driver.c
@@ -141,14 +156,38 @@ static NDIS_HANDLE g_vwcDriverHandle;
 VOID VwcSetDriverHandle(_In_ NDIS_HANDLE DriverHandle)
 {
     g_vwcDriverHandle = DriverHandle;
+    KeInitializeSpinLock(&g_lock);
+    KeInitializeEvent(&g_sessionGate, SynchronizationEvent, TRUE);
+}
+
+/* From DriverUnload. No session can exist: an open handle keeps the
+ * control device, and with it the driver, in place. */
+VOID VwcDriverUnload(VOID)
+{
+    if (g_mem.RegMdl)   IoFreeMdl(g_mem.RegMdl);
+    if (g_mem.ArenaMdl) IoFreeMdl(g_mem.ArenaMdl);
+    if (g_mem.RegVa)    ExFreePoolWithTag(g_mem.RegVa, VWC_TAG);
+    if (g_mem.ArenaVa)  ExFreePoolWithTag(g_mem.ArenaVa, VWC_TAG);
+    RtlZeroMemory(&g_mem, sizeof(g_mem));
+}
+
+/* Can a control request be answered? Asked by VwifiCtrlSendSync before
+ * it posts anything. Without this, requests made while no service was
+ * attached timed out one by one and stayed in the ring; after 64 of them
+ * it had wrapped, and a service attaching then read from slot 0 while
+ * the driver wrote somewhere else -- for good. */
+BOOLEAN VwcServiceReady(VOID)
+{
+    PVWC_BACKEND be = g_backend;
+    return (be && be->Ready) ? TRUE : FALSE;
 }
 
 /* Forward decls (definitions below). */
-VOID VwcCompletePump(_In_ PVWC_BACKEND be, _In_ PIRP Irp);
 NTSTATUS VwcBackendCreate(_In_ NDIS_HANDLE MiniportDriverHandle,
                           _In_ PVOID Adapter, _Out_ PVOID *RegMmioVa);
 VOID VwcBackendDestroy(VOID);
 VOID VwcQueuePostAttach(VOID);   /* defined with the Hw* bring-up code */
+static VOID VwcWaitPostAttach(_In_ PVWC_BACKEND be);
 
 /* The DPC drains the response/RX rings through the reused upper-half
  * walkers, which are declared (with the PVWIFI_ADAPTER signature) by the
@@ -157,35 +196,101 @@ VOID VwcQueuePostAttach(VOID);   /* defined with the Hw* bring-up code */
 /* ------------------------------------------------------------------
  * Register access (the inline VwifiRead32/Write32 in the reused header
  * read/write Adapter->MmioVirtualAddress; the adapter-create path below
- * points that at RegKernelVa, so they just work). Doorbell writes call
+ * points that at the register page, so they just work). Doorbell writes call
  * here so the service is actively told.
  * ------------------------------------------------------------------ */
+/* Doorbells and head acknowledgements mean "look again", so only the
+ * newest value matters and a queued one can be updated in place. That
+ * bounds the queue whatever the service is doing. */
+static BOOLEAN VwcCoalesces(_In_ ULONG Offset)
+{
+    return Offset == VWIFI_REG_CTRL_REQ_RING_DOORBELL ||
+           Offset == VWIFI_REG_TX_RING_DOORBELL ||
+           Offset == VWIFI_REG_CTRL_RSP_RING_HEAD ||
+           Offset == VWIFI_REG_RX_RING_HEAD;
+}
+
+/* Take the parked PUMP, or NULL if there is none or its cancel routine
+ * has already got it. g_lock held. */
+static PIRP VwcTakePumpLocked(_In_ PVWC_BACKEND be)
+{
+    PIRP irp = be->PumpIrp;
+
+    be->PumpIrp = NULL;
+    if (irp && IoSetCancelRoutine(irp, NULL) == NULL) irp = NULL;
+    return irp;
+}
+
+/* Hand the queued register writes to a PUMP. g_lock held; the caller
+ * completes the IRP after dropping it. */
+static VOID VwcFillPumpLocked(_In_ PVWC_BACKEND be, _In_ PIRP Irp)
+{
+    struct vwifi_connect_pump_out *out = Irp->AssociatedIrp.SystemBuffer;
+
+    out->count = be->PendingCount;
+    out->_pad  = 0;
+    RtlCopyMemory(out->writes, be->Pending,
+                  be->PendingCount * sizeof(be->Pending[0]));
+    be->PendingCount = 0;
+    Irp->IoStatus.Status = STATUS_SUCCESS;
+    Irp->IoStatus.Information = sizeof(*out);
+}
+
+static VOID VwcCompleteIrp(_In_opt_ PIRP Irp, _In_ NTSTATUS Status)
+{
+    if (!Irp) return;
+    Irp->IoStatus.Status = Status;
+    Irp->IoStatus.Information = 0;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+}
+
+/* Without this a dying service could not finish dying: its threads wait
+ * for the PUMP, and nothing would ever complete it. */
+static DRIVER_CANCEL VwcPumpCancel;
+_Use_decl_annotations_
+static VOID VwcPumpCancel(PDEVICE_OBJECT Dev, PIRP Irp)
+{
+    KIRQL irql;
+
+    UNREFERENCED_PARAMETER(Dev);
+    IoReleaseCancelSpinLock(Irp->CancelIrql);
+    KeAcquireSpinLock(&g_lock, &irql);
+    if (g_backend && g_backend->PumpIrp == Irp) g_backend->PumpIrp = NULL;
+    KeReleaseSpinLock(&g_lock, irql);
+    VwcCompleteIrp(Irp, STATUS_CANCELLED);
+}
+
 VOID VwifiBackendDoorbell(_In_ ULONG Offset, _In_ ULONG Value)
 {
-    PVWC_BACKEND be = g_backend;
+    PVWC_BACKEND be;
     KIRQL irql;
     PIRP irp = NULL;
+    ULONG i;
 
-    if (!be) return;
+    KeAcquireSpinLock(&g_lock, &irql);
+    be = g_backend;
+    /* With nobody attached there is nobody to tell: attaching programs
+     * the device from scratch. */
+    if (!be || !be->Attached) {
+        KeReleaseSpinLock(&g_lock, irql);
+        return;
+    }
+    for (i = 0; VwcCoalesces(Offset) && i < be->PendingCount; i++) {
+        if (be->Pending[i].offset == Offset) break;
+    }
+    if (!VwcCoalesces(Offset)) i = be->PendingCount;
+    if (i < VWIFI_CONNECT_PUMP_MAX) {
+        be->Pending[i].offset = Offset;
+        be->Pending[i].value  = Value;
+        if (i == be->PendingCount) be->PendingCount++;
+    } else {
+        VWIFI_ERR("pump queue full: write 0x%x to 0x%x lost", Value, Offset);
+    }
+    irp = VwcTakePumpLocked(be);
+    if (irp) VwcFillPumpLocked(be, irp);
+    KeReleaseSpinLock(&g_lock, irql);
 
-    KeAcquireSpinLock(&be->Lock, &irql);
-    if (be->PendingCount < VWIFI_CONNECT_PUMP_MAX) {
-        be->Pending[be->PendingCount].offset = Offset;
-        be->Pending[be->PendingCount].value  = Value;
-        be->PendingCount++;
-    }
-    /* If a PUMP IRP is parked, complete it now with the drained batch. */
-    if (be->PumpIrp) {
-        irp = be->PumpIrp;
-        be->PumpIrp = NULL;
-    }
-    KeReleaseSpinLock(&be->Lock, irql);
-
-    if (irp) {
-        /* The completion routine (below) copies Pending -> the IRP
-         * output buffer under the lock and clears PendingCount. */
-        VwcCompletePump(be, irp);
-    }
+    if (irp) IoCompleteRequest(irp, IO_NO_INCREMENT);
 }
 
 /* ------------------------------------------------------------------
@@ -201,13 +306,14 @@ static VOID VwcIrqDpc(_In_ PKDPC Dpc, _In_opt_ PVOID Ctx,
     ULONG status;
 
     UNREFERENCED_PARAMETER(Dpc); UNREFERENCED_PARAMETER(A1); UNREFERENCED_PARAMETER(A2);
-    if (!be || !be->Adapter) return;
+    if (!be || !be->Adapter || !be->Attached) return;
     adapter = (PVWIFI_ADAPTER)be->Adapter;
+    if (!adapter->RxRing.VirtualAddress) return;
 
     /* Read and clear the per-ring event bits the service set via
      * RAISE_IRQ, then run the same drains the PCI MSI-X DPC runs
      * (VwifiMessageDpc), demuxing RX by op mode. */
-    regs = (volatile ULONG *)be->RegKernelVa;
+    regs = (volatile ULONG *)g_mem.RegVa;
     status = (ULONG)InterlockedExchange(
         (volatile LONG *)&regs[VWIFI_REG_IRQ_STATUS / 4], 0);
 
@@ -224,136 +330,297 @@ static VOID VwcIrqDpc(_In_ PKDPC Dpc, _In_opt_ PVOID Ctx,
     }
 }
 
-static VOID VwcRaiseIrq(_In_ PVWC_BACKEND be, _In_ ULONG vector)
+/* ------------------------------------------------------------------
+ * Sessions
+ * ------------------------------------------------------------------ */
+
+/* Point the device at the rings and switch it on. */
+static VOID VwcProgramDevice(_Inout_ PVWIFI_ADAPTER Adapter)
 {
-    volatile ULONG *regs = (volatile ULONG *)be->RegKernelVa;
-    /* IRQ_STATUS is RO to the driver's stack but written here to record
-     * which ring fired; the real signal is the DPC. */
-    InterlockedOr((volatile LONG *)&regs[VWIFI_REG_IRQ_STATUS / 4], (LONG)(1u << vector));
-    KeInsertQueueDpc(&be->IrqDpc, NULL, NULL);
+    VwifiRingsProgramMmio(Adapter);
+    VwifiWrite32(Adapter, VWIFI_REG_IRQ_MASK, 0);
+    VwifiWrite32(Adapter, VWIFI_REG_CTRL,
+                 VWIFI_CTRL_ENABLE | VWIFI_CTRL_IRQ_ENABLE |
+                 VWIFI_CTRL_RX_80211);
 }
 
-/* ------------------------------------------------------------------
- * PUMP completion: copy the pending reg-writes into the IRP's output
- * buffer and complete it. Called either from VwifiBackendDoorbell (a
- * write arrived while an IRP was parked) or from the IOCTL handler (a
- * write was already pending when the IRP arrived).
- * ------------------------------------------------------------------ */
-VOID VwcCompletePump(_In_ PVWC_BACKEND be, _In_ PIRP Irp)
+/* Both rings the driver writes start empty: a slot left owned by the
+ * device would be taken for a request. */
+static VOID VwcClearRings(_Inout_ PVWIFI_ADAPTER Adapter)
 {
-    struct vwifi_connect_pump_out *out = Irp->AssociatedIrp.SystemBuffer;
+    RtlZeroMemory(Adapter->CtrlReqRing.VirtualAddress,
+                  Adapter->CtrlReqRing.SizeBytes);
+    RtlZeroMemory(Adapter->TxRing.VirtualAddress,
+                  Adapter->TxRing.SizeBytes);
+    ((volatile ULONG *)g_mem.RegVa)[VWIFI_REG_IRQ_STATUS / 4] = 0;
+    VwifiRingsArmCtrlRsp(Adapter);
+    VwifiRingsPostRxBuffers(Adapter);
+}
+
+/* A new service means a new device that knows nothing: start the rings
+ * over so both ends begin at slot 0. Gate held, not attached yet. */
+static VOID VwcResetRings(_Inout_ PVWIFI_ADAPTER Adapter)
+{
+    LARGE_INTEGER tick;
+    ULONG i;
+
+    KeFlushQueuedDpcs();
+
+    /* Receive slots still lent to the network stack come back within
+     * moments of the link going down; re-arming one under it would let
+     * the device write into a frame being read. */
+    tick.QuadPart = -10LL * 10000LL;
+    for (i = 0; i < 100 && Adapter->RxOutstanding > 0; i++) {
+        KeDelayExecutionThread(KernelMode, FALSE, &tick);
+    }
+    if (Adapter->RxOutstanding > 0) {
+        VWIFI_WARN("attach: %d receive slot(s) still out",
+                   Adapter->RxOutstanding);
+    }
+
+    VwcClearRings(Adapter);
+    Adapter->OpMode = VWIFI_MODE_IDLE;     /* the new device's; replayed */
+}
+
+/* The service is gone, or the adapter is. Gate held. */
+static VOID VwcSessionUnbind(_In_ BOOLEAN AdapterStays)
+{
+    PVWC_BACKEND be;
+    PVWIFI_ADAPTER adapter;
+    PIRP irp;
     KIRQL irql;
 
-    KeAcquireSpinLock(&be->Lock, &irql);
-    out->count = be->PendingCount;
-    out->_pad  = 0;
-    RtlCopyMemory(out->writes, be->Pending,
-                  be->PendingCount * sizeof(be->Pending[0]));
+    KeAcquireSpinLock(&g_lock, &irql);
+    be = g_session.Backend;
+    g_session.Backend = NULL;
+    if (!be) {
+        KeReleaseSpinLock(&g_lock, irql);
+        return;
+    }
+    be->Attached = FALSE;
+    be->Ready    = FALSE;
     be->PendingCount = 0;
-    KeReleaseSpinLock(&be->Lock, irql);
+    irp = VwcTakePumpLocked(be);
+    KeReleaseSpinLock(&g_lock, irql);
 
-    Irp->IoStatus.Status = STATUS_SUCCESS;
-    Irp->IoStatus.Information = sizeof(*out);
-    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    VwcCompleteIrp(irp, STATUS_DEVICE_REMOVED);
+    KeFlushQueuedDpcs();
+
+    adapter = be->Adapter;
+    VwifiCtrlFailPending(adapter);
+
+    if (AdapterStays && adapter->Started) {
+        struct vwifi_disconnect_ev ev = { 0 };
+        INT32 cancelled = -125;
+
+        /* What the device would have said had it been able to. These run
+         * from the interrupt DPC normally, and expect its IRQL. */
+        VWIFI_INFO("service gone -- link down until one attaches");
+        ev.reason_code = 3;
+        KeRaiseIrql(DISPATCH_LEVEL, &irql);
+        VwifiScanOnComplete(adapter, &cancelled, sizeof(cancelled));
+        VwifiConnectOnDisconnected(adapter, &ev, sizeof(ev));
+        KeLowerIrql(irql);
+    }
+}
+
+/* Close the session: `File` is the handle going away. */
+static VOID VwcSessionEnd(_In_ PFILE_OBJECT File)
+{
+    VwcGateEnter();
+    if (g_session.File == File) {
+        KAPC_STATE apc;
+
+        VwcSessionUnbind(TRUE);
+        KeStackAttachProcess(g_session.Process, &apc);
+        if (g_session.RegUserVa)
+            MmUnmapLockedPages(g_session.RegUserVa, g_mem.RegMdl);
+        if (g_session.ArenaUserVa)
+            MmUnmapLockedPages(g_session.ArenaUserVa, g_mem.ArenaMdl);
+        KeUnstackDetachProcess(&apc);
+        ObDereferenceObject(g_session.Process);
+        RtlZeroMemory(&g_session, sizeof(g_session));
+    }
+    VwcGateLeave();
+}
+
+static PVOID VwcMapUser(_In_ PMDL Mdl)
+{
+    PVOID va = NULL;
+
+    /* Cached, like the kernel's own mapping of these pages: it is RAM.
+     * A user-mode mapping raises rather than returning NULL. */
+    __try {
+        va = MmMapLockedPagesSpecifyCache(Mdl, UserMode, MmCached, NULL,
+                                          FALSE, NormalPagePriority |
+                                                 MdlMappingNoExecute);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        va = NULL;
+    }
+    return va;
+}
+
+/* Runs in the service's own context. */
+static NTSTATUS VwcSessionBegin(_In_ PFILE_OBJECT File,
+                                _Out_ struct vwifi_connect_attach_out *Out)
+{
+    PVWC_BACKEND be;
+    PVWIFI_ADAPTER adapter;
+    PVOID reg, arena;
+    KIRQL irql;
+    NTSTATUS st = STATUS_SUCCESS;
+
+    VwcGateEnter();
+    be = g_backend;
+    if (g_session.File)        { st = STATUS_DEVICE_BUSY;      goto out; }
+    if (!be || !g_mem.ArenaVa) { st = STATUS_DEVICE_NOT_READY; goto out; }
+    adapter = be->Adapter;
+
+    reg   = VwcMapUser(g_mem.RegMdl);
+    arena = VwcMapUser(g_mem.ArenaMdl);
+    if (!reg || !arena) {
+        if (reg)   MmUnmapLockedPages(reg, g_mem.RegMdl);
+        if (arena) MmUnmapLockedPages(arena, g_mem.ArenaMdl);
+        st = STATUS_INSUFFICIENT_RESOURCES;
+        goto out;
+    }
+
+    RtlZeroMemory(Out, sizeof(*Out));
+    Out->reg_user_va       = (uint64_t)(ULONG_PTR)reg;
+    Out->arena_user_va     = (uint64_t)(ULONG_PTR)arena;
+    Out->reg_size          = VWIFI_MMIO_SIZE;
+    Out->arena_size        = VWC_ARENA_SIZE;
+    Out->abi_version       = VWIFI_ABI_VERSION;
+    Out->transport_version = VWIFI_CONNECT_TRANSPORT_VERSION;
+    RtlCopyMemory(Out->default_mac, adapter->CurrentMac, 6);
+
+    if (adapter->Started) {
+        /* The last session's bring-up must be over before requests can
+         * be posted again: this thread is the one that would answer. */
+        VwcWaitPostAttach(be);
+        VwcResetRings(adapter);
+    }
+
+    g_session.Process     = PsGetCurrentProcess();
+    ObReferenceObject(g_session.Process);
+    g_session.RegUserVa   = reg;
+    g_session.ArenaUserVa = arena;
+    KeAcquireSpinLock(&g_lock, &irql);
+    g_session.File    = File;
+    g_session.Backend = be;
+    be->PendingCount  = 0;
+    be->Attached      = TRUE;
+    KeReleaseSpinLock(&g_lock, irql);
+
+    /* An adapter still on its way up does this in HwStart. */
+    if (adapter->Started) {
+        VwcProgramDevice(adapter);
+        be->Ready = TRUE;
+        VwcQueuePostAttach();
+    }
+out:
+    VwcGateLeave();
+    return st;
 }
 
 /* ------------------------------------------------------------------
  * IOCTL dispatch on the control device.
  * ------------------------------------------------------------------ */
+static NTSTATUS VwcPump(_In_ PFILE_OBJECT File, _Inout_ PIRP Irp)
+{
+    PVWC_BACKEND be;
+    PIRP old = NULL;
+    KIRQL irql;
+    NTSTATUS st;
+
+    KeAcquireSpinLock(&g_lock, &irql);
+    be = (g_session.File == File) ? g_session.Backend : NULL;
+    if (!be) {
+        KeReleaseSpinLock(&g_lock, irql);
+        VwcCompleteIrp(Irp, STATUS_DEVICE_REMOVED);
+        return STATUS_DEVICE_REMOVED;
+    }
+    if (be->PendingCount > 0) {
+        VwcFillPumpLocked(be, Irp);
+        KeReleaseSpinLock(&g_lock, irql);
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_SUCCESS;
+    }
+
+    /* Park it until a write lands. One at a time. */
+    old = VwcTakePumpLocked(be);
+    IoMarkIrpPending(Irp);
+    IoSetCancelRoutine(Irp, VwcPumpCancel);
+    st = STATUS_PENDING;
+    if (Irp->Cancel && IoSetCancelRoutine(Irp, NULL) != NULL) {
+        /* Cancelled before it was parked, and the routine will not run. */
+        KeReleaseSpinLock(&g_lock, irql);
+        VwcCompleteIrp(Irp, STATUS_CANCELLED);
+    } else {
+        be->PumpIrp = Irp;
+        KeReleaseSpinLock(&g_lock, irql);
+    }
+    VwcCompleteIrp(old, STATUS_CANCELLED);
+    return st;
+}
+
+static NTSTATUS VwcRaiseIrq(_In_ PFILE_OBJECT File, _In_ ULONG Vector)
+{
+    NTSTATUS st = STATUS_DEVICE_REMOVED;
+    PVWC_BACKEND be;
+    KIRQL irql;
+
+    if (Vector >= VWIFI_NUM_VECTORS) return STATUS_INVALID_PARAMETER;
+
+    KeAcquireSpinLock(&g_lock, &irql);
+    be = (g_session.File == File) ? g_session.Backend : NULL;
+    if (be) {
+        volatile ULONG *regs = (volatile ULONG *)g_mem.RegVa;
+        /* IRQ_STATUS is RO to the driver's stack but written here to
+         * record which ring fired; the real signal is the DPC. */
+        InterlockedOr((volatile LONG *)&regs[VWIFI_REG_IRQ_STATUS / 4],
+                      (LONG)(1u << Vector));
+        KeInsertQueueDpc(&be->IrqDpc, NULL, NULL);
+        st = STATUS_SUCCESS;
+    }
+    KeReleaseSpinLock(&g_lock, irql);
+    return st;
+}
+
 static NTSTATUS VwcDispatchDeviceControl(_In_ PDEVICE_OBJECT Dev, _Inout_ PIRP Irp)
 {
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
-    PVWC_BACKEND be = g_backend;
-    ULONG code = sl->Parameters.DeviceIoControl.IoControlCode;
-    NTSTATUS st = STATUS_INVALID_DEVICE_REQUEST;
-    ULONG info = 0;
+    ULONG inLen  = sl->Parameters.DeviceIoControl.InputBufferLength;
+    ULONG outLen = sl->Parameters.DeviceIoControl.OutputBufferLength;
+    PVOID buf    = Irp->AssociatedIrp.SystemBuffer;
+    NTSTATUS st  = STATUS_INVALID_DEVICE_REQUEST;
+    ULONG info   = 0;
     UNREFERENCED_PARAMETER(Dev);
 
-    switch (code) {
-    case IOCTL_VWIFI_CONNECT_ATTACH: {
-        struct vwifi_connect_attach_in  *in  = Irp->AssociatedIrp.SystemBuffer;
-        struct vwifi_connect_attach_out *out = Irp->AssociatedIrp.SystemBuffer;
-        if (sl->Parameters.DeviceIoControl.InputBufferLength < sizeof(*in) ||
-            sl->Parameters.DeviceIoControl.OutputBufferLength < sizeof(*out)) {
+    switch (sl->Parameters.DeviceIoControl.IoControlCode) {
+    case IOCTL_VWIFI_CONNECT_ATTACH:
+        if (inLen < sizeof(struct vwifi_connect_attach_in) ||
+            outLen < sizeof(struct vwifi_connect_attach_out)) {
             st = STATUS_BUFFER_TOO_SMALL; break;
         }
-        /* TODO(win): validate single-attach; stash node_id/mac/flags onto
-         * the adapter so VwifiHwStart's GET_CAPS / SET_STA_MAC reflect
-         * them; call vwifi_set_hello_flags-equivalent on the service side
-         * (the service already passes FLAG_NODE in its own hello). */
-
-        /* Map the register page and arena into the calling (service)
-         * process. MmMapLockedPagesSpecifyCache with UserMode requires we
-         * be attached to, or running in, that process context — an IOCTL
-         * handler runs in the caller's context, so this is valid here. */
-        be->ServiceProcess = PsGetCurrentProcess();
-        ObReferenceObject(be->ServiceProcess);
-        /* Both regions are ordinary non-paged pool (cached). Map them to
-         * user space MmCached too: a conflicting cache attribute on a
-         * second mapping of the same physical pages is a bugcheck risk
-         * and, on x64, buys nothing — the "register page" is RAM, not real
-         * MMIO, and the IOCTL/PUMP round-trips provide the ordering. */
-        be->RegUserVa = MmMapLockedPagesSpecifyCache(
-            be->RegMdl, UserMode, MmCached, NULL, FALSE, NormalPagePriority);
-        be->ArenaUserVa = MmMapLockedPagesSpecifyCache(
-            be->ArenaMdl, UserMode, MmCached, NULL, FALSE, NormalPagePriority);
-        if (!be->RegUserVa || !be->ArenaUserVa) { st = STATUS_INSUFFICIENT_RESOURCES; break; }
-
-        RtlZeroMemory(out, sizeof(*out));
-        out->reg_user_va       = (uint64_t)(ULONG_PTR)be->RegUserVa;
-        out->arena_user_va     = (uint64_t)(ULONG_PTR)be->ArenaUserVa;
-        out->reg_size          = VWIFI_MMIO_SIZE;
-        out->arena_size        = be->ArenaSize;
-        out->abi_version       = VWIFI_ABI_VERSION;
-        out->transport_version = VWIFI_CONNECT_TRANSPORT_VERSION;
-        if (be->Adapter)
-            RtlCopyMemory(out->default_mac,
-                          ((PVWIFI_ADAPTER)be->Adapter)->PermanentMac, 6);
-        be->Attached = TRUE;
-        info = sizeof(*out);
-        st = STATUS_SUCCESS;
-        /* The adapter was already brought up on default caps (OpenAdapter
-         * cannot wait for the service). Now that a service is attached,
-         * refresh caps and push our MAC — on a worker thread, because this
-         * ATTACH thread must return and start pumping before any control
-         * request it issues can be answered. One-shot. */
-        VwcQueuePostAttach();
+        /* TODO(win): stash node_id/mac/flags onto the adapter. */
+        st = VwcSessionBegin(sl->FileObject, buf);
+        if (NT_SUCCESS(st)) info = sizeof(struct vwifi_connect_attach_out);
         break;
-    }
-    case IOCTL_VWIFI_CONNECT_PUMP: {
-        KIRQL irql;
-        if (sl->Parameters.DeviceIoControl.OutputBufferLength <
-            sizeof(struct vwifi_connect_pump_out)) {
+    case IOCTL_VWIFI_CONNECT_PUMP:
+        if (outLen < sizeof(struct vwifi_connect_pump_out)) {
             st = STATUS_BUFFER_TOO_SMALL; break;
         }
-        KeAcquireSpinLock(&be->Lock, &irql);
-        if (be->PendingCount > 0) {
-            KeReleaseSpinLock(&be->Lock, irql);
-            VwcCompletePump(be, Irp);     /* already have work */
-            return STATUS_SUCCESS;        /* completed in the helper */
-        }
-        /* Park it; VwifiBackendDoorbell completes it when a write lands. */
-        IoMarkIrpPending(Irp);
-        be->PumpIrp = Irp;
-        KeReleaseSpinLock(&be->Lock, irql);
-        /* TODO(win): set a cancel routine so a cancelled PUMP is pulled
-         * out of be->PumpIrp cleanly. */
-        return STATUS_PENDING;
-    }
-    case IOCTL_VWIFI_CONNECT_RAISE_IRQ: {
-        struct vwifi_connect_irq_in *in = Irp->AssociatedIrp.SystemBuffer;
-        if (sl->Parameters.DeviceIoControl.InputBufferLength < sizeof(*in)) {
+        return VwcPump(sl->FileObject, Irp);
+    case IOCTL_VWIFI_CONNECT_RAISE_IRQ:
+        if (inLen < sizeof(struct vwifi_connect_irq_in)) {
             st = STATUS_BUFFER_TOO_SMALL; break;
         }
-        if (in->vector < VWIFI_NUM_VECTORS)
-            VwcRaiseIrq(be, in->vector);
-        st = STATUS_SUCCESS;
+        st = VwcRaiseIrq(sl->FileObject,
+                         ((struct vwifi_connect_irq_in *)buf)->vector);
         break;
-    }
     case IOCTL_VWIFI_CONNECT_DETACH:
-        /* TODO(win): indicate media disconnect, unmap user VAs, deref the
-         * service process, flush any parked PUMP. */
-        be->Attached = FALSE;
+        VwcSessionEnd(sl->FileObject);
         st = STATUS_SUCCESS;
         break;
     }
@@ -362,6 +629,17 @@ static NTSTATUS VwcDispatchDeviceControl(_In_ PDEVICE_OBJECT Dev, _Inout_ PIRP I
     Irp->IoStatus.Information = info;
     IoCompleteRequest(Irp, IO_NO_INCREMENT);
     return st;
+}
+
+/* The last handle is closing -- by choice, or because the process died. */
+static NTSTATUS VwcDispatchCleanup(_In_ PDEVICE_OBJECT Dev, _Inout_ PIRP Irp)
+{
+    UNREFERENCED_PARAMETER(Dev);
+    VwcSessionEnd(IoGetCurrentIrpStackLocation(Irp)->FileObject);
+    Irp->IoStatus.Status = STATUS_SUCCESS;
+    Irp->IoStatus.Information = 0;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS VwcDispatchCreateClose(_In_ PDEVICE_OBJECT Dev, _Inout_ PIRP Irp)
@@ -387,41 +665,44 @@ NTSTATUS VwcBackendCreate(_In_ NDIS_HANDLE MiniportDriverHandle,
     PDRIVER_DISPATCH disp[IRP_MJ_MAXIMUM_FUNCTION + 1] = { 0 };
     NTSTATUS st;
 
+    /* Register page + ring arena, both non-paged and MDL-backed so they
+     * can be mapped into the service. Once per driver load. */
+    if (!g_mem.ArenaMdl) {
+        g_mem.RegVa   = ExAllocatePool2(POOL_FLAG_NON_PAGED, VWIFI_MMIO_SIZE, VWC_TAG);
+        g_mem.ArenaVa = ExAllocatePool2(POOL_FLAG_NON_PAGED, VWC_ARENA_SIZE, VWC_TAG);
+        if (g_mem.RegVa)
+            g_mem.RegMdl = IoAllocateMdl(g_mem.RegVa, VWIFI_MMIO_SIZE, FALSE, FALSE, NULL);
+        if (g_mem.ArenaVa)
+            g_mem.ArenaMdl = IoAllocateMdl(g_mem.ArenaVa, VWC_ARENA_SIZE, FALSE, FALSE, NULL);
+        if (!g_mem.RegMdl || !g_mem.ArenaMdl) {
+            VwcDriverUnload();
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        MmBuildMdlForNonPagedPool(g_mem.RegMdl);
+        MmBuildMdlForNonPagedPool(g_mem.ArenaMdl);
+    }
+
     be = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*be), VWC_TAG);
     if (!be) return STATUS_INSUFFICIENT_RESOURCES;
-    g_backend = be;
     be->Adapter = Adapter;
-    KeInitializeSpinLock(&be->Lock);
     KeInitializeDpc(&be->IrqDpc, VwcIrqDpc, be);
-
-    /* Register page + ring arena, both non-paged and MDL-backed so they
-     * can be mapped into the service. Arena sizing mirrors the PCI
-     * driver's ring sizes (see vwifi_drv.h) plus frame buffers. */
-    be->ArenaSize = VWC_ARENA_SIZE;   /* sized from the ring+buffer math */
-    be->RegKernelVa   = ExAllocatePool2(POOL_FLAG_NON_PAGED, VWIFI_MMIO_SIZE, VWC_TAG);
-    be->ArenaKernelVa = ExAllocatePool2(POOL_FLAG_NON_PAGED, be->ArenaSize, VWC_TAG);
-    if (!be->RegKernelVa || !be->ArenaKernelVa) return STATUS_INSUFFICIENT_RESOURCES;
-    be->RegMdl   = IoAllocateMdl(be->RegKernelVa, VWIFI_MMIO_SIZE, FALSE, FALSE, NULL);
-    be->ArenaMdl = IoAllocateMdl(be->ArenaKernelVa, be->ArenaSize, FALSE, FALSE, NULL);
-    if (!be->RegMdl || !be->ArenaMdl) return STATUS_INSUFFICIENT_RESOURCES;
-    MmBuildMdlForNonPagedPool(be->RegMdl);
-    MmBuildMdlForNonPagedPool(be->ArenaMdl);
 
     /* Publish the fixed RO registers the service/stack read before ATTACH. */
     {
-        volatile ULONG *r = be->RegKernelVa;
+        volatile ULONG *r = g_mem.RegVa;
         r[VWIFI_REG_SIGNATURE / 4]   = VWIFI_SIGNATURE;
         r[VWIFI_REG_ABI_VERSION / 4] = VWIFI_ABI_VERSION;
         r[VWIFI_REG_NUM_VECTORS / 4] = VWIFI_NUM_VECTORS;
         /* CAPS are filled by the service's GET_CAPS handling. */
     }
-    *RegMmioVa = be->RegKernelVa;   /* driver.c stores this as MmioVirtualAddress */
+    *RegMmioVa = g_mem.RegVa;   /* driver.c stores this as MmioVirtualAddress */
 
     /* Control device for the service's IOCTLs. */
     RtlInitUnicodeString(&devName, VWIFI_CONNECT_NT_DEVICE);
     RtlInitUnicodeString(&symName, VWIFI_CONNECT_NT_SYMLINK);
     disp[IRP_MJ_CREATE]         = VwcDispatchCreateClose;
     disp[IRP_MJ_CLOSE]          = VwcDispatchCreateClose;
+    disp[IRP_MJ_CLEANUP]        = VwcDispatchCleanup;
     disp[IRP_MJ_DEVICE_CONTROL] = VwcDispatchDeviceControl;
 
     RtlZeroMemory(&devAttrs, sizeof(devAttrs));
@@ -433,34 +714,57 @@ NTSTATUS VwcBackendCreate(_In_ NDIS_HANDLE MiniportDriverHandle,
     devAttrs.MajorFunctions = disp;
     st = NdisRegisterDeviceEx(MiniportDriverHandle, &devAttrs,
                               &be->ControlDevice, &be->NdisDeviceHandle);
-    if (st != NDIS_STATUS_SUCCESS) return st;
+    if (st != NDIS_STATUS_SUCCESS) {
+        ExFreePoolWithTag(be, VWC_TAG);
+        return st;
+    }
 
-    /* Work item for the post-ATTACH caps refresh (needs a device object). */
+    /* Work item for the per-session bring-up (needs a device object). */
     be->PostAttachWork = IoAllocateWorkItem(be->ControlDevice);
     if (!be->PostAttachWork) {
         NdisDeregisterDeviceEx(be->NdisDeviceHandle);
-        be->NdisDeviceHandle = NULL;
+        ExFreePoolWithTag(be, VWC_TAG);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
+    VwcGateEnter();
+    g_backend = be;
+    VwcGateLeave();
     return STATUS_SUCCESS;
+}
+
+/* Wait out the bring-up work item. Its requests have been failed, so it
+ * is not waiting for anything itself. */
+static VOID VwcWaitPostAttach(_In_ PVWC_BACKEND be)
+{
+    LARGE_INTEGER tick;
+
+    tick.QuadPart = -10LL * 10000LL;
+    while (be->PostAttachBusy) {
+        KeDelayExecutionThread(KernelMode, FALSE, &tick);
+    }
 }
 
 VOID VwcBackendDestroy(VOID)
 {
-    PVWC_BACKEND be = g_backend;
-    if (!be) return;
-    if (be->PostAttachWork) { IoFreeWorkItem(be->PostAttachWork); be->PostAttachWork = NULL; }
-    if (be->NdisDeviceHandle) NdisDeregisterDeviceEx(be->NdisDeviceHandle);
-    if (be->RegUserVa)   MmUnmapLockedPages(be->RegUserVa, be->RegMdl);
-    if (be->ArenaUserVa) MmUnmapLockedPages(be->ArenaUserVa, be->ArenaMdl);
-    if (be->RegMdl)   IoFreeMdl(be->RegMdl);
-    if (be->ArenaMdl) IoFreeMdl(be->ArenaMdl);
-    if (be->RegKernelVa)   ExFreePoolWithTag(be->RegKernelVa, VWC_TAG);
-    if (be->ArenaKernelVa) ExFreePoolWithTag(be->ArenaKernelVa, VWC_TAG);
-    if (be->ServiceProcess) ObDereferenceObject(be->ServiceProcess);
-    ExFreePoolWithTag(be, VWC_TAG);
+    PVWC_BACKEND be;
+    KIRQL irql;
+
+    VwcGateEnter();
+    be = g_backend;
+    if (!be) { VwcGateLeave(); return; }
+    VwcSessionUnbind(FALSE);           /* a service still there finds out */
+    KeAcquireSpinLock(&g_lock, &irql);
     g_backend = NULL;
+    KeReleaseSpinLock(&g_lock, irql);
+    VwcGateLeave();
+
+    KeRemoveQueueDpc(&be->IrqDpc);
+    KeFlushQueuedDpcs();
+    VwcWaitPostAttach(be);
+    IoFreeWorkItem(be->PostAttachWork);
+    NdisDeregisterDeviceEx(be->NdisDeviceHandle);
+    ExFreePoolWithTag(be, VWC_TAG);
 }
 
 /* ==================================================================
@@ -480,12 +784,11 @@ VOID VwcBackendDestroy(VOID)
 static PVOID VwcArenaCarve(_Inout_ PULONG Cursor, _In_ ULONG Len,
                            _Out_ ULONGLONG *Offset)
 {
-    PVWC_BACKEND be = g_backend;
     ULONG o = *Cursor;
-    NT_ASSERT(o + Len <= be->ArenaSize);
+    NT_ASSERT(o + Len <= VWC_ARENA_SIZE);
     *Offset = o;
     *Cursor = VWC_AU(o + Len);
-    return (PUCHAR)be->ArenaKernelVa + o;
+    return (PUCHAR)g_mem.ArenaVa + o;
 }
 
 static VOID VwcInitRing(_Out_ PVWIFI_RING Ring, _In_ PCSTR Name,
@@ -516,7 +819,7 @@ NDIS_STATUS VwifiRingsAllocate(_Inout_ PVWIFI_ADAPTER Adapter)
     ULONG     cur = VWC_ARENA_RESERVE;   /* leave offset 0 unused (gpa 0 is invalid) */
     ULONGLONG off;
 
-    if (!g_backend || !g_backend->ArenaKernelVa)
+    if (!g_mem.ArenaVa)
         return NDIS_STATUS_RESOURCES;
 
     VwcInitRing(&Adapter->CtrlReqRing, "ctrl-req",
@@ -567,7 +870,7 @@ NDIS_STATUS VwifiRingsAllocate(_Inout_ PVWIFI_ADAPTER Adapter)
     RtlZeroMemory(Adapter->RxSlotRequeues, VWIFI_RX_RING_SIZE * sizeof(UCHAR));
 
     VWIFI_INFO("arena %u B carved: rings+pools+payload used %u B",
-               g_backend->ArenaSize, cur);
+               (ULONG)VWC_ARENA_SIZE, cur);
     return NDIS_STATUS_SUCCESS;
 }
 
@@ -658,75 +961,69 @@ static VOID VwcSeedDefaultCaps(_Inout_ PVWIFI_ADAPTER Adapter)
 }
 
 /*
- * Runs on a system worker thread after ATTACH. By now the service has
- * returned from the ATTACH IOCTL and is pumping, so control requests get
- * answered. Refresh the capability flags/channels from the live device
- * and tell it which MAC we use. Keep PermanentMac/CurrentMac as seeded —
- * only the feature set is refreshed.
+ * Runs on a system worker thread after ATTACH, once per session. By now
+ * the service has returned from the IOCTL and is pumping, so control
+ * requests get answered. Everything the device has to be told lives
+ * here, because each session brings a device that has been told nothing.
+ * PermanentMac/CurrentMac stay as seeded; only the features refresh.
  */
-static VOID VwcPostAttachWorker(_In_ PDEVICE_OBJECT DeviceObject, _In_opt_ PVOID Context)
+static VOID VwcPostAttachRun(_Inout_ PVWIFI_ADAPTER adapter)
 {
-    PVWIFI_ADAPTER adapter = (PVWIFI_ADAPTER)Context;
     struct vwifi_caps live;
     ULONG out_len = sizeof(live);
     NDIS_STATUS st;
-
-    UNREFERENCED_PARAMETER(DeviceObject);
-    VWIFI_INFO("post-attach worker running (attached=%d started=%d)",
-               g_backend ? g_backend->Attached : -1,
-               adapter ? adapter->Started : -1);
-    if (!g_backend || !g_backend->Attached || !adapter || !adapter->Started)
-        return;
+    LONG mode;
 
     RtlZeroMemory(&live, sizeof(live));
     st = VwifiCtrlSendSync(adapter, VWIFI_OP_GET_CAPS, NULL, 0, &live, &out_len);
-    if (st == NDIS_STATUS_SUCCESS) {
-        /* Take the device's feature set/channels; keep our MAC. */
-        adapter->Caps.caps                 = live.caps;
-        adapter->Caps.supported_channels_24 = live.supported_channels_24;
-        adapter->Caps.supported_channels_5  = live.supported_channels_5;
-        adapter->Caps.max_scan_ssids        = live.max_scan_ssids;
-        adapter->Caps.max_bss_entries       = live.max_bss_entries;
-        VWIFI_INFO("post-attach GET_CAPS ok: caps=0x%x", live.caps);
-    } else {
-        VWIFI_WARN("post-attach GET_CAPS failed 0x%x (keeping defaults)", st);
+    if (st != NDIS_STATUS_SUCCESS) {
+        VWIFI_WARN("attach: GET_CAPS failed 0x%x", st);
+        return;
     }
+    adapter->Caps.caps                  = live.caps;
+    adapter->Caps.supported_channels_24 = live.supported_channels_24;
+    adapter->Caps.supported_channels_5  = live.supported_channels_5;
+    adapter->Caps.max_scan_ssids        = live.max_scan_ssids;
+    adapter->Caps.max_bss_entries       = live.max_bss_entries;
 
     out_len = 0;
     (VOID)VwifiCtrlSendSync(adapter, VWIFI_OP_SET_STA_MAC,
                             adapter->CurrentMac, 6, NULL, &out_len);
-    VWIFI_INFO("post-attach SET_STA_MAC pushed");
 
-    /* Replay the operation mode the TAL asked for during bring-up. That
-     * SET_OP_MODE ran before any service was attached, so it timed out and
-     * OpMode is still VWIFI_MODE_IDLE even though the stack went on to create
-     * the STA port (and may already have associated). While IDLE the IRQ-DPC
-     * RX demux uses the generic drain, which never indicates associated-STA
-     * data frames up to NDIS -- so e.g. DHCP OFFERs are dropped and the STA
-     * never gets a lease. Now that the service is attached the control send
-     * succeeds, OpMode becomes what the stack wanted, and RxDrainSta runs. */
-    {
-        LONG desired = InterlockedCompareExchange(&adapter->DesiredOpMode,
-                                                  -1, -1);
-        if (desired >= 0 && (ULONG)desired != adapter->OpMode) {
-            NDIS_STATUS ost = VwifiSetOpMode(adapter, (ULONG)desired);
-            if (ost == NDIS_STATUS_SUCCESS)
-                VWIFI_INFO("post-attach op mode replayed -> %ld", desired);
-            else
-                VWIFI_WARN("post-attach op mode replay to %ld failed 0x%x",
-                           desired, ost);
+    /* The mode the stack last asked for, whether or not anything was
+     * there to hear it. In the wrong one, frames go to the wrong drain
+     * and the adapter looks alive and carries nothing. */
+    mode = InterlockedCompareExchange(&adapter->DesiredOpMode, -1, -1);
+    if (mode >= 0) {
+        st = VwifiSetOpMode(adapter, (ULONG)mode);
+        if (st == NDIS_STATUS_SUCCESS && mode == VWIFI_MODE_MONITOR) {
+            if (adapter->RawFilter)
+                (VOID)VwifiSetRawFilter(adapter, adapter->RawFilter);
+            if (adapter->CurrentFreq)
+                (VOID)VwifiSetChannel(adapter, adapter->CurrentFreq);
         }
     }
+    VWIFI_INFO("attach: device ready, caps 0x%x, mode %ld (0x%x)",
+               live.caps, mode, st);
 }
 
-/* Queue the post-attach refresh once, from the ATTACH IOCTL handler. */
+static VOID VwcPostAttachWorker(_In_ PDEVICE_OBJECT DeviceObject, _In_opt_ PVOID Context)
+{
+    PVWC_BACKEND be = Context;
+
+    UNREFERENCED_PARAMETER(DeviceObject);
+    if (be->Ready) VwcPostAttachRun(be->Adapter);
+    InterlockedExchange(&be->PostAttachBusy, 0);
+}
+
+/* Gate held, and the last session's worker finished. */
 VOID VwcQueuePostAttach(VOID)
 {
     PVWC_BACKEND be = g_backend;
-    if (!be || !be->Adapter || !be->PostAttachWork) return;
-    if (InterlockedCompareExchange(&be->PostAttachQueued, 1, 0) != 0) return;
+
+    InterlockedExchange(&be->PostAttachBusy, 1);
     IoQueueWorkItem(be->PostAttachWork, VwcPostAttachWorker,
-                    DelayedWorkQueue, be->Adapter);
+                    DelayedWorkQueue, be);
 }
 
 NDIS_STATUS VwifiHwStart(_Inout_ PVWIFI_ADAPTER Adapter)
@@ -737,11 +1034,10 @@ NDIS_STATUS VwifiHwStart(_Inout_ PVWIFI_ADAPTER Adapter)
     if (Adapter->Started)
         return NDIS_STATUS_SUCCESS;
 
+    VwcGateEnter();
     status = VwifiRingsAllocate(Adapter);
-    if (status != NDIS_STATUS_SUCCESS) return status;
-    VwifiRingsProgramMmio(Adapter);
-    VwifiRingsArmCtrlRsp(Adapter);
-    VwifiRingsPostRxBuffers(Adapter);
+    if (status != NDIS_STATUS_SUCCESS) { VwcGateLeave(); return status; }
+    VwcClearRings(Adapter);
 
     status = VwifiRxNblPoolCreate(Adapter);
     if (status != NDIS_STATUS_SUCCESS) goto fail_rings;
@@ -750,12 +1046,13 @@ NDIS_STATUS VwifiHwStart(_Inout_ PVWIFI_ADAPTER Adapter)
     status = VwifiConnectTaskCreate(Adapter);
     if (status != NDIS_STATUS_SUCCESS) goto fail_scan;
 
-    /* Enable the device. These register writes travel the PUMP path to
-     * the service (via the VwifiWrite32 hook); they are queued harmlessly
-     * if no service is attached yet. */
-    VwifiWrite32(Adapter, VWIFI_REG_IRQ_MASK, 0);
-    VwifiWrite32(Adapter, VWIFI_REG_CTRL,
-                 VWIFI_CTRL_ENABLE | VWIFI_CTRL_IRQ_ENABLE | VWIFI_CTRL_RX_80211);
+    /* With no service these writes go nowhere, and attaching repeats
+     * them. */
+    haveService = g_backend->Attached;
+    if (haveService) {
+        VwcProgramDevice(Adapter);
+        g_backend->Ready = TRUE;
+    }
 
     /*
      * Unlike the PCI driver, the "device" here is a userspace service that
@@ -765,7 +1062,6 @@ NDIS_STATUS VwifiHwStart(_Inout_ PVWIFI_ADAPTER Adapter)
      * VwcPostAttachWorker refresh once the service attaches. Either way
      * OpenAdapter succeeds and the adapter stays loaded.
      */
-    haveService = (g_backend && g_backend->Attached);
     if (haveService) {
         ULONG out_len = sizeof(Adapter->Caps);
         status = VwifiCtrlSendSync(Adapter, VWIFI_OP_GET_CAPS, NULL, 0,
@@ -789,6 +1085,7 @@ NDIS_STATUS VwifiHwStart(_Inout_ PVWIFI_ADAPTER Adapter)
 
     Adapter->Started = TRUE;
     (VOID)VwifiHeartbeatStart(Adapter);
+    VwcGateLeave();
     VWIFI_INFO("software adapter started");
     return NDIS_STATUS_SUCCESS;
 
@@ -798,6 +1095,7 @@ fail_nbl:
     VwifiRxNblPoolDestroy(Adapter);
 fail_rings:
     VwifiRingsFree(Adapter);
+    VwcGateLeave();
     return status;
 }
 
@@ -805,23 +1103,30 @@ VOID VwifiHwStop(_Inout_ PVWIFI_ADAPTER Adapter)
 {
     if (!Adapter->Started)
         return;
-    Adapter->Started = FALSE;
 
+    VwcGateEnter();
+    Adapter->Started = FALSE;
+    g_backend->Ready = FALSE;
     VwifiHeartbeatStop(Adapter);
     if (Adapter->MmioVirtualAddress) {
         VwifiWrite32(Adapter, VWIFI_REG_CTRL, 0);
         VwifiWrite32(Adapter, VWIFI_REG_RESET, 1);
     }
+    VwifiCtrlFailPending(Adapter);
+    VwcWaitPostAttach(g_backend);
+    KeFlushQueuedDpcs();
+    Adapter->OpMode = VWIFI_MODE_IDLE;     /* what the reset left it in */
     VwifiConnectTaskDestroy(Adapter);
     VwifiScanTaskDestroy(Adapter);
     VwifiRxNblPoolDestroy(Adapter);
     VwifiRingsFree(Adapter);
+    VwcGateLeave();
 }
 
 VOID VwifiHwShutdown(_Inout_ PVWIFI_ADAPTER Adapter)
 {
     VwifiHwStop(Adapter);
-    VwcBackendDestroy();            /* frees the arena + control device */
+    VwcBackendDestroy();            /* the control device */
     Adapter->MmioVirtualAddress = NULL;
 }
 

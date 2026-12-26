@@ -821,6 +821,9 @@ VwifiDriverUnload(PDRIVER_OBJECT DriverObject)
         NdisMDeregisterWdiMiniportDriver(g_DriverHandle);
         g_DriverHandle = NULL;
     }
+#ifdef VWIFI_CONNECT
+    VwcDriverUnload();
+#endif
 }
 
 /* ====================================================================

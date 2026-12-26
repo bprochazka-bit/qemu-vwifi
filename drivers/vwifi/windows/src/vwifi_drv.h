@@ -649,6 +649,8 @@ typedef struct _VWIFI_ADAPTER
  */
 VOID VwifiBackendDoorbell(_In_ ULONG Offset, _In_ ULONG Value);
 VOID VwcSetDriverHandle(_In_ NDIS_HANDLE DriverHandle);
+VOID VwcDriverUnload(VOID);
+BOOLEAN VwcServiceReady(VOID);
 #endif
 
 FORCEINLINE ULONG
@@ -780,6 +782,9 @@ NDIS_STATUS VwifiCtrlSendSync(_Inout_ PVWIFI_ADAPTER Adapter,
                               _Out_writes_bytes_to_opt_(*OutLen, *OutLen)
                                   VOID *OutPayload,
                               _Inout_ ULONG *OutLen);
+
+/* Fail every request still waiting for an answer: the device is gone. */
+VOID VwifiCtrlFailPending(_Inout_ PVWIFI_ADAPTER Adapter);
 
 /* The same without waiting, for callers at DISPATCH_LEVEL. The device's
  * answer is discarded; it reports what matters as events. */

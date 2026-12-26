@@ -403,6 +403,9 @@ VwifiCtrlSendSync(
     if (InLen > VWIFI_CTRL_PAYLOAD_SIZE) {
         return NDIS_STATUS_INVALID_LENGTH;
     }
+#ifdef VWIFI_CONNECT
+    if (!VwcServiceReady()) return NDIS_STATUS_ADAPTER_NOT_READY;
+#endif
 
     /* Allocate a request id and a pending record. */
     req.ReqId  = (ULONG)InterlockedIncrement(&Adapter->NextReqId);
@@ -473,6 +476,24 @@ VwifiCtrlSendSync(
     return req.Status;
 }
 
+VOID
+VwifiCtrlFailPending(_Inout_ PVWIFI_ADAPTER Adapter)
+{
+    KIRQL old;
+
+    KeAcquireSpinLock(&Adapter->PendingReqLock, &old);
+    while (!IsListEmpty(&Adapter->PendingReqList)) {
+        PVWIFI_PENDING_REQ req =
+            CONTAINING_RECORD(RemoveHeadList(&Adapter->PendingReqList),
+                              VWIFI_PENDING_REQ, Link);
+
+        req->Status = NDIS_STATUS_REQUEST_ABORTED;
+        /* It lives on the waiter's stack: not touched after this. */
+        KeSetEvent(&req->CompletionEvent, 0, FALSE);
+    }
+    KeReleaseSpinLock(&Adapter->PendingReqLock, old);
+}
+
 /* Post a control request and do not wait. Request id 0 marks it, so the
  * drain knows nobody is expecting the answer. */
 NDIS_STATUS
@@ -486,6 +507,9 @@ VwifiCtrlPost(
     struct vwifi_ctrl_req_desc *desc;
 
     if (InLen > VWIFI_CTRL_PAYLOAD_SIZE) return NDIS_STATUS_INVALID_LENGTH;
+#ifdef VWIFI_CONNECT
+    if (!VwcServiceReady()) return NDIS_STATUS_ADAPTER_NOT_READY;
+#endif
 
     slot = InterlockedIncrement((volatile LONG *)&Adapter->CtrlReqRing.NextIndex) - 1;
     slot &= Adapter->CtrlReqRing.Mask;

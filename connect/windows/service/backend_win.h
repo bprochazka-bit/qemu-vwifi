@@ -23,6 +23,7 @@
 struct win_backend {
     /* Driver transport. */
     HANDLE   driver;             /* \\.\vwifi-connect handle */
+    HANDLE   irq_event;          /* completion of our RAISE_IRQ calls */
     uint8_t *arena;              /* mapped ring arena (user VA) */
     size_t   arena_size;
     volatile uint32_t *regs;     /* mapped register page (user VA) */
@@ -47,6 +48,12 @@ struct win_backend {
 };
 
 /* Fill `ops` with the Windows backend ops. */
+/* One IOCTL on the overlapped driver handle, waited for on the caller's
+ * own event. Every thread needs its own: with none, Windows signals the
+ * handle itself, and the parked PUMP and a RAISE_IRQ wake each other. */
+bool win_ioctl(HANDLE driver, HANDLE event, DWORD code,
+               void *in, DWORD in_len, void *out, DWORD out_len, DWORD *got);
+
 void win_backend_ops(struct vwifi_backend_ops *ops);
 
 /* Start/stop the timer servicing thread (needs be->dev set first). */

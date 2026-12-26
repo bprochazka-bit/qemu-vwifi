@@ -7,13 +7,6 @@
  * described in ../vwifi_connect_transport.h: DMA becomes memcpy within
  * the shared arena, raise_irq becomes an IOCTL, medium_send becomes a
  * socket write.
- *
- * STATUS: written against the documented Win32 / WinSock / device-core
- * contracts but NOT yet compiled or run — there is no Windows toolchain
- * in this project's CI. Treat every function here as a first draft to be
- * taken into a WDK/MSVC build and verified. The seams it depends on (the
- * backend vtable, the transport IOCTLs) are stable; the glue is what
- * needs a real build.
  */
 
 #include "backend_win.h"
@@ -42,17 +35,35 @@ static int win_dma_write(void *vbe, uint64_t gpa, const void *buf, size_t len)
     return 0;
 }
 
+/* ---- Driver calls ---- */
+
+bool win_ioctl(HANDLE driver, HANDLE event, DWORD code,
+               void *in, DWORD in_len, void *out, DWORD out_len, DWORD *got)
+{
+    OVERLAPPED ov;
+    DWORD n = 0;
+
+    memset(&ov, 0, sizeof(ov));
+    ov.hEvent = event;
+    if (!DeviceIoControl(driver, code, in, in_len, out, out_len, NULL, &ov) &&
+        GetLastError() != ERROR_IO_PENDING)
+        return false;
+    if (!GetOverlappedResult(driver, &ov, &n, TRUE))
+        return false;
+    if (got) *got = n;
+    return true;
+}
+
 /* ---- Interrupt: ask the driver to assert a vector ---- */
 
 static void win_raise_irq(void *vbe, unsigned vec)
 {
     struct win_backend *be = vbe;
     struct vwifi_connect_irq_in in = { .vector = (uint32_t)vec };
-    DWORD ret = 0;
     /* Non-blocking from the device's point of view: the driver sets the
      * IRQ_STATUS bit and queues its DPC, then completes immediately. */
-    (void)DeviceIoControl(be->driver, IOCTL_VWIFI_CONNECT_RAISE_IRQ,
-                          &in, sizeof(in), NULL, 0, &ret, NULL);
+    (void)win_ioctl(be->driver, be->irq_event, IOCTL_VWIFI_CONNECT_RAISE_IRQ,
+                    &in, sizeof(in), NULL, 0, NULL);
 }
 
 /* ---- Medium: write framed bytes to the hub socket ---- */
@@ -170,7 +181,7 @@ void win_backend_stop_timer(struct win_backend *be)
 {
     InterlockedExchange(&be->running, 0);
     if (be->timer_thread) {
-        WaitForSingleObject(be->timer_thread, 1000);
+        WaitForSingleObject(be->timer_thread, INFINITE);
         CloseHandle(be->timer_thread);
         be->timer_thread = NULL;
     }

@@ -22,10 +22,6 @@
  *     vwifi-connect.exe --server HOST:PORT [--node-id ID] [--mac AA:BB:..]
  *                       [--once] [--verbose]
  *
- * STATUS: written to the documented contracts but not yet compiled or
- * run (no Windows toolchain in CI). See ../README.md for what still has
- * to be proven on a real WDK build.
- *
  * Build: service/build.cmd  (clang-cl or MSVC; links the device core).
  */
 
@@ -36,17 +32,21 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdbool.h>
 
 #include "vwifi_device.h"
 #include "vwifi_backend.h"
 #include "vwifi.h"                     /* VWIFI_HELLO_FLAG_NODE */
 #include "vwifi_connect_transport.h"
 #include "backend_win.h"
+#include <wlanapi.h>
+#pragma comment(lib, "wlanapi.lib")
 
 static struct win_backend g_be;
 static struct vwifi_dev  *g_dev;
 static HANDLE g_stop_event;            /* set by Ctrl-C */
 static HANDLE g_linkdead_event;        /* set by the RX thread on EOF/error */
+static HANDLE g_drvdead_event;         /* set by the PUMP thread: adapter gone */
 static volatile LONG g_session_running;
 
 /* ------------------------------------------------------------------ */
@@ -128,20 +128,21 @@ static DWORD WINAPI rx_proc(LPVOID arg)
 
 /* PUMP thread (session-long): block in the driver until the network
  * stack writes device registers (doorbells, ring programming, reset),
- * then apply each write to the core. This is the guest-MMIO-write path. */
+ * then apply each write to the core. This is the guest-MMIO-write path.
+ * A PUMP only fails when the session is over: we are stopping, or the
+ * adapter was disabled, removed or updated. */
 static DWORD WINAPI pump_proc(LPVOID arg)
 {
+    HANDLE event = CreateEvent(NULL, TRUE, FALSE, NULL);
+
     (void)arg;
-    while (InterlockedCompareExchange(&g_session_running, 1, 1)) {
+    while (event && InterlockedCompareExchange(&g_session_running, 1, 1)) {
         struct vwifi_connect_pump_out out;
         DWORD got = 0;
-        if (!DeviceIoControl(g_be.driver, IOCTL_VWIFI_CONNECT_PUMP,
-                             NULL, 0, &out, sizeof(out), &got, NULL)) {
-            if (!InterlockedCompareExchange(&g_session_running, 1, 1))
-                break;
-            Sleep(50);                     /* transient; the driver re-arms */
-            continue;
-        }
+
+        if (!win_ioctl(g_be.driver, event, IOCTL_VWIFI_CONNECT_PUMP,
+                       NULL, 0, &out, sizeof(out), &got))
+            break;
         if (got < sizeof(out.count) || out.count > VWIFI_CONNECT_PUMP_MAX)
             continue;
         EnterCriticalSection(&g_be.lock);
@@ -149,7 +150,164 @@ static DWORD WINAPI pump_proc(LPVOID arg)
             vwifi_reg_write(g_dev, out.writes[i].offset, out.writes[i].value, 4);
         LeaveCriticalSection(&g_be.lock);
     }
+    if (event) CloseHandle(event);
+    SetEvent(g_drvdead_event);
     return 0;
+}
+
+/* Sleep, or return true at once if we are asked to stop. */
+static bool stopping(DWORD ms)
+{
+    return WaitForSingleObject(g_stop_event, ms) == WAIT_OBJECT_0;
+}
+
+/* Say something once, not every two seconds. */
+static void say_once(const char *what, DWORD err)
+{
+    static char last[128];
+
+    if (strcmp(last, what) == 0) return;
+    snprintf(last, sizeof(last), "%s", what);
+    if (*what) fprintf(stderr, "vwifi-connect: %s (%lu)\n", what, err);
+}
+
+/* Ask Windows to look for networks now. Its own scans while nothing was
+ * attached failed, and it would leave the list empty until the next
+ * periodic one, up to a minute away. */
+static void request_scan(void)
+{
+    HANDLE wlan;
+    DWORD ver;
+    PWLAN_INTERFACE_INFO_LIST list = NULL;
+
+    if (WlanOpenHandle(2, NULL, &ver, &wlan) != ERROR_SUCCESS) return;
+    if (WlanEnumInterfaces(wlan, NULL, &list) == ERROR_SUCCESS) {
+        for (DWORD i = 0; i < list->dwNumberOfItems; i++) {
+            WLAN_INTERFACE_INFO *it = &list->InterfaceInfo[i];
+
+            if (wcsncmp(it->strInterfaceDescription, L"vwifi-connect", 13) == 0)
+                WlanScan(wlan, &it->InterfaceGuid, NULL, NULL, NULL);
+        }
+        WlanFreeMemory(list);
+    }
+    WlanCloseHandle(wlan, NULL);
+}
+
+/* One attachment to the driver, from opening it until the adapter goes
+ * away, we are told to stop, or (with --once) the medium drops. Returns
+ * false if it never attached. */
+static bool run_session(struct vwifi_connect_attach_in *ain,
+                        const char *server, int once)
+{
+    struct vwifi_connect_attach_out aout;
+    struct vwifi_backend_ops ops;
+    HANDLE pump, ev;
+    DWORD got = 0;
+    bool ok;
+
+    g_be.sock = INVALID_SOCKET;
+    g_be.driver = CreateFileW(VWIFI_CONNECT_DOS_NAME, GENERIC_READ | GENERIC_WRITE,
+                              0, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+    if (g_be.driver == INVALID_HANDLE_VALUE) {
+        say_once("waiting for the vwifi-connect adapter "
+                 "(not installed, or disabled?)", GetLastError());
+        return false;
+    }
+
+    ev = CreateEvent(NULL, TRUE, FALSE, NULL);
+    ok = ev && win_ioctl(g_be.driver, ev, IOCTL_VWIFI_CONNECT_ATTACH,
+                         ain, sizeof(*ain), &aout, sizeof(aout), &got) &&
+         got >= sizeof(aout);
+    if (!ok) {
+        DWORD err = GetLastError();
+        say_once(err == ERROR_BUSY
+                     ? "another vwifi-connect is attached; waiting for it"
+                     : "attach failed; retrying", err);
+        if (ev) CloseHandle(ev);
+        CloseHandle(g_be.driver);
+        return false;
+    }
+    say_once("", 0);
+
+    g_be.regs       = (volatile uint32_t *)(uintptr_t)aout.reg_user_va;
+    g_be.arena      = (uint8_t *)(uintptr_t)aout.arena_user_va;
+    g_be.arena_size = aout.arena_size;
+    g_be.irq_event  = ev;
+
+    /* Build the device core on top of the Windows backend. */
+    win_backend_ops(&ops);
+    g_dev = malloc(vwifi_dev_sizeof());
+    if (!g_dev) { fprintf(stderr, "vwifi-connect: out of memory\n"); exit(1); }
+    vwifi_dev_init(g_dev, &ops, &g_be, ain->node_id, g_be.verbose, aout.default_mac);
+    vwifi_set_hello_flags(g_dev, VWIFI_HELLO_FLAG_NODE);
+    g_be.dev = g_dev;
+
+    ResetEvent(g_drvdead_event);
+    InterlockedExchange(&g_session_running, 1);
+    win_backend_start_timer(&g_be);
+    pump = CreateThread(NULL, 0, pump_proc, NULL, 0, NULL);
+
+    fprintf(stderr, "vwifi-connect: adapter attached as '%s'; medium %s\n",
+            ain->node_id, server);
+
+    /* Connect / run / reconnect. */
+    for (;;) {
+        HANDLE idle[2]  = { g_stop_event, g_drvdead_event };
+        HANDLE waits[3] = { g_stop_event, g_drvdead_event, g_linkdead_event };
+        HANDLE rx;
+        DWORD w;
+        SOCKET s = connect_tcp(server);
+
+        if (s == INVALID_SOCKET) {
+            if (once) break;
+            if (WaitForMultipleObjects(2, idle, FALSE, 2000) != WAIT_TIMEOUT) break;
+            continue;
+        }
+        EnterCriticalSection(&g_be.lock);
+        g_be.sock = s;
+        LeaveCriticalSection(&g_be.lock);
+
+        ResetEvent(g_linkdead_event);
+        rx = CreateThread(NULL, 0, rx_proc, NULL, 0, NULL);
+
+        EnterCriticalSection(&g_be.lock);
+        vwifi_medium_link_event(g_dev, true);   /* sends hello (FLAG_NODE) */
+        LeaveCriticalSection(&g_be.lock);
+        fprintf(stderr, "vwifi-connect: on medium %s as '%s'\n", server, ain->node_id);
+
+        /* A moment for the driver to finish setting the device up. */
+        w = WaitForMultipleObjects(3, waits, FALSE, 1000);
+        if (w == WAIT_TIMEOUT) {
+            request_scan();
+            w = WaitForMultipleObjects(3, waits, FALSE, INFINITE);
+        }
+
+        EnterCriticalSection(&g_be.lock);
+        vwifi_medium_link_event(g_dev, false);
+        g_be.sock = INVALID_SOCKET;
+        LeaveCriticalSection(&g_be.lock);
+        shutdown(s, SD_BOTH);
+        closesocket(s);
+        if (rx) { WaitForSingleObject(rx, INFINITE); CloseHandle(rx); }
+
+        if (w != WAIT_OBJECT_0 + 2 || once) break;
+        fprintf(stderr, "vwifi-connect: medium dropped; reconnecting\n");
+    }
+
+    /* Nothing may touch the core or the arena once the handle closes, so
+     * every thread that could is waited for. Closing the handle is what
+     * detaches: the driver unmaps the arena. */
+    InterlockedExchange(&g_session_running, 0);
+    CancelIoEx(g_be.driver, NULL);          /* unblock the PUMP thread */
+    if (pump) { WaitForSingleObject(pump, INFINITE); CloseHandle(pump); }
+    win_backend_stop_timer(&g_be);
+    CloseHandle(g_be.driver);
+    CloseHandle(ev);
+    free(g_dev);
+    g_dev = g_be.dev = NULL;
+    if (!stopping(0))
+        fprintf(stderr, "vwifi-connect: detached\n");
+    return true;
 }
 
 static void usage(const char *p)
@@ -159,7 +317,7 @@ static void usage(const char *p)
         "  --server HOST:PORT  remote vwifi-medium TCP endpoint (its -t port). Required.\n"
         "  --node-id ID        identity on the medium (default: the computer name)\n"
         "  --mac AA:BB:..      station MAC (default: derived by the driver/core)\n"
-        "  --once              exit on first disconnect instead of reconnecting\n"
+        "  --once              exit instead of waiting or reconnecting\n"
         "  --verbose           core trace logging\n"
         "  -h                  this help\n", p);
 }
@@ -197,95 +355,25 @@ int main(int argc, char **argv)
         fprintf(stderr, "vwifi-connect: WSAStartup failed\n"); return 1;
     }
 
-    /* Open the driver and attach: this hands back the shared mappings. */
     memset(&g_be, 0, sizeof(g_be));
-    g_be.sock = INVALID_SOCKET;
     g_be.verbose = verbose != 0;
     InitializeCriticalSection(&g_be.lock);
 
-    g_be.driver = CreateFileW(VWIFI_CONNECT_DOS_NAME, GENERIC_READ | GENERIC_WRITE,
-                              0, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
-    if (g_be.driver == INVALID_HANDLE_VALUE) {
-        fprintf(stderr, "vwifi-connect: open %ls failed (%lu). Is vwifi-connect.sys "
-                "installed?\n", VWIFI_CONNECT_DOS_NAME, GetLastError());
-        return 1;
-    }
-
-    struct vwifi_connect_attach_out aout;
-    DWORD got = 0;
-    if (!DeviceIoControl(g_be.driver, IOCTL_VWIFI_CONNECT_ATTACH,
-                         &ain, sizeof(ain), &aout, sizeof(aout), &got, NULL)
-        || got < sizeof(aout)) {
-        fprintf(stderr, "vwifi-connect: ATTACH failed (%lu)\n", GetLastError());
-        return 1;
-    }
-    g_be.regs       = (volatile uint32_t *)(uintptr_t)aout.reg_user_va;
-    g_be.arena      = (uint8_t *)(uintptr_t)aout.arena_user_va;
-    g_be.arena_size = aout.arena_size;
-
-    /* Build the device core on top of the Windows backend. */
-    struct vwifi_backend_ops ops;
-    win_backend_ops(&ops);
-    g_dev = malloc(vwifi_dev_sizeof());
-    if (!g_dev) { fprintf(stderr, "vwifi-connect: out of memory\n"); return 1; }
-    vwifi_dev_init(g_dev, &ops, &g_be, ain.node_id, verbose != 0, aout.default_mac);
-    vwifi_set_hello_flags(g_dev, VWIFI_HELLO_FLAG_NODE);
-    g_be.dev = g_dev;
-
-    g_stop_event     = CreateEvent(NULL, TRUE,  FALSE, NULL);  /* manual reset */
-    g_linkdead_event = CreateEvent(NULL, FALSE, FALSE, NULL);  /* auto reset */
+    g_stop_event     = CreateEvent(NULL, TRUE, FALSE, NULL);
+    g_linkdead_event = CreateEvent(NULL, TRUE, FALSE, NULL);
+    g_drvdead_event  = CreateEvent(NULL, TRUE, FALSE, NULL);
     SetConsoleCtrlHandler(ctrl_handler, TRUE);
 
-    InterlockedExchange(&g_session_running, 1);
-    win_backend_start_timer(&g_be);
-    HANDLE pump = CreateThread(NULL, 0, pump_proc, NULL, 0, NULL);
-
-    fprintf(stderr, "vwifi-connect: adapter attached as '%s'; medium %s\n",
-            ain.node_id, server);
-
-    /* Connect / run / reconnect. */
+    /* The adapter may not be there yet, and may come and go: installed
+     * later, disabled and enabled, updated. Keep at it. */
     for (;;) {
-        SOCKET s = connect_tcp(server);
-        if (s == INVALID_SOCKET) {
-            if (once) break;
-            if (WaitForSingleObject(g_stop_event, 2000) == WAIT_OBJECT_0) break;
-            continue;
-        }
-        EnterCriticalSection(&g_be.lock);
-        g_be.sock = s;
-        LeaveCriticalSection(&g_be.lock);
+        bool attached = run_session(&ain, server, once);
 
-        HANDLE rx = CreateThread(NULL, 0, rx_proc, NULL, 0, NULL);
-
-        EnterCriticalSection(&g_be.lock);
-        vwifi_medium_link_event(g_dev, true);   /* sends hello (FLAG_NODE) */
-        LeaveCriticalSection(&g_be.lock);
-        fprintf(stderr, "vwifi-connect: on medium %s as '%s'\n", server, ain.node_id);
-
-        HANDLE waits[2] = { g_stop_event, g_linkdead_event };
-        DWORD w = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
-
-        EnterCriticalSection(&g_be.lock);
-        vwifi_medium_link_event(g_dev, false);
-        g_be.sock = INVALID_SOCKET;
-        LeaveCriticalSection(&g_be.lock);
-        shutdown(s, SD_BOTH);
-        closesocket(s);
-        if (rx) { WaitForSingleObject(rx, 1000); CloseHandle(rx); }
-
-        if (w == WAIT_OBJECT_0 || once) break;      /* stop, or no retry */
-        fprintf(stderr, "vwifi-connect: medium dropped; reconnecting\n");
+        if (once) { if (!attached) return 1; break; }
+        if (stopping(attached ? 500 : 2000)) break;
     }
 
     fprintf(stderr, "vwifi-connect: shutting down\n");
-    InterlockedExchange(&g_session_running, 0);
-    DWORD junk = 0;
-    DeviceIoControl(g_be.driver, IOCTL_VWIFI_CONNECT_DETACH, NULL, 0, NULL, 0, &junk, NULL);
-    CancelIoEx(g_be.driver, NULL);          /* unblock the PUMP thread */
-    if (pump) { WaitForSingleObject(pump, 2000); CloseHandle(pump); }
-    win_backend_stop_timer(&g_be);
-    CloseHandle(g_be.driver);
-    free(g_dev);
     DeleteCriticalSection(&g_be.lock);
     WSACleanup();
     return 0;
