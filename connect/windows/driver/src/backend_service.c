@@ -26,13 +26,6 @@
  * must route through VwifiBackendDoorbell() so the service is told, not
  * just left to poll the shared page. Everything else in the upper half
  * is backend-agnostic.
- *
- * STATUS: SKELETON, written blind. There is no Windows/WDK build in this
- * project's CI, so none of this has been compiled. NDIS/WDM specifics
- * (control-device registration, IRP pending, MDL mapping lifetime) are
- * written to the documented APIs but must be proven on a real kit. Every
- * place that needs a decision a compiler/debugger would force is marked
- * TODO(win).
  */
 
 /*
@@ -158,6 +151,69 @@ VOID VwcSetDriverHandle(_In_ NDIS_HANDLE DriverHandle)
     g_vwcDriverHandle = DriverHandle;
     KeInitializeSpinLock(&g_lock);
     KeInitializeEvent(&g_sessionGate, SynchronizationEvent, TRUE);
+}
+
+/* This installation's station address. Made up once and kept in the
+ * driver's service key, so it survives reboots and driver updates;
+ * vwifi-connect --mac puts one of the user's choosing there. It has
+ * to differ between machines: two stations with one address on the same
+ * network knock each other off it. */
+static UCHAR g_stationMac[6] = { 0x02, 0x76, 0x77, 0x00, 0x00, 0x01 };
+
+static VOID VwcLoadStationMac(VOID)
+{
+    static UNICODE_STRING name = RTL_CONSTANT_STRING(VWIFI_CONNECT_MAC_VALUE);
+    static UNICODE_STRING path = RTL_CONSTANT_STRING(
+        L"\\Registry\\Machine\\" VWIFI_CONNECT_SERVICE_KEY);
+    union {
+        KEY_VALUE_PARTIAL_INFORMATION info;
+        UCHAR raw[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + 6];
+    } val;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE key;
+    NTSTATUS st;
+    ULONG len, h = 2166136261u, i;
+    struct { UUID id; LARGE_INTEGER ticks, time; } seed;
+
+    InitializeObjectAttributes(&oa, &path,
+                               OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                               NULL, NULL);
+    st = ZwOpenKey(&key, KEY_READ | KEY_WRITE, &oa);
+    if (!NT_SUCCESS(st)) {
+        VWIFI_ERR("station address: cannot open the service key 0x%x", st);
+        key = NULL;
+    }
+    if (key) {
+        st = ZwQueryValueKey(key, &name, KeyValuePartialInformation,
+                             &val, sizeof(val), &len);
+        if (NT_SUCCESS(st) && val.info.Type == REG_BINARY &&
+            val.info.DataLength == 6 && !(val.info.Data[0] & 1) &&
+            (val.info.Data[0] | val.info.Data[1] | val.info.Data[2] |
+             val.info.Data[3] | val.info.Data[4] | val.info.Data[5])) {
+            RtlCopyMemory(g_stationMac, val.info.Data, 6);
+            ZwClose(key);
+            return;
+        }
+    }
+
+    RtlZeroMemory(&seed, sizeof(seed));
+    (VOID)ExUuidCreate(&seed.id);
+    seed.ticks = KeQueryPerformanceCounter(NULL);
+    KeQuerySystemTimePrecise(&seed.time);
+    for (i = 0; i < sizeof(seed); i++) {
+        h = (h ^ ((PUCHAR)&seed)[i]) * 16777619u;       /* FNV-1a */
+    }
+    h ^= h >> 24;
+    g_stationMac[3] = (UCHAR)(h >> 16);
+    g_stationMac[4] = (UCHAR)(h >> 8);
+    g_stationMac[5] = (UCHAR)h;
+
+    if (key) {
+        st = ZwSetValueKey(key, &name, 0, REG_BINARY, g_stationMac, 6);
+        if (!NT_SUCCESS(st))
+            VWIFI_ERR("station address: not saved 0x%x", st);
+        ZwClose(key);
+    }
 }
 
 /* From DriverUnload. No session can exist: an open handle keeps the
@@ -912,6 +968,11 @@ NDIS_STATUS VwifiHwInitialize(_Inout_ PVWIFI_ADAPTER Adapter,
      * to parse, no BAR to map. The register page + arena stand in. */
     UNREFERENCED_PARAMETER(InitParams);
 
+    /* Before a service can attach: it is given this address. */
+    VwcLoadStationMac();
+    RtlCopyMemory(Adapter->PermanentMac, g_stationMac, 6);
+    RtlCopyMemory(Adapter->CurrentMac,   g_stationMac, 6);
+
     st = VwcBackendCreate(g_vwcDriverHandle, Adapter, &regva);
     if (!NT_SUCCESS(st)) {
         VWIFI_ERR("VwcBackendCreate failed 0x%x", st);
@@ -939,8 +1000,6 @@ NDIS_STATUS VwifiHwInitialize(_Inout_ PVWIFI_ADAPTER Adapter,
  */
 static VOID VwcSeedDefaultCaps(_Inout_ PVWIFI_ADAPTER Adapter)
 {
-    static const UCHAR kDefaultMac[6] = { 0x02, 0x76, 0x77, 0x00, 0x00, 0x01 };
-
     RtlZeroMemory(&Adapter->Caps, sizeof(Adapter->Caps));
     Adapter->Caps.abi_version = VWIFI_ABI_VERSION;
     Adapter->Caps.caps = VWIFI_CAP_MONITOR | VWIFI_CAP_INJECT | VWIFI_CAP_STA |
@@ -950,13 +1009,7 @@ static VOID VwcSeedDefaultCaps(_Inout_ PVWIFI_ADAPTER Adapter)
     Adapter->Caps.supported_channels_5  = 0x1FFFFFFULL;    /* 25 UNII channels */
     Adapter->Caps.max_scan_ssids = 4;
     Adapter->Caps.max_bss_entries = 64;
-    RtlCopyMemory(Adapter->Caps.default_mac, kDefaultMac, 6);
-
-    if (!(Adapter->CurrentMac[0] | Adapter->CurrentMac[1] | Adapter->CurrentMac[2] |
-          Adapter->CurrentMac[3] | Adapter->CurrentMac[4] | Adapter->CurrentMac[5])) {
-        RtlCopyMemory(Adapter->PermanentMac, kDefaultMac, 6);
-        RtlCopyMemory(Adapter->CurrentMac,   kDefaultMac, 6);
-    }
+    RtlCopyMemory(Adapter->Caps.default_mac, Adapter->PermanentMac, 6);
     Adapter->CapsValid = TRUE;
 }
 

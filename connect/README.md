@@ -73,7 +73,7 @@ and destroys the radio. If the TCP link drops it reconnects automatically
 | `--server HOST:PORT` | Remote `vwifi-medium` TCP endpoint (its `-t` port). **Required.** IPv6 literals as `[::1]:5000`. |
 | `--ifname NAME` | Netdev name to use, brought up (default `vwm0`). |
 | `--dev NAME` | Data-chardev basename `/dev/NAME` (default `vc-<ifname>`). |
-| `--mac AA:BB:…` | Radio MAC (default: the module derives a stable one from the name). Must be unique on the medium. |
+| `--mac AA:BB:…` | Radio MAC (default: the module derives a stable one from the name). Must be unique on the medium. On Windows the default is made up once per installation, and an address given here is kept from then on; setting a new one restarts the adapter. |
 | `--node-id ID` | Identity on the medium (default `<ifname>@<hostname>`, capped at 31 chars). |
 | `--monitor` | Put the interface in monitor mode after bring-up (needs `iw`). |
 | `--load` | `modprobe vwifi_host` first if `/dev/vwifi-ctl` is absent. |

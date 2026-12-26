@@ -99,10 +99,20 @@
  * same, so this is only for an orderly stop. */
 #define IOCTL_VWIFI_CONNECT_DETACH    VWIFI_CONNECT_IOCTL(3)
 
+/*
+ * The adapter's MAC address: six bytes, REG_BINARY, in the driver's service
+ * key. The driver makes one up if there is none, and reads it each time the
+ * adapter starts, so a change takes an adapter restart.
+ */
+#define VWIFI_CONNECT_SERVICE_NAME  L"vwific"
+#define VWIFI_CONNECT_SERVICE_KEY   \
+    L"SYSTEM\\CurrentControlSet\\Services\\" VWIFI_CONNECT_SERVICE_NAME
+#define VWIFI_CONNECT_MAC_VALUE     L"StationAddress"
+
 /* ---- ATTACH input: identity the service gives the device core ---- */
 struct vwifi_connect_attach_in {
     char     node_id[32];      /* hub hello identity; NUL-terminated */
-    uint8_t  sta_mac[6];       /* 0 => the driver/core derive one */
+    uint8_t  sta_mac[6];       /* not used by the driver: see VWIFI_CONNECT_MAC_VALUE */
     uint8_t  hello_flags;      /* VWIFI_HELLO_FLAG_* (NODE for a TCP uplink) */
     uint8_t  verbose;          /* nonzero: core trace logging on */
 };

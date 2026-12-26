@@ -40,7 +40,10 @@
 #include "vwifi_connect_transport.h"
 #include "backend_win.h"
 #include <wlanapi.h>
+#include <cfgmgr32.h>
 #pragma comment(lib, "wlanapi.lib")
+#pragma comment(lib, "cfgmgr32.lib")
+#pragma comment(lib, "advapi32.lib")
 
 static struct win_backend g_be;
 static struct vwifi_dev  *g_dev;
@@ -61,10 +64,14 @@ static BOOL WINAPI ctrl_handler(DWORD type)
 static int parse_mac(const char *s, uint8_t mac[6])
 {
     unsigned m[6];
-    if (sscanf(s, "%02x:%02x:%02x:%02x:%02x:%02x",
-               &m[0], &m[1], &m[2], &m[3], &m[4], &m[5]) != 6)
+    int end = 0;
+
+    if (sscanf(s, "%2x:%2x:%2x:%2x:%2x:%2x%n",
+               &m[0], &m[1], &m[2], &m[3], &m[4], &m[5], &end) != 6 || s[end])
         return -1;
     for (int i = 0; i < 6; i++) mac[i] = (uint8_t)m[i];
+    /* A station's own address: not a group address, not all zeroes. */
+    if ((mac[0] & 1) || !(m[0] | m[1] | m[2] | m[3] | m[4] | m[5])) return -1;
     return 0;
 }
 
@@ -119,7 +126,17 @@ static DWORD WINAPI rx_proc(LPVOID arg)
         int n = recv(g_be.sock, buf, sizeof(buf), 0);
         if (n <= 0) break;                 /* EOF or error -> link dead */
         EnterCriticalSection(&g_be.lock);
-        vwifi_medium_rx_bytes(g_dev, buf, (size_t)n);
+        /* In pieces the core has room for: it discards what does not fit,
+         * and the framing would never line up again. It always has room
+         * after a piece, as it keeps at most one partial message. */
+        for (int off = 0; off < n; ) {
+            size_t room = vwifi_medium_rx_space(g_dev);
+            size_t part = (size_t)(n - off) < room ? (size_t)(n - off) : room;
+
+            if (part == 0) break;
+            vwifi_medium_rx_bytes(g_dev, buf + off, part);
+            off += (int)part;
+        }
         LeaveCriticalSection(&g_be.lock);
     }
     SetEvent(g_linkdead_event);
@@ -193,11 +210,62 @@ static void request_scan(void)
     WlanCloseHandle(wlan, NULL);
 }
 
+/* Stop and start our adapter (no other): it reads its address when it
+ * starts, and so does Windows. */
+static bool restart_adapter(void)
+{
+    static const wchar_t svc[] = VWIFI_CONNECT_SERVICE_NAME;
+    const ULONG flags = CM_GETIDLIST_FILTER_SERVICE | CM_GETIDLIST_FILTER_PRESENT;
+    ULONG len = 0;
+    wchar_t *ids;
+    bool ok = false;
+
+    if (CM_Get_Device_ID_List_SizeW(&len, svc, flags) != CR_SUCCESS || len < 2)
+        return false;
+    ids = calloc(len, sizeof(*ids));
+    if (!ids) return false;
+    if (CM_Get_Device_ID_ListW(svc, ids, len, flags) == CR_SUCCESS) {
+        for (wchar_t *id = ids; *id; id += wcslen(id) + 1) {
+            DEVINST dev;
+
+            if (CM_Locate_DevNodeW(&dev, id, CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS)
+                continue;
+            ok = CM_Disable_DevNode(dev, 0) == CR_SUCCESS;
+            if (CM_Enable_DevNode(dev, 0) != CR_SUCCESS) ok = false;
+        }
+    }
+    free(ids);
+    return ok;
+}
+
+/* --mac: keep the address where the driver keeps its own. Returns true if
+ * that changed anything, so that the adapter has to restart. */
+static bool store_mac(const uint8_t mac[6])
+{
+    uint8_t cur[6];
+    DWORD n = sizeof(cur);
+    LONG err;
+
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, VWIFI_CONNECT_SERVICE_KEY,
+                     VWIFI_CONNECT_MAC_VALUE, RRF_RT_REG_BINARY, NULL,
+                     cur, &n) == ERROR_SUCCESS &&
+        n == sizeof(cur) && memcmp(cur, mac, sizeof(cur)) == 0)
+        return false;
+    err = RegSetKeyValueW(HKEY_LOCAL_MACHINE, VWIFI_CONNECT_SERVICE_KEY,
+                          VWIFI_CONNECT_MAC_VALUE, REG_BINARY, mac, 6);
+    if (err != ERROR_SUCCESS) {
+        fprintf(stderr, "vwifi-connect: cannot set the MAC (%ld); "
+                "keeping the adapter's own\n", err);
+        return false;
+    }
+    return true;
+}
+
 /* One attachment to the driver, from opening it until the adapter goes
  * away, we are told to stop, or (with --once) the medium drops. Returns
  * false if it never attached. */
 static bool run_session(struct vwifi_connect_attach_in *ain,
-                        const char *server, int once)
+                        const char *server, int once, bool *restarted)
 {
     struct vwifi_connect_attach_out aout;
     struct vwifi_backend_ops ops;
@@ -228,6 +296,25 @@ static bool run_session(struct vwifi_connect_attach_in *ain,
         return false;
     }
     say_once("", 0);
+
+    /* Only now, attached: the adapter is ours to restart, not another
+     * vwifi-connect's. */
+    if (ain->sta_mac[0] | ain->sta_mac[1] | ain->sta_mac[2] |
+        ain->sta_mac[3] | ain->sta_mac[4] | ain->sta_mac[5]) {
+        bool changed = store_mac(ain->sta_mac);
+
+        memset(ain->sta_mac, 0, sizeof(ain->sta_mac));      /* once */
+        if (changed) {
+            CloseHandle(g_be.driver);
+            CloseHandle(ev);
+            fprintf(stderr, "vwifi-connect: MAC set; restarting the adapter\n");
+            if (!restart_adapter())
+                fprintf(stderr, "vwifi-connect: the adapter did not restart; "
+                        "the MAC applies when it next does\n");
+            *restarted = true;
+            return true;
+        }
+    }
 
     g_be.regs       = (volatile uint32_t *)(uintptr_t)aout.reg_user_va;
     g_be.arena      = (uint8_t *)(uintptr_t)aout.arena_user_va;
@@ -316,7 +403,8 @@ static void usage(const char *p)
         "Usage: %s --server HOST:PORT [options]\n"
         "  --server HOST:PORT  remote vwifi-medium TCP endpoint (its -t port). Required.\n"
         "  --node-id ID        identity on the medium (default: the computer name)\n"
-        "  --mac AA:BB:..      station MAC (default: derived by the driver/core)\n"
+        "  --mac AA:BB:..      station MAC, kept from then on; must be unique on\n"
+        "                      the medium (default: one made up at installation)\n"
         "  --once              exit instead of waiting or reconnecting\n"
         "  --verbose           core trace logging\n"
         "  -h                  this help\n", p);
@@ -367,9 +455,10 @@ int main(int argc, char **argv)
     /* The adapter may not be there yet, and may come and go: installed
      * later, disabled and enabled, updated. Keep at it. */
     for (;;) {
-        bool attached = run_session(&ain, server, once);
+        bool restarted = false;
+        bool attached = run_session(&ain, server, once, &restarted);
 
-        if (once) { if (!attached) return 1; break; }
+        if (once && !restarted) { if (!attached) return 1; break; }
         if (stopping(attached ? 500 : 2000)) break;
     }
 
