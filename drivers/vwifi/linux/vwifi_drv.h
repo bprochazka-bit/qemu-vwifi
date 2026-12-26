@@ -171,6 +171,10 @@ struct vwifi_priv {
 	u32			 conn_freq;
 	u8			 conn_ssid[IEEE80211_MAX_SSID_LEN];
 	u8			 conn_ssid_len;
+	/* SAE: the BSS whose authentication userspace is running for us
+	 * (cfg80211 external auth), and where to stamp its frames. */
+	u8			 sae_bssid[ETH_ALEN];
+	struct work_struct	 sae_work;
 
 	/* Advertised TX power, in dBm. The medium models path loss from
 	 * node positions and per-node TX power set on the hub's control
@@ -214,6 +218,7 @@ const struct cfg80211_ops *vwifi_cfg80211_ops_get(void);
 struct cfg80211_scan_request *vwifi_scan_claim(struct vwifi_priv *p);
 void vwifi_scan_timeout_fn(struct work_struct *work);
 void vwifi_scan_abort(struct vwifi_priv *p);
+void vwifi_sae_start_fn(struct work_struct *work);
 void vwifi_signal_update(struct vwifi_priv *p, s8 rssi);
 int  vwifi_cfg80211_init(struct vwifi_priv *p);
 void vwifi_cfg80211_deinit(struct vwifi_priv *p);

@@ -385,10 +385,19 @@ real CRC-32 here would be easy and pointless — it would be a value this
 driver computed, not the one a transmitter sent, so it could never fail
 and would carry no information.
 
+## WPA3-Personal
+
+Works with `wpa_supplicant`, including hash-to-element, PMF and WPA2/WPA3
+transition networks. The driver asks userspace to run SAE (cfg80211
+external authentication); the device relays the frames, then associates,
+and handles protected management frames itself. It is offered only when
+the device reports `VWIFI_CAP_SAE_MFP`, so an older QEMU simply shows no
+WPA3 support. GCMP-256 (WPA3-Enterprise 192-bit) is not implemented.
+
 ## Not done yet
 
 - **SoftAP.** `START_AP`/`STOP_AP` exist in the ABI and the device
   implements them; no `.start_ap` here yet.
-- **Management frame TX/RX to userspace.** Needed for SAE (WPA3). The
-  device already reports `EV_MGMT_RX`; the handler is a stub.
+- **General management frame TX/RX to userspace.** Only SAE
+  authentication frames are carried (see below). `EV_MGMT_RX` is a stub.
 - **Multiple interfaces.** One netdev per device, one device per wiphy.

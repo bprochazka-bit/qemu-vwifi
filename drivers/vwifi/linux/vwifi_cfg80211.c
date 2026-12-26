@@ -167,6 +167,7 @@ static u16 vwifi_cipher_from_nl(u32 suite)
 	case WLAN_CIPHER_SUITE_TKIP:	return VWIFI_CIPHER_TKIP;
 	case WLAN_CIPHER_SUITE_CCMP:	return VWIFI_CIPHER_CCMP128;
 	case WLAN_CIPHER_SUITE_GCMP_256:return VWIFI_CIPHER_GCMP256;
+	case WLAN_CIPHER_SUITE_AES_CMAC:return VWIFI_CIPHER_BIP_CMAC128;
 	default:			return VWIFI_CIPHER_NONE;
 	}
 }
@@ -467,6 +468,9 @@ static int vwifi_op_connect(struct wiphy *wiphy, struct net_device *ndev,
 		vwifi_akm_from_nl(sme->crypto.akm_suites[0]) :
 		VWIFI_AKM_NONE;
 
+	if (sme->mfp != NL80211_MFP_NO)
+		req->flags |= VWIFI_CONNECT_F_MFP;
+
 	if (sme->ie_len) {
 		req->assoc_ie_len = sme->ie_len;
 		memcpy(buf + sizeof(*req), sme->ie, sme->ie_len);
@@ -502,6 +506,124 @@ static int vwifi_op_connect(struct wiphy *wiphy, struct net_device *ndev,
 	 * failure -- which desynchronizes wpa_supplicant's state machine.
 	 */
 	return ret;
+}
+
+/* ============================================================
+ * SAE (WPA3-Personal), by cfg80211 external authentication
+ *
+ * The device cannot compute SAE and neither can this driver, so
+ * wpa_supplicant does: we ask it to with an EXTERNAL_AUTH event, it
+ * sends its Commit and Confirm through .mgmt_tx, the AP's come back as
+ * received management frames, and .external_auth delivers the verdict.
+ * The device then associates. See struct vwifi_sae_auth.
+ * ============================================================ */
+
+static int vwifi_sae_send(struct vwifi_priv *p, u16 transaction, u16 status,
+			  const u8 *body, u16 body_len)
+{
+	struct vwifi_sae_auth *a;
+	int ret;
+
+	a = kzalloc(sizeof(*a) + body_len, GFP_KERNEL);
+	if (!a)
+		return -ENOMEM;
+	ether_addr_copy(a->bssid, p->sae_bssid);
+	a->transaction = transaction;
+	a->status = status;
+	a->body_len = body_len;
+	if (body_len)
+		memcpy(a + 1, body, body_len);
+	ret = vwifi_ctrl_cmd(p, VWIFI_OP_SAE_AUTH, a, sizeof(*a) + body_len,
+			     NULL, 0, NULL);
+	kfree(a);
+	return ret;
+}
+
+static int vwifi_op_external_auth(struct wiphy *wiphy, struct net_device *ndev,
+				  struct cfg80211_external_auth_params *params)
+{
+	return vwifi_sae_send(wiphy_priv(wiphy), 0, params->status, NULL, 0);
+}
+
+/* SAE authentication frames only; the device builds everything else. */
+static int vwifi_op_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
+			    struct cfg80211_mgmt_tx_params *params, u64 *cookie)
+{
+	struct vwifi_priv *p = wiphy_priv(wiphy);
+	const struct ieee80211_mgmt *m = (const void *)params->buf;
+	const size_t hdr = offsetof(struct ieee80211_mgmt, u.auth.variable);
+	u16 seq;
+	int ret;
+
+	if (params->len < hdr || !ieee80211_is_auth(m->frame_control) ||
+	    le16_to_cpu(m->u.auth.auth_alg) != WLAN_AUTH_SAE)
+		return -EOPNOTSUPP;
+	seq = le16_to_cpu(m->u.auth.auth_transaction);
+	if (seq != 1 && seq != 2)
+		return -EINVAL;
+
+	ret = vwifi_sae_send(p, seq, le16_to_cpu(m->u.auth.status_code),
+			     params->buf + hdr, params->len - hdr);
+	if (ret)
+		return ret;
+
+	*cookie = get_random_u32() | 1;
+	if (!params->dont_wait_for_ack)
+		cfg80211_mgmt_tx_status(wdev, *cookie, params->buf,
+					params->len, true, GFP_KERNEL);
+	return 0;
+}
+
+/*
+ * Ask userspace to authenticate. cfg80211 addresses the request to
+ * whoever owns the connect, which nl80211 records only once .connect has
+ * returned -- and the device asks from inside it. Taking the wiphy lock
+ * waits for that; it cannot be done in the event handler, because
+ * .connect holds the lock while it waits for the response queue.
+ */
+void vwifi_sae_start_fn(struct work_struct *work)
+{
+	struct vwifi_priv *p = container_of(work, struct vwifi_priv, sae_work);
+	struct cfg80211_external_auth_params ea = {};
+	int ret = -ENOTCONN;
+
+	wiphy_lock(p->wiphy);
+	if (p->connecting && p->ndev) {
+		ea.action = NL80211_EXTERNAL_AUTH_START;
+		ether_addr_copy(ea.bssid, p->sae_bssid);
+		ea.ssid.ssid_len = p->conn_ssid_len;
+		memcpy(ea.ssid.ssid, p->conn_ssid, p->conn_ssid_len);
+		ea.key_mgmt_suite = WLAN_AKM_SUITE_SAE;
+		ret = cfg80211_external_auth_request(p->ndev, &ea, GFP_KERNEL);
+	}
+	wiphy_unlock(p->wiphy);
+	if (ret)
+		dev_warn(p->dev, "SAE: could not ask userspace to authenticate: %d\n",
+			 ret);
+}
+
+static void handle_sae(struct vwifi_priv *p, const void *payload, u32 len)
+{
+	const struct vwifi_sae_ev *ev = payload;
+
+	if (len < sizeof(*ev) || len < sizeof(*ev) + ev->frame_len || !p->ndev)
+		return;
+
+	switch (ev->kind) {
+	case VWIFI_SAE_EV_COMMIT_NEEDED:
+		ether_addr_copy(p->sae_bssid, ev->bssid);
+		schedule_work(&p->sae_work);
+		break;
+	case VWIFI_SAE_EV_COMMIT_RX:
+	case VWIFI_SAE_EV_CONFIRM_RX:
+		cfg80211_rx_mgmt(&p->wdev, p->conn_freq, 0,
+				 (const u8 *)(ev + 1), ev->frame_len, 0);
+		break;
+	default:
+		/* CONFIRM_RESEND: wpa_supplicant has its own retransmit
+		 * timer. ERROR: an ASSOC_RESULT follows and says so. */
+		break;
+	}
 }
 
 static int vwifi_op_disconnect(struct wiphy *wiphy, struct net_device *ndev,
@@ -798,6 +920,8 @@ static const struct cfg80211_ops vwifi_cfg80211_ops = {
 	.abort_scan		= vwifi_op_abort_scan,
 	.connect		= vwifi_op_connect,
 	.disconnect		= vwifi_op_disconnect,
+	.external_auth		= vwifi_op_external_auth,
+	.mgmt_tx		= vwifi_op_mgmt_tx,
 	.add_key		= vwifi_op_add_key,
 	.del_key		= vwifi_op_del_key,
 	.set_default_key	= vwifi_op_set_default_key,
@@ -1046,10 +1170,12 @@ void vwifi_handle_event(struct vwifi_priv *p, u16 event,
 	case VWIFI_EV_LINK_STATE:
 		handle_link_state(p, payload, len);
 		break;
+	case VWIFI_EV_SAE_AUTH:
+		handle_sae(p, payload, len);
+		break;
 	case VWIFI_EV_MGMT_RX:
-		/* Only needed once this driver reports management frames to
-		 * userspace (SAE, ANQP). STA-mode association is handled in
-		 * the device, so nothing to do yet. */
+		/* Only needed for things like ANQP. STA-mode association is
+		 * handled in the device, so nothing to do yet. */
 		break;
 	default:
 		dev_dbg(p->dev, "unhandled event 0x%04x\n", event);
@@ -1081,9 +1207,18 @@ void vwifi_handle_event(struct vwifi_priv *p, u16 event,
 
 static const u32 vwifi_cipher_suites[] = {
 	WLAN_CIPHER_SUITE_CCMP,
-	WLAN_CIPHER_SUITE_GCMP_256,	/* only exposed with VWIFI_CAP_WPA3 */
+	WLAN_CIPHER_SUITE_AES_CMAC,	/* only with VWIFI_CAP_SAE_MFP */
 };
 #define VWIFI_N_CIPHERS_BASE 1
+
+/* Authentication frames, both ways, for SAE. */
+static const struct ieee80211_txrx_stypes
+vwifi_mgmt_stypes[NUM_NL80211_IFTYPES] = {
+	[NL80211_IFTYPE_STATION] = {
+		.tx = BIT(IEEE80211_STYPE_AUTH >> 4),
+		.rx = BIT(IEEE80211_STYPE_AUTH >> 4),
+	},
+};
 
 int vwifi_cfg80211_init(struct vwifi_priv *p)
 {
@@ -1126,8 +1261,12 @@ int vwifi_cfg80211_init(struct vwifi_priv *p)
 	if (p->caps.caps & VWIFI_CAP_MONITOR)
 		p->wiphy->interface_modes |= BIT(NL80211_IFTYPE_MONITOR);
 	p->wiphy->cipher_suites = vwifi_cipher_suites;
-	p->wiphy->n_cipher_suites = (p->caps.caps & VWIFI_CAP_WPA3) ?
-		ARRAY_SIZE(vwifi_cipher_suites) : VWIFI_N_CIPHERS_BASE;
+	p->wiphy->n_cipher_suites = VWIFI_N_CIPHERS_BASE;
+	if (p->caps.caps & VWIFI_CAP_SAE_MFP) {
+		p->wiphy->n_cipher_suites = ARRAY_SIZE(vwifi_cipher_suites);
+		p->wiphy->features |= NL80211_FEATURE_SAE;
+		p->wiphy->mgmt_stypes = vwifi_mgmt_stypes;
+	}
 
 	/*
 	 * Settle the station address BEFORE registering the wiphy.
@@ -1215,6 +1354,7 @@ void vwifi_cfg80211_deinit(struct vwifi_priv *p)
 {
 	struct cfg80211_bss *bss;
 
+	cancel_work_sync(&p->sae_work);
 	if (p->ndev) {
 		unregister_netdev(p->ndev);
 		p->ndev = NULL;
