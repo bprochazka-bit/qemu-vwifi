@@ -480,6 +480,52 @@ claimed:
  * indication below.
  * ============================================================ */
 
+/* A plaintext EAPOL (802.1X) MPDU -- the traffic of the 4-way handshake.
+ *
+ * On a secure association the controlled port stays shut until the
+ * pairwise key is installed, but the UNcontrolled port has to carry
+ * EAPOL before any key exists or the handshake can never run. This is
+ * the one EtherType that must reach the OS supplicant while the peer is
+ * still unconfigured, so the RX hold in VwifiTalRxIndicate lets it past.
+ *
+ * The frame is a raw 802.11 MPDU (see the frame-format contract in
+ * vwifi_drv.h): data type, header 24 bytes, +2 if QoS, then an LLC/SNAP
+ * header (AA AA 03 00 00 00) and the EtherType. A Protected frame is
+ * not it -- its payload is ciphertext, not a readable SNAP header, and
+ * the handshake's EAPOL arrives unprotected because no key exists yet.
+ * Offsets are computed, never assumed: reading bytes 12-13 as an
+ * EtherType is the 802.3 mistake the contract warns about. */
+static BOOLEAN
+VwifiMpduIsPlaintextEapol(_In_ PNET_BUFFER_LIST Nbl)
+{
+    PNET_BUFFER nb = NET_BUFFER_LIST_FIRST_NB(Nbl);
+    UCHAR local[40];
+    PUCHAR f;
+    ULONG len, grab, hdr;
+
+    if (nb == NULL) return FALSE;
+    len = NET_BUFFER_DATA_LENGTH(nb);
+    if (len < 24 + 8) return FALSE;              /* too short for hdr+SNAP */
+
+    grab = (len < sizeof(local)) ? len : sizeof(local);
+    f = NdisGetDataBuffer(nb, grab, local, 1, 0);
+    if (f == NULL) return FALSE;
+
+    if (((f[0] >> 2) & 0x3) != 2) return FALSE;  /* not a data frame */
+    if (f[1] & 0x40) return FALSE;               /* Protected: ciphertext */
+
+    hdr = 24;
+    if (f[0] & 0x80) hdr += 2;                    /* QoS data: +QoS control */
+    if (grab < hdr + 8) return FALSE;
+
+    if (f[hdr]   == 0xAA && f[hdr+1] == 0xAA && f[hdr+2] == 0x03 &&
+        f[hdr+3] == 0x00 && f[hdr+4] == 0x00 && f[hdr+5] == 0x00) {
+        USHORT et = (USHORT)(((USHORT)f[hdr+6] << 8) | f[hdr+7]);
+        return (et == 0x888E);                    /* ETHERTYPE_EAPOL */
+    }
+    return FALSE;
+}
+
 VOID
 VwifiTalRxIndicate(_Inout_ PVWIFI_ADAPTER Adapter,
                    _In_ PNET_BUFFER_LIST Nbl,
@@ -569,11 +615,30 @@ VwifiTalRxIndicate(_Inout_ PVWIFI_ADAPTER Adapter,
         PVWIFI_PEER peer = VwifiPeerFind(Adapter, PeerId);
 
         if (peer != NULL && !peer->Configured) {
-            VWIFI_TAL_FIRST(4, "TAL rx: holding %u frame(s) for peer %u tid "
-                               "%u -- the component has not configured this "
-                               "peer for data yet",
-                            Adapter->RxQueueCount, PeerId, ExTid);
-            return;
+            /* EAPOL is the exception, and the reason the handshake can
+             * run at all. The controlled port is closed until the peer
+             * is configured for data, but on WPA2 the component never
+             * configures it until the pairwise key is installed -- and
+             * that key is the OUTPUT of a handshake whose EAPOL-Key
+             * frames are arriving right now. Held like everything else,
+             * message 1 sits in the queue while the OS times the
+             * four-way out and disconnects (seen: four held frames, then
+             * a peer-initiated disassociation ~4 s later). Indicated, it
+             * reaches the in-kernel supplicant and the handshake
+             * proceeds; data frames stay held until Configured, so the
+             * controlled port is still shut to everything but EAPOL. */
+            if (VwifiMpduIsPlaintextEapol(Nbl)) {
+                VWIFI_INFO("TAL rx: peer %u not configured for data yet, but "
+                           "this frame is EAPOL -- indicating it now so the "
+                           "4-way handshake can run (controlled port stays "
+                           "closed to data)", PeerId);
+            } else {
+                VWIFI_TAL_FIRST(4, "TAL rx: holding %u frame(s) for peer %u tid "
+                                   "%u -- the component has not configured this "
+                                   "peer for data yet",
+                                Adapter->RxQueueCount, PeerId, ExTid);
+                return;
+            }
         }
     }
 

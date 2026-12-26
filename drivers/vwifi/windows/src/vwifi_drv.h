@@ -479,6 +479,16 @@ typedef struct _VWIFI_ADAPTER
      * for the work item that can actually send it. -1 (or any negative)
      * means nothing is pending. See VwifiTalApplyOpMode. */
     volatile LONG       PendingOpMode;
+    /* The last operation mode the TAL asked VwifiTalApplyOpMode to set,
+     * recorded even when the control send failed (e.g. the vwifi-connect
+     * software backend has no userspace service attached yet, so the
+     * bring-up SET_OP_MODE times out). A -1 means the TAL has not asked.
+     * The connect component's post-attach worker replays this once the
+     * service attaches, so an adapter that associated while stuck in
+     * VWIFI_MODE_IDLE lands in the mode the stack actually wanted and its
+     * RX demux routes data frames up. Harmless for the PCI driver, whose
+     * SET_OP_MODE always succeeds so OpMode already equals it. */
+    volatile LONG       DesiredOpMode;
     ULONG               RawFilter;      /* VWIFI_RAW_F_* */
     USHORT              CurrentFreq;    /* MHz */
 
@@ -505,6 +515,12 @@ typedef struct _VWIFI_ADAPTER
      * answered. See the refusal in the device's op_scan and the
      * release in VwifiScanReleaseDeferred. */
     BOOLEAN             HandshakePending;
+
+    /* PCI interrupts (hardware.c). IrqMask is what the mask register
+     * should hold; DpcPending counts interrupts per vector that a DPC
+     * still has to account for, and keeps one DPC per vector running. */
+    volatile LONG IrqMask;
+    volatile LONG DpcPending[VWIFI_NUM_VECTORS];
 
     /* WDI peers. See wdi_peer.c.
      *
@@ -619,6 +635,24 @@ typedef struct _VWIFI_ADAPTER
  * MMIO register helpers (memory-mapped, little-endian)
  * ============================================================ */
 
+#ifdef VWIFI_CONNECT
+/*
+ * Software-backend seam (vwifi-connect.sys only). The lower half is a
+ * userspace service, not a PCI device, so the register page is ordinary
+ * RAM and the device never sees a write by itself. VwifiWrite32 below
+ * additionally hands every write to VwifiBackendDoorbell, which queues it
+ * for the service's PUMP IOCTL; the service replays it with
+ * vwifi_reg_write(), which is where the device core does ring work. This
+ * is the one change the reused upper/lower-half sources need, and it is
+ * invisible to the PCI driver (which never defines VWIFI_CONNECT).
+ * Both are defined in connect/windows/driver/src/backend_service.c.
+ */
+VOID VwifiBackendDoorbell(_In_ ULONG Offset, _In_ ULONG Value);
+VOID VwcSetDriverHandle(_In_ NDIS_HANDLE DriverHandle);
+VOID VwcDriverUnload(VOID);
+BOOLEAN VwcServiceReady(VOID);
+#endif
+
 FORCEINLINE ULONG
 VwifiRead32(_In_ PVWIFI_ADAPTER Adapter, _In_ ULONG Offset)
 {
@@ -631,6 +665,9 @@ VwifiWrite32(_In_ PVWIFI_ADAPTER Adapter, _In_ ULONG Offset, _In_ ULONG Value)
 {
     WRITE_REGISTER_ULONG(
         (PULONG)((PUCHAR)Adapter->MmioVirtualAddress + Offset), Value);
+#ifdef VWIFI_CONNECT
+    VwifiBackendDoorbell(Offset, Value);
+#endif
 }
 
 /* ============================================================
@@ -646,6 +683,8 @@ VwifiWrite32(_In_ PVWIFI_ADAPTER Adapter, _In_ ULONG Offset, _In_ ULONG Value)
 DRIVER_INITIALIZE DriverEntry;
 MINIPORT_UNLOAD VwifiDriverUnload;
 MINIPORT_OID_REQUEST VwifiOidRequest;
+MINIPORT_DIRECT_OID_REQUEST VwifiDirectOidRequest;
+MINIPORT_CANCEL_DIRECT_OID_REQUEST VwifiCancelDirectOidRequest;
 
 /* Adapter lifetime. In the WDI model these are driven by the WDI
  * control-path handlers below, not by MiniportInitializeEx: the WLAN
@@ -744,6 +783,16 @@ NDIS_STATUS VwifiCtrlSendSync(_Inout_ PVWIFI_ADAPTER Adapter,
                                   VOID *OutPayload,
                               _Inout_ ULONG *OutLen);
 
+/* Fail every request still waiting for an answer: the device is gone. */
+VOID VwifiCtrlFailPending(_Inout_ PVWIFI_ADAPTER Adapter);
+
+/* The same without waiting, for callers at DISPATCH_LEVEL. The device's
+ * answer is discarded; it reports what matters as events. */
+NDIS_STATUS VwifiCtrlPost(_Inout_ PVWIFI_ADAPTER Adapter,
+                          _In_ USHORT Opcode,
+                          _In_reads_bytes_(InLen) const VOID *InPayload,
+                          _In_ ULONG InLen);
+
 /* DPC-context consumer: drain all response descriptors, wake
  * any pending requesters, dispatch events. */
 VOID VwifiCtrlRspDrain(_Inout_ PVWIFI_ADAPTER Adapter);
@@ -804,16 +853,10 @@ NDIS_STATUS VwifiHandleTaskChangeOpMode(_Inout_ PVWIFI_ADAPTER Adapter,
                                         _In_ PNDIS_OID_REQUEST Req);
 
 /* Accept a WDI task: write the M2 into the OID's output buffer with a
- * Status of SUCCESS, and return NDIS_STATUS_INDICATION_REQUIRED as the
- * OID's own status.
- *
- * Those are two different fields and both matter. Every task handler
- * must return through this rather than a status of its own. Completing
- * the OID with SUCCESS instead -- tried for one build -- makes wdiwifi
- * treat the scan as already finished, so it polls an empty BSS cache
- * ten times and stops merging scan tasks. See oids.c for the
- * measurement, and for why NDIS_STATUS_PENDING is the next thing to
- * try. */
+ * Status of SUCCESS and return SUCCESS: "started". Anything else,
+ * NDIS_STATUS_INDICATION_REQUIRED included, and wdiwifi abandons the
+ * job. Every task handler but the scan's returns through this. See
+ * oids.c. */
 NDIS_STATUS VwifiWdiTaskAccepted(_In_ PNDIS_OID_REQUEST Req);
 
 /* Accept a task and leave its OID outstanding: write the M2, return
@@ -887,6 +930,8 @@ NDIS_STATUS VwifiHandleTaskDisconnect(_Inout_ PVWIFI_ADAPTER Adapter,
  * DISCONNECT_COMPLETE. For the heartbeat. */
 #define VWIFI_TASK_CONNECT_PENDING     0x1
 #define VWIFI_TASK_DISCONNECT_PENDING  0x2
+/* The pending connect is an SAE one: the OS still owes it parameters. */
+#define VWIFI_TASK_SAE_PENDING         0x4u
 ULONG       VwifiConnectTaskState(_In_ PVWIFI_ADAPTER Adapter);
 
 /* Rate-limited tracing for the per-frame handlers.
@@ -996,6 +1041,7 @@ VOID        VwifiTalRxFlushQueued(_Inout_ PVWIFI_ADAPTER Adapter);
  * released when the component calls back through
  * VwifiPeerOnDeleteConfirm. VwifiPeerForgetAll skips both, for
  * teardown once the data-path API is no longer callable. */
+BOOLEAN     VwifiPeerAnyConfigured(_In_ PVWIFI_ADAPTER Adapter);
 NDIS_STATUS VwifiPeerCreate(_Inout_ PVWIFI_ADAPTER Adapter,
                             _In_ WDI_PORT_ID WdiPortId,
                             _In_reads_bytes_(6) const UCHAR *Mac,
@@ -1020,6 +1066,13 @@ VOID        VwifiConnectOnAssocResult(_Inout_ PVWIFI_ADAPTER Adapter,
 VOID        VwifiConnectOnDisconnected(_Inout_ PVWIFI_ADAPTER Adapter,
                                        _In_reads_bytes_(PayloadLen) const VOID *Payload,
                                        _In_ ULONG PayloadLen);
+/* WPA3: the AP's half of the SAE exchange going up, the OS's going down.
+ * The handler runs at <= DISPATCH_LEVEL and never waits. */
+VOID        VwifiConnectOnSaeEvent(_Inout_ PVWIFI_ADAPTER Adapter,
+                                   _In_reads_bytes_(PayloadLen) const VOID *Payload,
+                                   _In_ ULONG PayloadLen);
+NDIS_STATUS VwifiHandleSetSaeAuthParams(_Inout_ PVWIFI_ADAPTER Adapter,
+                                        _In_ PNDIS_OID_REQUEST Req);
 
 /* wdi_keys.c — Phase 4 cipher keys. */
 NDIS_STATUS VwifiHandleAddCipherKeys(_Inout_ PVWIFI_ADAPTER Adapter,

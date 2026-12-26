@@ -1,0 +1,140 @@
+--- a/drivers/net/wireless/mediatek/mt76/mt76.h
++++ b/drivers/net/wireless/mediatek/mt76/mt76.h
+@@ -429,6 +429,10 @@
+ #define MT_TX_CB_DMA_DONE		BIT(0)
+ #define MT_TX_CB_TXS_DONE		BIT(1)
+ #define MT_TX_CB_TXS_FAILED		BIT(2)
++/* info->control.flags had IEEE80211_TX_CTRL_RATE_INJECT. Kept here because
++ * struct mt76_tx_cb overlays control.flags in the tx_info union, and
++ * mt76_tx_status_skb_add() clears it before the TX descriptor is written. */
++#define MT_TX_CB_RATE_INJECT		BIT(3)
+ 
+ #define MT_PACKET_ID_MASK		GENMASK(6, 0)
+ #define MT_PACKET_ID_NO_ACK		0
+--- a/drivers/net/wireless/mediatek/mt76/tx.c
++++ b/drivers/net/wireless/mediatek/mt76/tx.c
+@@ -125,9 +125,12 @@
+ 	struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)skb->data;
+ 	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
+ 	struct mt76_tx_cb *cb = mt76_tx_skb_cb(skb);
++	bool rate_inject = info->control.flags & IEEE80211_TX_CTRL_RATE_INJECT;
+ 	int pid;
+ 
+ 	memset(cb, 0, sizeof(*cb));
++	if (rate_inject)
++		cb->flags = MT_TX_CB_RATE_INJECT;
+ 
+ 	if (!wcid)
+ 		return MT_PACKET_ID_NO_ACK;
+--- a/drivers/net/wireless/mediatek/mt76/mt76_connac_mac.c
++++ b/drivers/net/wireless/mediatek/mt76/mt76_connac_mac.c
+@@ -475,6 +475,73 @@
+ 	}
+ }
+ 
++/*
++ * A frame injected on a monitor interface may carry a radiotap rate, which
++ * mac80211 parses into info->control.rates[0] and flags with
++ * IEEE80211_TX_CTRL_RATE_INJECT. Translate it into a TXD fixed rate: the
++ * TX_RATE word (mode/nss/idx) plus the TXD6 GI, LDPC and bandwidth bits.
++ * Returns false (keep the driver's own choice) if there is no usable rate.
++ */
++static bool
++mt76_connac2_inject_rate(struct mt76_phy *mphy, struct sk_buff *skb,
++			 struct ieee80211_tx_info *info, u16 *rate, u32 *txd6)
++{
++	struct ieee80211_tx_rate *r = &info->control.rates[0];
++	u8 mode, idx, nss = 0, bw = 0;
++
++	/* Only the copy mt76_tx_status_skb_add() saved: by now
++	 * info->control.flags shares memory with struct mt76_tx_cb (its low
++	 * bits hold the wcid index), so testing it directly would misfire. */
++	if (!(mt76_tx_skb_cb(skb)->flags & MT_TX_CB_RATE_INJECT))
++		return false;
++	if (r->idx < 0)
++		return false;
++
++	if (r->flags & IEEE80211_TX_RC_VHT_MCS) {
++		mode = MT_PHY_TYPE_VHT;
++		idx = ieee80211_rate_get_vht_mcs(r);
++		/* TXS decodes this field as nss - 1 */
++		nss = ieee80211_rate_get_vht_nss(r) - 1;
++	} else if (r->flags & IEEE80211_TX_RC_MCS) {
++		/* HT: the index carries the streams (MCS 0..31), nss stays 0,
++		 * as in mt76_connac2_mac_tx_rate_val()'s bitrate-mask path. */
++		mode = MT_PHY_TYPE_HT;
++		idx = r->idx;
++	} else {
++		struct ieee80211_supported_band *sband;
++		u16 hw;
++
++		sband = mphy->hw->wiphy->bands[info->band];
++		if (!sband || r->idx >= sband->n_bitrates)
++			return false;
++		/* mt76_rates[]: hw_value = (MT_PHY_TYPE_CCK/OFDM << 8) | idx */
++		hw = sband->bitrates[r->idx].hw_value;
++		mode = hw >> 8;
++		idx = hw & 0xff;
++	}
++
++	if (r->flags & IEEE80211_TX_RC_160_MHZ_WIDTH)
++		bw = 3;
++	else if (r->flags & IEEE80211_TX_RC_80_MHZ_WIDTH)
++		bw = 2;
++	else if (r->flags & IEEE80211_TX_RC_40_MHZ_WIDTH)
++		bw = 1;
++
++	*rate = FIELD_PREP(MT_TX_RATE_NSS, nss) |
++		FIELD_PREP(MT_TX_RATE_IDX, idx) |
++		FIELD_PREP(MT_TX_RATE_MODE, mode);
++	if (info->flags & IEEE80211_TX_CTL_STBC)
++		*rate |= MT_TX_RATE_STBC;
++
++	*txd6 = FIELD_PREP(MT_TXD6_BW, bw);
++	if (r->flags & IEEE80211_TX_RC_SHORT_GI)
++		*txd6 |= FIELD_PREP(MT_TXD6_SGI, 1);
++	if (info->flags & IEEE80211_TX_CTL_LDPC)
++		*txd6 |= MT_TXD6_LDPC;
++
++	return true;
++}
++
+ void mt76_connac2_mac_write_txwi(struct mt76_dev *dev, __le32 *txwi,
+ 				 struct sk_buff *skb, struct mt76_wcid *wcid,
+ 				 struct ieee80211_key_conf *key, int pid,
+@@ -492,6 +559,9 @@
+ 	bool inband_disc = !!(changed & (BSS_CHANGED_UNSOL_BCAST_PROBE_RESP |
+ 					 BSS_CHANGED_FILS_DISCOVERY));
+ 	bool amsdu_en = wcid->amsdu;
++	u16 inject_rate = 0;
++	u32 inject_txd6 = 0;
++	bool inject;
+ 
+ 	if (vif) {
+ 		struct mt76_vif *mvif = (struct mt76_vif *)vif->drv_priv;
+@@ -565,14 +635,23 @@
+ 	else
+ 		mt76_connac2_mac_write_txwi_80211(dev, txwi, skb, key);
+ 
++	/* Injected frame with a radiotap rate: always a fixed rate, also for
++	 * unicast data (which otherwise goes to firmware rate control). */
++	inject = !is_8023 && !beacon && !inband_disc &&
++		 mt76_connac2_inject_rate(mphy, skb, info, &inject_rate,
++					  &inject_txd6);
++	if (inject)
++		txwi[2] |= cpu_to_le32(MT_TXD2_FIX_RATE);
++
+ 	if (txwi[2] & cpu_to_le32(MT_TXD2_FIX_RATE)) {
+ 		/* Fixed rata is available just for 802.11 txd */
+ 		struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)skb->data;
+ 		bool multicast = ieee80211_is_data(hdr->frame_control) &&
+ 				 is_multicast_ether_addr(hdr->addr1);
+-		u16 rate = mt76_connac2_mac_tx_rate_val(mphy, vif, beacon,
++		u16 rate = inject ? inject_rate :
++			   mt76_connac2_mac_tx_rate_val(mphy, vif, beacon,
+ 							multicast);
+-		u32 val = MT_TXD6_FIXED_BW;
++		u32 val = MT_TXD6_FIXED_BW | inject_txd6;
+ 
+ 		/* hardware won't add HTC for mgmt/ctrl frame */
+ 		txwi[2] |= cpu_to_le32(MT_TXD2_HTC_VLD);

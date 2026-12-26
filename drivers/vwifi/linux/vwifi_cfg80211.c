@@ -167,6 +167,8 @@ static u16 vwifi_cipher_from_nl(u32 suite)
 	case WLAN_CIPHER_SUITE_TKIP:	return VWIFI_CIPHER_TKIP;
 	case WLAN_CIPHER_SUITE_CCMP:	return VWIFI_CIPHER_CCMP128;
 	case WLAN_CIPHER_SUITE_GCMP_256:return VWIFI_CIPHER_GCMP256;
+	case WLAN_CIPHER_SUITE_AES_CMAC:return VWIFI_CIPHER_BIP_CMAC128;
+	case WLAN_CIPHER_SUITE_BIP_GMAC_256:return VWIFI_CIPHER_BIP_GMAC256;
 	default:			return VWIFI_CIPHER_NONE;
 	}
 }
@@ -174,9 +176,14 @@ static u16 vwifi_cipher_from_nl(u32 suite)
 static u16 vwifi_akm_from_nl(u32 suite)
 {
 	switch (suite) {
+	/* The SHA-256 variants differ only in the RSN element, which
+	 * wpa_supplicant supplies. */
+	case WLAN_AKM_SUITE_PSK_SHA256:
 	case WLAN_AKM_SUITE_PSK:	return VWIFI_AKM_PSK;
 	case WLAN_AKM_SUITE_SAE:	return VWIFI_AKM_SAE;
+	case WLAN_AKM_SUITE_8021X_SHA256:
 	case WLAN_AKM_SUITE_8021X:	return VWIFI_AKM_8021X;
+	case WLAN_AKM_SUITE_8021X_SUITE_B_192:return VWIFI_AKM_8021X_192;
 	default:			return VWIFI_AKM_NONE;
 	}
 }
@@ -227,6 +234,34 @@ void vwifi_scan_timeout_fn(struct work_struct *work)
 		return;
 
 	dev_warn(p->dev, "scan timed out with no SCAN_COMPLETE\n");
+	cfg80211_scan_done(req, &info);
+}
+
+/*
+ * End our scan now, as aborted, if one is outstanding. Called when the
+ * interface stops and for NL80211_CMD_ABORT_SCAN.
+ *
+ * The interface-down case is the one that matters. cfg80211 checks at
+ * NETDEV_DOWN that the driver has finished any scan on the interface;
+ * if not it warns and completes and frees the request itself. Our
+ * scan_req would then still point at the freed request, and the device's
+ * SCAN_COMPLETE a moment later would complete it a second time: a
+ * use-after-free that ended in "kernel BUG at net/wireless/core.h" the
+ * first time anyone took this interface down mid-scan (2026-12-20).
+ * Claiming it here means that late completion finds nothing to claim.
+ */
+void vwifi_scan_abort(struct vwifi_priv *p)
+{
+	struct cfg80211_scan_info info = { .aborted = true };
+	struct cfg80211_scan_request *req = vwifi_scan_claim(p);
+
+	if (!req)
+		return;
+
+	cancel_delayed_work(&p->scan_timeout);
+	/* Best effort: stop the device sweeping. Its own completion, if it
+	 * still sends one, is dropped by handle_scan_complete. */
+	vwifi_ctrl_cmd(p, VWIFI_OP_SCAN_ABORT, NULL, 0, NULL, 0, NULL);
 	cfg80211_scan_done(req, &info);
 }
 
@@ -334,10 +369,69 @@ static int vwifi_op_scan(struct wiphy *wiphy,
 	return 0;
 }
 
+static void vwifi_op_abort_scan(struct wiphy *wiphy, struct wireless_dev *wdev)
+{
+	vwifi_scan_abort(wiphy_priv(wiphy));
+}
+
+/* Take the pending connect, if any: its BSS reference passes to the caller. */
+static bool vwifi_conn_take(struct vwifi_priv *p, struct cfg80211_bss **bss)
+{
+	unsigned long flags;
+	bool was;
+
+	spin_lock_irqsave(&p->ring_lock, flags);
+	was = p->connecting;
+	p->connecting = false;
+	*bss = p->conn_bss;
+	p->conn_bss = NULL;
+	spin_unlock_irqrestore(&p->ring_lock, flags);
+	return was;
+}
+
+/*
+ * The BSS to hand cfg80211 with a connect result. cfg80211 needs one in
+ * its table: given none it looks the BSSID up itself, and an entry more
+ * than 30 s old has expired by then -- NetworkManager will connect from
+ * a scan that old -- so the lookup fails, cfg80211 WARNs (sme.c,
+ * bss_not_found) and the connection is left half made. Seen 1 in 10
+ * connects before this.
+ */
+static struct cfg80211_bss *vwifi_conn_bss(struct vwifi_priv *p,
+					   struct cfg80211_bss *held,
+					   const u8 *bssid, bool success)
+{
+	struct ieee80211_channel *chan;
+	u8 ie[2 + IEEE80211_MAX_SSID_LEN];
+
+	if (held && ether_addr_equal(held->bssid, bssid))
+		return held;
+	if (held)
+		cfg80211_put_bss(p->wiphy, held);
+
+	held = cfg80211_get_bss(p->wiphy, NULL, bssid, NULL, 0,
+				IEEE80211_BSS_TYPE_ESS, IEEE80211_PRIVACY_ANY);
+	if (held || !success || !p->conn_freq)
+		return held;
+
+	/* Not even a stale entry: make a minimal one, as brcmfmac does. */
+	chan = ieee80211_get_channel(p->wiphy, p->conn_freq);
+	if (!chan)
+		return NULL;
+	ie[0] = WLAN_EID_SSID;
+	ie[1] = p->conn_ssid_len;
+	memcpy(ie + 2, p->conn_ssid, p->conn_ssid_len);
+	return cfg80211_inform_bss(p->wiphy, chan, CFG80211_BSS_FTYPE_UNKNOWN,
+				   bssid, 0, WLAN_CAPABILITY_ESS, 100,
+				   ie, 2 + p->conn_ssid_len, 0, GFP_KERNEL);
+}
+
 static int vwifi_op_connect(struct wiphy *wiphy, struct net_device *ndev,
 			    struct cfg80211_connect_params *sme)
 {
 	struct vwifi_priv *p = wiphy_priv(wiphy);
+	struct cfg80211_bss *bss, *old;
+	unsigned long flags;
 	u8 *buf;
 	struct vwifi_connect_req *req;
 	u32 len;
@@ -380,13 +474,34 @@ static int vwifi_op_connect(struct wiphy *wiphy, struct net_device *ndev,
 		vwifi_akm_from_nl(sme->crypto.akm_suites[0]) :
 		VWIFI_AKM_NONE;
 
+	if (sme->mfp != NL80211_MFP_NO)
+		req->flags |= VWIFI_CONNECT_F_MFP;
+
 	if (sme->ie_len) {
 		req->assoc_ie_len = sme->ie_len;
 		memcpy(buf + sizeof(*req), sme->ie, sme->ie_len);
 	}
 
+	/* Hold the target BSS until the result (see vwifi_conn_bss). */
+	bss = cfg80211_get_bss(wiphy, sme->channel ?: sme->channel_hint,
+			       sme->bssid ?: sme->bssid_hint,
+			       sme->ssid, sme->ssid_len,
+			       IEEE80211_BSS_TYPE_ESS, IEEE80211_PRIVACY_ANY);
+	vwifi_conn_take(p, &old);
+	spin_lock_irqsave(&p->ring_lock, flags);
+	p->connecting = true;
+	p->conn_bss = bss;
+	p->conn_freq = req->channel_freq;
+	p->conn_ssid_len = sme->ssid_len;
+	memcpy(p->conn_ssid, sme->ssid, sme->ssid_len);
+	spin_unlock_irqrestore(&p->ring_lock, flags);
+	if (old)
+		cfg80211_put_bss(wiphy, old);
+
 	ret = vwifi_ctrl_cmd(p, VWIFI_OP_CONNECT, buf, len, NULL, 0, NULL);
 	kfree(buf);
+	if (ret && vwifi_conn_take(p, &bss) && bss)
+		cfg80211_put_bss(wiphy, bss);
 
 	/*
 	 * Return the error and report NOTHING. A non-zero return from
@@ -399,14 +514,157 @@ static int vwifi_op_connect(struct wiphy *wiphy, struct net_device *ndev,
 	return ret;
 }
 
+/* ============================================================
+ * SAE (WPA3-Personal), by cfg80211 external authentication
+ *
+ * The device cannot compute SAE and neither can this driver, so
+ * wpa_supplicant does: we ask it to with an EXTERNAL_AUTH event, it
+ * sends its Commit and Confirm through .mgmt_tx, the AP's come back as
+ * received management frames, and .external_auth delivers the verdict.
+ * The device then associates. See struct vwifi_sae_auth.
+ * ============================================================ */
+
+static int vwifi_sae_send(struct vwifi_priv *p, u16 transaction, u16 status,
+			  const u8 *body, u16 body_len)
+{
+	struct vwifi_sae_auth *a;
+	int ret;
+
+	a = kzalloc(sizeof(*a) + body_len, GFP_KERNEL);
+	if (!a)
+		return -ENOMEM;
+	ether_addr_copy(a->bssid, p->sae_bssid);
+	a->transaction = transaction;
+	a->status = status;
+	a->body_len = body_len;
+	if (body_len)
+		memcpy(a + 1, body, body_len);
+	ret = vwifi_ctrl_cmd(p, VWIFI_OP_SAE_AUTH, a, sizeof(*a) + body_len,
+			     NULL, 0, NULL);
+	kfree(a);
+	return ret;
+}
+
+static int vwifi_op_external_auth(struct wiphy *wiphy, struct net_device *ndev,
+				  struct cfg80211_external_auth_params *params)
+{
+	return vwifi_sae_send(wiphy_priv(wiphy), 0, params->status, NULL, 0);
+}
+
+/* SAE authentication frames only; the device builds everything else. */
+static int vwifi_op_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
+			    struct cfg80211_mgmt_tx_params *params, u64 *cookie)
+{
+	struct vwifi_priv *p = wiphy_priv(wiphy);
+	const struct ieee80211_mgmt *m = (const void *)params->buf;
+	const size_t hdr = offsetof(struct ieee80211_mgmt, u.auth.variable);
+	u16 seq;
+	int ret;
+
+	if (params->len < hdr || !ieee80211_is_auth(m->frame_control) ||
+	    le16_to_cpu(m->u.auth.auth_alg) != WLAN_AUTH_SAE)
+		return -EOPNOTSUPP;
+	seq = le16_to_cpu(m->u.auth.auth_transaction);
+	if (seq != 1 && seq != 2)
+		return -EINVAL;
+
+	ret = vwifi_sae_send(p, seq, le16_to_cpu(m->u.auth.status_code),
+			     params->buf + hdr, params->len - hdr);
+	if (ret)
+		return ret;
+
+	*cookie = get_random_u32() | 1;
+	if (!params->dont_wait_for_ack)
+		cfg80211_mgmt_tx_status(wdev, *cookie, params->buf,
+					params->len, true, GFP_KERNEL);
+	return 0;
+}
+
+/*
+ * Ask userspace to authenticate. cfg80211 addresses the request to
+ * whoever owns the connect, which nl80211 records only once .connect has
+ * returned -- and the device asks from inside it. Taking the wiphy lock
+ * waits for that; it cannot be done in the event handler, because
+ * .connect holds the lock while it waits for the response queue.
+ */
+void vwifi_sae_start_fn(struct work_struct *work)
+{
+	struct vwifi_priv *p = container_of(work, struct vwifi_priv, sae_work);
+	struct cfg80211_external_auth_params ea = {};
+	int ret = -ENOTCONN;
+
+	wiphy_lock(p->wiphy);
+	if (p->connecting && p->ndev) {
+		ea.action = NL80211_EXTERNAL_AUTH_START;
+		ether_addr_copy(ea.bssid, p->sae_bssid);
+		ea.ssid.ssid_len = p->conn_ssid_len;
+		memcpy(ea.ssid.ssid, p->conn_ssid, p->conn_ssid_len);
+		ea.key_mgmt_suite = WLAN_AKM_SUITE_SAE;
+		ret = cfg80211_external_auth_request(p->ndev, &ea, GFP_KERNEL);
+	}
+	wiphy_unlock(p->wiphy);
+	if (ret)
+		dev_warn(p->dev, "SAE: could not ask userspace to authenticate: %d\n",
+			 ret);
+}
+
+static void handle_sae(struct vwifi_priv *p, const void *payload, u32 len)
+{
+	const struct vwifi_sae_ev *ev = payload;
+
+	if (len < sizeof(*ev) || len < sizeof(*ev) + ev->frame_len || !p->ndev)
+		return;
+
+	switch (ev->kind) {
+	case VWIFI_SAE_EV_COMMIT_NEEDED:
+		ether_addr_copy(p->sae_bssid, ev->bssid);
+		schedule_work(&p->sae_work);
+		break;
+	case VWIFI_SAE_EV_COMMIT_RX:
+	case VWIFI_SAE_EV_CONFIRM_RX:
+		cfg80211_rx_mgmt(&p->wdev, p->conn_freq, 0,
+				 (const u8 *)(ev + 1), ev->frame_len, 0);
+		break;
+	default:
+		/* CONFIRM_RESEND: wpa_supplicant has its own retransmit
+		 * timer. ERROR: an ASSOC_RESULT follows and says so. */
+		break;
+	}
+}
+
 static int vwifi_op_disconnect(struct wiphy *wiphy, struct net_device *ndev,
 			       u16 reason_code)
 {
 	struct vwifi_priv *p = wiphy_priv(wiphy);
 	struct vwifi_disconnect_req req = { .reason_code = reason_code };
+	struct cfg80211_bss *bss;
+	int ret;
 
-	return vwifi_ctrl_cmd(p, VWIFI_OP_DISCONNECT, &req, sizeof(req),
-			      NULL, 0, NULL);
+	/* A connect still in flight is abandoned: cfg80211 forgets it on
+	 * return, so its result, if the device still sends one, is stale. */
+	if (vwifi_conn_take(p, &bss) && bss)
+		cfg80211_put_bss(wiphy, bss);
+
+	ret = vwifi_ctrl_cmd(p, VWIFI_OP_DISCONNECT, &req, sizeof(req),
+			     NULL, 0, NULL);
+
+	/*
+	 * Report the disconnect now rather than on the device's event. On
+	 * interface removal (rmmod, unbind) cfg80211 calls this from
+	 * unregister_netdev() after remove() has already stopped event
+	 * processing, so the event would never be handled and cfg80211
+	 * would unregister a wdev it still thinks is connected (WARN in
+	 * _cfg80211_unregister_wdev). The event, when it comes, finds
+	 * nothing connected and is ignored.
+	 */
+	if (p->connected) {
+		p->connected = false;
+		eth_zero_addr(p->bssid);
+		netif_carrier_off(ndev);
+		cfg80211_disconnected(ndev, reason_code, NULL, 0, true,
+				      GFP_KERNEL);
+	}
+	return ret;
 }
 
 static int vwifi_op_add_key(struct wiphy *wiphy, struct net_device *ndev,
@@ -471,7 +729,15 @@ static int vwifi_op_set_default_key(struct wiphy *wiphy,
  * back is honest about that -- it is what the radio claims, and the
  * medium is free to disagree.
  */
+/*
+ * The #ifdefs in these op signatures come from the Makefile, which reads
+ * the kernel's own cfg80211.h: see the note there on why not
+ * LINUX_VERSION_CODE.
+ */
 static int vwifi_op_set_tx_power(struct wiphy *wiphy, struct wireless_dev *wdev,
+#ifdef VWIFI_TXPOWER_RADIO_IDX
+				 int radio_idx,
+#endif
 				 enum nl80211_tx_power_setting type, int mbm)
 {
 	struct vwifi_priv *p = wiphy_priv(wiphy);
@@ -492,11 +758,58 @@ static int vwifi_op_set_tx_power(struct wiphy *wiphy, struct wireless_dev *wdev,
 }
 
 static int vwifi_op_get_tx_power(struct wiphy *wiphy, struct wireless_dev *wdev,
+#ifdef VWIFI_GET_TXPOWER_RADIO_IDX
+				 int radio_idx,
+#endif
+#ifdef VWIFI_GET_TXPOWER_LINK_ID
+				 unsigned int link_id,
+#endif
 				 int *dbm)
 {
 	struct vwifi_priv *p = wiphy_priv(wiphy);
 
 	*dbm = p->tx_power_dbm;
+	return 0;
+}
+
+/*
+ * Track the link's signal and raise CQM events across the threshold
+ * wpa_supplicant set. Called from the RX interrupt, hence GFP_ATOMIC.
+ * The average is a cheap 7/8 EWMA in dBm.
+ */
+void vwifi_signal_update(struct vwifi_priv *p, s8 rssi)
+{
+	int s = p->have_signal ? (p->signal * 7 + rssi) / 8 : rssi;
+	s32 lo = p->cqm_thold - (s32)p->cqm_hyst;
+	s32 hi = p->cqm_thold + (s32)p->cqm_hyst;
+
+	p->signal = (s8)s;
+	p->have_signal = true;
+
+	if (!p->cqm_thold || !p->connected || !p->ndev)
+		return;
+	if (s < lo && p->cqm_state != -1) {
+		p->cqm_state = -1;
+		cfg80211_cqm_rssi_notify(p->ndev,
+					 NL80211_CQM_RSSI_THRESHOLD_EVENT_LOW,
+					 s, GFP_ATOMIC);
+	} else if (s > hi && p->cqm_state != 1) {
+		p->cqm_state = 1;
+		cfg80211_cqm_rssi_notify(p->ndev,
+					 NL80211_CQM_RSSI_THRESHOLD_EVENT_HIGH,
+					 s, GFP_ATOMIC);
+	}
+}
+
+static int vwifi_op_set_cqm_rssi_config(struct wiphy *wiphy,
+					struct net_device *ndev,
+					s32 rssi_thold, u32 rssi_hyst)
+{
+	struct vwifi_priv *p = wiphy_priv(wiphy);
+
+	p->cqm_thold = rssi_thold;	/* 0 turns it off */
+	p->cqm_hyst  = rssi_hyst;
+	p->cqm_state = 0;		/* report the current side next frame */
 	return 0;
 }
 
@@ -516,6 +829,12 @@ static int vwifi_op_get_station(struct wiphy *wiphy, struct net_device *ndev,
 	sinfo->rx_packets = ndev->stats.rx_packets;
 	sinfo->tx_bytes   = ndev->stats.tx_bytes;
 	sinfo->rx_bytes   = ndev->stats.rx_bytes;
+	if (p->have_signal) {
+		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_SIGNAL) |
+				 BIT_ULL(NL80211_STA_INFO_SIGNAL_AVG);
+		sinfo->signal = p->signal;
+		sinfo->signal_avg = p->signal;
+	}
 	return 0;
 }
 
@@ -524,15 +843,28 @@ static int vwifi_op_change_iface(struct wiphy *wiphy, struct net_device *ndev,
 				 struct vif_params *params)
 {
 	struct vwifi_priv *p = wiphy_priv(wiphy);
+	int ret;
 
 	switch (type) {
 	case NL80211_IFTYPE_STATION:
-		return vwifi_monitor_set_mode(p, false);
+		ret = vwifi_monitor_set_mode(p, false);
+		break;
 	case NL80211_IFTYPE_MONITOR:
-		return vwifi_monitor_set_mode(p, true);
+		ret = vwifi_monitor_set_mode(p, true);
+		break;
 	default:
 		return -EOPNOTSUPP;
 	}
+
+	/*
+	 * Recording the new type is the driver's job: cfg80211 checks it
+	 * after this returns (WARN in cfg80211_change_iface) and otherwise
+	 * goes on treating a monitor interface as a station -- `iw dev`
+	 * says "managed" and monitor tools refuse it.
+	 */
+	if (!ret)
+		ndev->ieee80211_ptr->iftype = type;
+	return ret;
 }
 
 /*
@@ -540,10 +872,14 @@ static int vwifi_op_change_iface(struct wiphy *wiphy, struct net_device *ndev,
  * comes from the connect request instead, so this is monitor-only.
  */
 static int vwifi_op_set_monitor_channel(struct wiphy *wiphy,
+#ifdef VWIFI_MONCHAN_NETDEV
+					struct net_device *ndev,
+#endif
 					struct cfg80211_chan_def *chandef)
 {
 	struct vwifi_priv *p = wiphy_priv(wiphy);
 	struct vwifi_channel ch;
+	int ret;
 
 	if (!chandef || !chandef->chan)
 		return -EINVAL;
@@ -555,14 +891,43 @@ static int vwifi_op_set_monitor_channel(struct wiphy *wiphy,
 	if (chandef->center_freq1)
 		ch.center_freq1 = chandef->center_freq1;
 
-	return vwifi_ctrl_cmd(p, VWIFI_OP_SET_CHANNEL, &ch, sizeof(ch),
-			      NULL, 0, NULL);
+	ret = vwifi_ctrl_cmd(p, VWIFI_OP_SET_CHANNEL, &ch, sizeof(ch),
+			     NULL, 0, NULL);
+	if (!ret)
+		p->monitor_freq = ch.primary_freq;
+	return ret;
+}
+
+/*
+ * Without this cfg80211 reports no channel for the interface, and tools
+ * that check it refuse to run: aireplay-ng says "channel -1" and asks
+ * for --ignore-negative-one. Legacy 20 MHz, which is all the device does.
+ */
+static int vwifi_op_get_channel(struct wiphy *wiphy, struct wireless_dev *wdev,
+#ifdef VWIFI_GET_CHANNEL_LINK_ID
+				unsigned int link_id,
+#endif
+				struct cfg80211_chan_def *chandef)
+{
+	struct vwifi_priv *p = wiphy_priv(wiphy);
+	u32 freq = p->monitor ? p->monitor_freq :
+		   (p->connected ? p->assoc_freq : 0);
+	struct ieee80211_channel *chan;
+
+	chan = freq ? ieee80211_get_channel(wiphy, freq) : NULL;
+	if (!chan)
+		return -ENODATA;
+	cfg80211_chandef_create(chandef, chan, NL80211_CHAN_NO_HT);
+	return 0;
 }
 
 static const struct cfg80211_ops vwifi_cfg80211_ops = {
 	.scan			= vwifi_op_scan,
+	.abort_scan		= vwifi_op_abort_scan,
 	.connect		= vwifi_op_connect,
 	.disconnect		= vwifi_op_disconnect,
+	.external_auth		= vwifi_op_external_auth,
+	.mgmt_tx		= vwifi_op_mgmt_tx,
 	.add_key		= vwifi_op_add_key,
 	.del_key		= vwifi_op_del_key,
 	.set_default_key	= vwifi_op_set_default_key,
@@ -571,6 +936,8 @@ static const struct cfg80211_ops vwifi_cfg80211_ops = {
 	.get_tx_power		= vwifi_op_get_tx_power,
 	.change_virtual_intf	= vwifi_op_change_iface,
 	.set_monitor_channel	= vwifi_op_set_monitor_channel,
+	.get_channel		= vwifi_op_get_channel,
+	.set_cqm_rssi_config	= vwifi_op_set_cqm_rssi_config,
 };
 
 const struct cfg80211_ops *vwifi_cfg80211_ops_get(void)
@@ -687,11 +1054,21 @@ static void handle_assoc_result(struct vwifi_priv *p,
 				const void *payload, u32 len)
 {
 	const struct vwifi_assoc_result *ar = payload;
+	struct cfg80211_bss *bss;
 	const u8 *resp_ie = NULL;
 	u16 resp_ie_len = 0;
 
 	if (len < sizeof(*ar) || !p->ndev)
 		return;
+
+	/* No connect pending: it was abandoned, or this is a duplicate. */
+	if (!vwifi_conn_take(p, &bss)) {
+		if (bss)
+			cfg80211_put_bss(p->wiphy, bss);
+		dev_dbg(p->dev, "assoc result %u with no connect pending: dropped\n",
+			ar->status_code);
+		return;
+	}
 
 	if (ar->ie_len && sizeof(*ar) + ar->ie_len <= len) {
 		resp_ie = (const u8 *)payload + sizeof(*ar);
@@ -700,19 +1077,27 @@ static void handle_assoc_result(struct vwifi_priv *p,
 
 	if (ar->status_code == 0) {
 		ether_addr_copy(p->bssid, ar->bssid);
+		p->have_signal = false;	/* a new link: no history */
+		p->cqm_state = 0;
 		p->connected = true;
 		netif_carrier_on(p->ndev);
 	}
 
-	cfg80211_connect_result(p->ndev, ar->bssid, NULL, 0,
-				resp_ie, resp_ie_len,
-				ar->status_code, GFP_KERNEL);
+	/* The BSS reference passes to cfg80211, success or not. */
+	bss = vwifi_conn_bss(p, bss, ar->bssid, ar->status_code == 0);
+	if (ar->status_code == 0)
+		p->assoc_freq = (bss && bss->channel) ? bss->channel->center_freq :
+							p->conn_freq;
+	cfg80211_connect_bss(p->ndev, ar->bssid, bss, NULL, 0,
+			     resp_ie, resp_ie_len, ar->status_code, GFP_KERNEL,
+			     NL80211_TIMEOUT_UNSPECIFIED);
 }
 
 static void handle_disconnected(struct vwifi_priv *p,
 				const void *payload, u32 len)
 {
 	const struct vwifi_disconnect_ev *ev = payload;
+	struct cfg80211_bss *bss;
 	u16 reason = WLAN_REASON_UNSPECIFIED;
 	bool local = false;
 
@@ -722,6 +1107,24 @@ static void handle_disconnected(struct vwifi_priv *p,
 	}
 
 	if (!p->ndev)
+		return;
+
+	/*
+	 * Three cases. A connect still pending failed: report it as the
+	 * connect's result, which is what cfg80211 is waiting for. Connected:
+	 * an ordinary disconnect. Neither: the device confirming a disconnect
+	 * we already reported (vwifi_op_disconnect), or of nothing at all --
+	 * it answers DISCONNECT that way even when idle -- so nothing to say.
+	 */
+	if (vwifi_conn_take(p, &bss)) {
+		cfg80211_connect_bss(p->ndev, NULL, bss, NULL, 0, NULL, 0,
+				     WLAN_STATUS_UNSPECIFIED_FAILURE, GFP_KERNEL,
+				     NL80211_TIMEOUT_UNSPECIFIED);
+		return;
+	}
+	if (bss)
+		cfg80211_put_bss(p->wiphy, bss);
+	if (!p->connected)
 		return;
 
 	p->connected = false;
@@ -773,10 +1176,12 @@ void vwifi_handle_event(struct vwifi_priv *p, u16 event,
 	case VWIFI_EV_LINK_STATE:
 		handle_link_state(p, payload, len);
 		break;
+	case VWIFI_EV_SAE_AUTH:
+		handle_sae(p, payload, len);
+		break;
 	case VWIFI_EV_MGMT_RX:
-		/* Only needed once this driver reports management frames to
-		 * userspace (SAE, ANQP). STA-mode association is handled in
-		 * the device, so nothing to do yet. */
+		/* Only needed for things like ANQP. STA-mode association is
+		 * handled in the device, so nothing to do yet. */
 		break;
 	default:
 		dev_dbg(p->dev, "unhandled event 0x%04x\n", event);
@@ -808,9 +1213,20 @@ void vwifi_handle_event(struct vwifi_priv *p, u16 event,
 
 static const u32 vwifi_cipher_suites[] = {
 	WLAN_CIPHER_SUITE_CCMP,
-	WLAN_CIPHER_SUITE_GCMP_256,	/* only exposed with VWIFI_CAP_WPA3 */
+	WLAN_CIPHER_SUITE_AES_CMAC,	/* only with VWIFI_CAP_SAE_MFP */
+	WLAN_CIPHER_SUITE_GCMP_256,	/* these two: and VWIFI_CAP_WPA3 */
+	WLAN_CIPHER_SUITE_BIP_GMAC_256,
 };
 #define VWIFI_N_CIPHERS_BASE 1
+
+/* Authentication frames, both ways, for SAE. */
+static const struct ieee80211_txrx_stypes
+vwifi_mgmt_stypes[NUM_NL80211_IFTYPES] = {
+	[NL80211_IFTYPE_STATION] = {
+		.tx = BIT(IEEE80211_STYPE_AUTH >> 4),
+		.rx = BIT(IEEE80211_STYPE_AUTH >> 4),
+	},
+};
 
 int vwifi_cfg80211_init(struct vwifi_priv *p)
 {
@@ -853,8 +1269,13 @@ int vwifi_cfg80211_init(struct vwifi_priv *p)
 	if (p->caps.caps & VWIFI_CAP_MONITOR)
 		p->wiphy->interface_modes |= BIT(NL80211_IFTYPE_MONITOR);
 	p->wiphy->cipher_suites = vwifi_cipher_suites;
-	p->wiphy->n_cipher_suites = (p->caps.caps & VWIFI_CAP_WPA3) ?
-		ARRAY_SIZE(vwifi_cipher_suites) : VWIFI_N_CIPHERS_BASE;
+	p->wiphy->n_cipher_suites = VWIFI_N_CIPHERS_BASE;
+	if (p->caps.caps & VWIFI_CAP_SAE_MFP) {
+		p->wiphy->n_cipher_suites = (p->caps.caps & VWIFI_CAP_WPA3) ?
+			ARRAY_SIZE(vwifi_cipher_suites) : 2;
+		p->wiphy->features |= NL80211_FEATURE_SAE;
+		p->wiphy->mgmt_stypes = vwifi_mgmt_stypes;
+	}
 
 	/*
 	 * Settle the station address BEFORE registering the wiphy.
@@ -940,10 +1361,16 @@ err_wiphy:
 
 void vwifi_cfg80211_deinit(struct vwifi_priv *p)
 {
+	struct cfg80211_bss *bss;
+
+	cancel_work_sync(&p->sae_work);
 	if (p->ndev) {
 		unregister_netdev(p->ndev);
 		p->ndev = NULL;
 	}
+	/* A connect that never got its result still holds its BSS. */
+	if (vwifi_conn_take(p, &bss), bss)
+		cfg80211_put_bss(p->wiphy, bss);
 	if (p->wiphy)
 		wiphy_unregister(p->wiphy);
 }

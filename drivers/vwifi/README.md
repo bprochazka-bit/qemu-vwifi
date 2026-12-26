@@ -6,8 +6,8 @@ device. One per guest OS; all of them implement the same contract,
 
 | OS | Directory | Status |
 |---|---|---|
-| Linux | [`linux/`](linux/) | STA + monitor + injection; **compiles** clean against 6.8, not yet run in a guest |
-| Windows 10 / 11 | [`windows/`](windows/) | Written (~5100 lines), **never compiled** — needs a WDK |
+| Linux | [`linux/`](linux/) | STA (WPA2), monitor, injection; tested in a Debian 13 guest, 2026-12-20 — see its README |
+| Windows 10 / 11 | [`windows/`](windows/) | STA with WPA2 working (August 2026) — see its README |
 | macOS | [`macos/`](macos/) | Planned, with open feasibility questions |
 
 ## What they share

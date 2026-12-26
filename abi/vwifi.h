@@ -118,6 +118,22 @@ typedef __s8 int8_t;
  * filtering still applies (a real radio only hears its own channel). */
 #define VWIFI_HELLO_MAGIC          0x52495756  /* "VWIR" */
 #define VWIFI_HELLO_FLAG_PHYSICAL  0x01
+/* VWIFI_HELLO_FLAG_LINKS: the peer models its own retries and wants the
+ * hub's link reports (abi/vwifi_link.h). Only peers that set it get them:
+ * a peer that predates them would take one for a bad frame. */
+#define VWIFI_HELLO_FLAG_LINKS     0x02
+/* VWIFI_HELLO_FLAG_AIR: the peer models its own airtime and wants the hub's
+ * air reports for its channel (abi/vwifi_link.h, "Shared airtime"). */
+#define VWIFI_HELLO_FLAG_AIR       0x04
+/* VWIFI_HELLO_FLAG_NODE: the peer is a single radio (one station/AP), not an
+ * inter-hub bridge trunk. It matters only on a TCP connection: a TCP peer is
+ * a bridge by default -- that is the transport inter-hub trunks use, and such
+ * a trunk is never channel-filtered -- but a remote single card
+ * (vwifi-connect) also arrives over TCP, and must instead be treated as an
+ * ordinary node: channel-filtered, physics-modelled and MAC-bound, exactly
+ * like a local Unix-socket peer. On a Unix peer, which is already a node,
+ * the flag is a harmless no-op. */
+#define VWIFI_HELLO_FLAG_NODE      0x08
 
 /* ================================================================
  *  Frame header – prepended to every 802.11 frame on the wire
@@ -132,7 +148,7 @@ typedef __s8 int8_t;
  *    15      1     rssi (signed)
  *    16      4     tsf_lo
  *    20      4     tsf_hi
- *    24      4     flags            (byte 27 = TTL, used by hub)
+ *    24      4     flags            (VWIFI_FRAME_F_*; byte 27 = TTL, used by hub)
  *    28      2     channel_freq     (MHz, e.g. 2412 for ch1)
  *    30      2     channel_flags    (see CHAN_FLAG_* below)
  *    32      2     channel_bond_freq (MHz, secondary channel for HT40, 0=none)
@@ -149,13 +165,20 @@ typedef __s8 int8_t;
 struct vwifi_frame_hdr {
     uint32_t    magic;              /* VWIFI_MAGIC */
     uint16_t    version;            /* VWIFI_VERSION */
-    uint16_t    frame_len;          /* Length of 802.11 frame following this header */
+    uint16_t    frame_len;          /* Length of 802.11 frame following this header.
+                                     * 0, with nothing after the header, is a channel
+                                     * announcement: the hub records the sender's
+                                     * channel fields and delivers it to nobody. A
+                                     * silent radio (monitor mode) sends one when it
+                                     * retunes, since the hub otherwise learns a peer's
+                                     * channel only from what it transmits. */
     uint8_t     tx_mac[6];          /* Transmitting device's MAC address */
     uint8_t     rate_code;          /* TX rate code (OFDM/CCK rate from ath9k_dma.h) */
     int8_t      rssi;               /* Simulated RSSI (dBm, default -30) */
     uint32_t    tsf_lo;             /* TSF timestamp low word at TX time */
     uint32_t    tsf_hi;             /* TSF timestamp high word at TX time */
-    uint32_t    flags;              /* byte 27 = TTL (hub use); rest reserved */
+    uint32_t    flags;              /* VWIFI_FRAME_F_* (bits 0-23); bits 24-31
+                                     * = TTL (hub use) */
     /* --- v2 channel fields (12 bytes) --- */
     uint16_t    channel_freq;       /* Center frequency in MHz (0 = unknown/all) */
     uint16_t    channel_flags;      /* Channel flags (see below) */
@@ -165,6 +188,32 @@ struct vwifi_frame_hdr {
     uint16_t    center_freq2;       /* VHT80+80: center freq of secondary 80MHz segment, 0=N/A */
     uint8_t     _reserved[2];       /* Must be zero */
 };
+
+/*
+ * Frame flags (the low 24 bits of vwifi_frame_hdr.flags; senders that
+ * predate them send 0, and receivers that predate them ignore them).
+ *
+ * A-MPDU: the medium carries frames, not PPDUs, so an aggregate travels
+ * as its subframes, one message each, sent back to back. Every subframe
+ * carries VWIFI_FRAME_F_AMPDU and the aggregate's reference number (per
+ * sender; it changes with every aggregate), and the last subframe also
+ * carries VWIFI_FRAME_F_AMPDU_LAST. Receivers use the marker the way
+ * hardware uses the PPDU: to report subframes to the driver (RX A-MPDU
+ * status, radiotap A-MPDU field) and to answer the aggregate's end with
+ * a BlockAck frame (abi/vwifi_ba.h). A subframe can be lost on the way;
+ * a receiver closes an aggregate early when the next one from the same
+ * sender starts.
+ */
+#define VWIFI_FRAME_F_AMPDU         0x00000001u /* A-MPDU subframe */
+#define VWIFI_FRAME_F_AMPDU_LAST    0x00000002u /* ... and the aggregate's last */
+/* VWIFI_FRAME_F_DELIVERED: the sender already decided this unicast frame
+ * reaches its receiver (addr1) - it drew its attempts against the hub's
+ * link report and this is the one that got through (abi/vwifi_link.h).
+ * The hub skips its loss draw for the node owning addr1. */
+#define VWIFI_FRAME_F_DELIVERED     0x00000004u
+#define VWIFI_FRAME_F_AMPDU_REF_SHIFT 8
+#define VWIFI_FRAME_F_AMPDU_REF_MASK  0x00ffff00u /* aggregate reference (16 bits) */
+#define VWIFI_FRAME_F_MASK          0x00ffffffu /* TTL excluded */
 
 /* V1 header size (for backward compatibility detection) */
 #define VWIFI_HDR_SIZE_V1    28

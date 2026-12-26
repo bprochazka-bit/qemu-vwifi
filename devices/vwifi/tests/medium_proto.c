@@ -176,6 +176,43 @@ static void test_hello(struct mock_backend *m)
 }
 
 /* ------------------------------------------------------------------
+ * 2b. With hello flags set, the hello gains exactly one trailing byte.
+ *     A TCP-uplinked backend (the Windows vwifi-connect service) sets
+ *     VWIFI_HELLO_FLAG_NODE so a remote hub treats this single radio as
+ *     a channel-filtered node, not an inter-hub bridge trunk.
+ * ------------------------------------------------------------------ */
+static void test_hello_node_flag(struct mock_backend *m)
+{
+    const char *node_id = "proto-test";
+    const struct mock_event *ev = NULL;
+    size_t i, expect_len;
+
+    printf("=== hello handshake (FLAG_NODE) ===\n");
+
+    vwifi_set_hello_flags(g_dev, VWIFI_HELLO_FLAG_NODE);
+    mock_backend_clear_events(m);
+    vwifi_medium_link_event(g_dev, true);
+
+    for (i = 0; i < mock_backend_event_count(m); i++) {
+        if (mock_backend_events(m)[i].kind == MOCK_EV_MEDIUM_TX) {
+            ev = &mock_backend_events(m)[i];
+            break;
+        }
+    }
+    CHECK(ev != NULL, "link up emits a hello on the medium");
+    if (!ev) { vwifi_set_hello_flags(g_dev, 0); return; }
+
+    expect_len = 4 + 4 + strlen(node_id) + 1 + 1;   /* + one flags byte */
+    CHECK(ev->medium_len == expect_len,
+          "flagged hello is len + magic + node_id\\0 + one flags byte");
+    CHECK(ev->medium_buf[ev->medium_len - 1] == VWIFI_HELLO_FLAG_NODE,
+          "the trailing byte is VWIFI_HELLO_FLAG_NODE");
+
+    /* Restore the default so later tests see the unflagged hello. */
+    vwifi_set_hello_flags(g_dev, 0);
+}
+
+/* ------------------------------------------------------------------
  * 3. A transmitted frame carries a well-formed v2 medium header.
  * ------------------------------------------------------------------ */
 static void test_tx_header(struct mock_backend *m, const uint8_t sta_mac[6])
@@ -268,6 +305,7 @@ int main(void)
 
     test_header_layout();
     test_hello(m);
+    test_hello_node_flag(m);
 
     r[0] = (typeof(r[0])){ VWIFI_REG_CTRL_REQ_RING_BASE_LO, VWIFI_REG_CTRL_REQ_RING_BASE_HI,
                            VWIFI_REG_CTRL_REQ_RING_SIZE, g_ram + CTRL_REQ_OFFSET };

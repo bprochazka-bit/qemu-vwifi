@@ -103,6 +103,14 @@ radiotap fields) yields neither rather than a plausible wrong number.
 No FCS flag is set, because [frames on this medium carry no
 FCS](../abi/vwifi.h).
 
+A-MPDU subframes (marked in the header's flags by the emulated radios,
+or by the bridge from the capture radio's radiotap) get a radiotap
+A-MPDU status field: a reference per aggregate (sender address hash in
+the top half) and the last-subframe flag. The emulated radios also put
+the BlockAck that answers each aggregate on the medium, so a capture
+shows the exchange as it would look on the air. Plain ACKs are not
+modelled.
+
 ## Bridging in a real radio
 
 `vwifi-phys-bridge` connects a physical WiFi interface in monitor
@@ -176,6 +184,29 @@ LOAD_CONFIG <path>                               # replay commands from a file
 QUIT                                             # close this connection
 ```
 
+### Retries
+
+The propagation model (`SET_MODEL`, `SET_SNR`, `SET_LOSS`) drops frames,
+but on its own nobody retries them. A radio that models retries asks for
+**link reports** in its hello (`VWIFI_HELLO_FLAG_LINKS`). `vwifi-ath9k`
+and `vwifi-mt76` do, unless started with `retries=off`. Each second the
+hub sends such a radio the loss parameters of its links to every other
+simulated node: a fixed loss, or an SNR.
+
+For a unicast frame that wants an ACK, the radio then draws the attempts
+itself, the way the hardware makes them (rate series and retry limits,
+falling back in rate). It reports the outcome to its driver, so rate
+control and `iw station dump`'s `tx retries`/`tx failed` behave as on
+real hardware. It sends the frame once, only if an attempt got through,
+with the Retry bit set if that wasn't the first, and flagged
+`VWIFI_FRAME_F_DELIVERED`. The hub skips its own loss draw for that
+frame's receiver; other nodes overhearing it still get one.
+
+With the model `none` the reports are empty and nothing changes. Physical
+radios (the bridge) are never in a report. The format is in
+[`abi/vwifi_link.h`](../abi/vwifi_link.h). `STATS` counts the reports sent
+(`link_reports=`).
+
 ### Node mode and channel
 
 `LIST_PEERS` reports each node's inferred interface **mode** and its
@@ -248,6 +279,24 @@ printf '[device]\nwifi.scan-rand-mac-address=no\n' \
 wpa_supplicant has its own knobs (`mac_addr`, `preassoc_mac_addr`);
 both default to off, so a guest driving wpa_supplicant directly does not
 randomize at all.
+
+### Shared airtime
+
+Radios that model their own airtime (vwifi-ath9k and vwifi-mt76, property
+`airtime`) set `VWIFI_HELLO_FLAG_AIR` in their hello. The hub keeps a clock per
+primary channel: every frame it relays on that channel advances it by the
+frame's airtime (a channel access, preamble, the bytes at the rate code, SIFS +
+ACK for unicast; an A-MPDU pays the access, preamble and BlockAck once; control
+frames are counted with what they answer). While a channel is busy, the radios
+on it that asked get an air report at most once a millisecond - how far ahead
+the channel is booked (`abi/vwifi_link.h`). A device never books the air
+earlier than that, so radios on one channel wait for each other's frames, as
+CSMA makes them, and split the channel; a radio alone on its channel is not
+slowed. Measured with two independent mt76 links: 117 + 117 Mbit/s on one
+channel before, 51.6 + 51.5 now; 109 + 109 on channels 1 and 6. `SURVEY` shows
+each channel's `backlog`, `STATS` counts `air_reports`. Frames from a physical
+bridge count too (real stations share the channel). Retries a sender drew are
+not visible to the hub and are not counted.
 
 ### Site survey (channel utilisation)
 

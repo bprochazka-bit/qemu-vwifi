@@ -265,10 +265,26 @@ VwifiRxDrainSta(_Inout_ PVWIFI_ADAPTER Adapter)
      * associated link put frames somewhere nothing was listening --
      * which is why an associated adapter still could not complete DHCP.
      *
-     * The fallback is not dead code. Monitor mode has no peer and no
-     * WDI port to receive on, and the frames still have to go
-     * somewhere; VwifiRxDrainMonitor uses the same call for the same
-     * reason. */
+     * Worse than useless, it is fatal here. This function runs ONLY in
+     * VWIFI_MODE_STA (the op-mode demux in VwcIrqDpc/VwifiMessageDpc
+     * sends monitor-mode RX to VwifiRxDrainMonitor instead), so there is
+     * never a legitimate reason to indicate station data up the raw
+     * NDIS path from this function. When we did -- which happened the
+     * instant the peer was torn down by a disconnect while the device
+     * was still delivering RX, i.e. during a reconnect storm -- nwifi
+     * took the frames, then returned them down through
+     * wdiwifi!CAdapter::ReturnNetBufferLists, which has no record of an
+     * NBL it never handed us and dereferenced a NULL owner:
+     * DRIVER_IRQL_NOT_LESS_OR_EQUAL (0xD1) at IRQL 2 in the RX DPC.
+     * Confirmed from the 2026-12-24 minidump.
+     *
+     * So: with no active peer, the only safe thing to do with frames
+     * that have already been wrapped in NBLs is to drop them -- reclaim
+     * each slot through the same return path NDIS would use, which frees
+     * the NBL/MDL, re-arms the ring slot and undoes the RxOutstanding
+     * bump. Losing a few frames mid-teardown is exactly what a station
+     * with no peer should do; the link is going down or coming back up
+     * and nothing upstream is listening for them anyway. */
     {
         PVWIFI_PEER peer = VwifiPeerFirstActive(Adapter);
 
@@ -289,7 +305,10 @@ VwifiRxDrainSta(_Inout_ PVWIFI_ADAPTER Adapter)
         }
     }
 
-    NdisMIndicateReceiveNetBufferLists(
-        Adapter->MiniportAdapterHandle, indicate_head,
-        NDIS_DEFAULT_PORT_NUMBER, indicated, 0);
+    /* No active peer: drop the chain rather than indicate it. */
+    VWIFI_TAL_ONCE("rx(sta): %u frame(s) drained with no active peer -- "
+                   "dropping (link is associating or tearing down)",
+                   indicated);
+    VwifiMiniportReturnNetBufferLists(
+        (NDIS_HANDLE)Adapter, indicate_head, 0);
 }

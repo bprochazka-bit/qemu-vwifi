@@ -58,6 +58,55 @@ VwifiParseResources(
  * per-vector status bit and schedule the DPC, which will drain
  * ctrl-rsp and rx rings.
  * ============================================================ */
+/* Mask or unmask one vector.
+ *
+ * The register holds every vector's bit, and ISRs and DPCs for different
+ * vectors run at once on different processors, so a plain
+ * read-modify-write can put back a bit another one has just changed --
+ * and a vector left masked is dead. The intended value lives in memory,
+ * changed atomically; whoever writes it out checks that it is still
+ * current, so the last write is always the right one. */
+static VOID
+VwifiIrqMaskVector(_Inout_ PVWIFI_ADAPTER Adapter, _In_ ULONG Vector,
+                   _In_ BOOLEAN Mask)
+{
+    LONG now;
+
+    if (Mask) {
+        (VOID)InterlockedOr(&Adapter->IrqMask, (LONG)(1u << Vector));
+    } else {
+        (VOID)InterlockedAnd(&Adapter->IrqMask, (LONG)~(1u << Vector));
+    }
+    do {
+        now = Adapter->IrqMask;
+        VwifiWrite32(Adapter, VWIFI_REG_IRQ_MASK, (ULONG)now);
+    } while (now != Adapter->IrqMask);
+}
+
+/* Has the device filled a slot this vector's drain has not seen? */
+static BOOLEAN
+VwifiVectorHasWork(_In_ PVWIFI_ADAPTER Adapter, _In_ ULONG Vector)
+{
+    if (Vector == VWIFI_VEC_CTRL_RSP) {
+        PVWIFI_RING r = &Adapter->CtrlRspRing;
+        volatile struct vwifi_ctrl_rsp_desc *d = r->VirtualAddress;
+
+        return (d && !(d[r->NextIndex & r->Mask].flags & VWIFI_DESC_F_OWN))
+                   ? TRUE : FALSE;
+    }
+    if (Vector == VWIFI_VEC_RX) {
+        PVWIFI_RING r = &Adapter->RxRing;
+        volatile struct vwifi_rx_desc *d = r->VirtualAddress;
+
+        /* With every slot out, the next one is un-armed because the
+         * component has it, not because there is a frame in it. */
+        if (Adapter->RxOutstanding >= (LONG)(r->NumDescs - 1)) return FALSE;
+        return (d && !(d[r->NextIndex & r->Mask].flags & VWIFI_DESC_F_OWN))
+                   ? TRUE : FALSE;
+    }
+    return FALSE;
+}
+
 _Use_decl_annotations_
 BOOLEAN
 VwifiMessageIsr(
@@ -85,9 +134,7 @@ VwifiMessageIsr(
 
     /* Mask this vector until the DPC has serviced it — avoids
      * IRQ storms while the DPC is still running. */
-    ULONG mask = VwifiRead32(adapter, VWIFI_REG_IRQ_MASK);
-    mask |= (1u << MessageId);
-    VwifiWrite32(adapter, VWIFI_REG_IRQ_MASK, mask);
+    VwifiIrqMaskVector(adapter, MessageId, TRUE);
 
     *QueueDefaultInterruptDpc = TRUE;
     return TRUE;
@@ -145,11 +192,20 @@ VwifiMessageDpc(
     PULONG NdisReserved2)
 {
     PVWIFI_ADAPTER adapter = (PVWIFI_ADAPTER)MiniportInterruptContext;
-    ULONG mask;
+    LONG seen;
 
     UNREFERENCED_PARAMETER(MiniportDpcContext);
     UNREFERENCED_PARAMETER(NdisReserved1);
     UNREFERENCED_PARAMETER(NdisReserved2);
+
+    if (MessageId >= VWIFI_NUM_VECTORS) return;
+
+    /* One DPC per vector. The rings have one reader; if a DPC for this
+     * vector is already running, it will see the count and go again. */
+    if (InterlockedIncrement(&adapter->DpcPending[MessageId]) != 1) return;
+
+again:
+    seen = adapter->DpcPending[MessageId];
 
     switch (MessageId) {
     case VWIFI_VEC_CTRL_RSP:
@@ -176,10 +232,25 @@ VwifiMessageDpc(
         break;
     }
 
-    /* Unmask the vector we just serviced. */
-    mask = VwifiRead32(adapter, VWIFI_REG_IRQ_MASK);
-    mask &= ~(1u << MessageId);
-    VwifiWrite32(adapter, VWIFI_REG_IRQ_MASK, mask);
+    /* Unmask, THEN look again.
+     *
+     * The device discards an interrupt raised while its vector is
+     * masked; it does not hold it. Anything posted between the drain's
+     * last look and this write has therefore announced itself to nobody
+     * and would sit in the ring until the next frame happened along.
+     * Measured on a WPA2 connect: indicating message 1 sends message 2
+     * from inside this DPC, the AP's message 3 was back before it ended,
+     * and was not seen until the next attempt nineteen seconds later. */
+    VwifiIrqMaskVector(adapter, MessageId, FALSE);
+    KeMemoryBarrier();
+    if (VwifiVectorHasWork(adapter, MessageId)) {
+        VwifiIrqMaskVector(adapter, MessageId, TRUE);
+        goto again;
+    }
+    if (InterlockedExchangeAdd(&adapter->DpcPending[MessageId], -seen)
+            != seen) {
+        goto again;
+    }
 }
 
 /* ============================================================
@@ -406,6 +477,7 @@ VwifiHwStart(_Inout_ PVWIFI_ADAPTER Adapter)
                Adapter->MessageInfo ? Adapter->MessageInfo->MessageCount : 0);
 
     /* Enable device: IRQs + ring processing. */
+    InterlockedExchange(&Adapter->IrqMask, 0);
     VwifiWrite32(Adapter, VWIFI_REG_IRQ_MASK, 0);
     /* VWIFI_CTRL_RX_80211: see the flag's definition in the ABI header.
      * This driver is a WDI miniport and the component works in 802.11

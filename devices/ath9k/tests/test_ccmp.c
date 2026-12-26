@@ -9,11 +9,16 @@
  *   [3] MIC rejection (wrong key / tampered payload / tampered header).
  *   [4] Key-cache layout (inverts the ath9k key split) + the full device
  *       data path: TX encrypts with a cached slot, RX brute-forces the cache.
+ *   [6] The devices' cached path (VwifiCcmCache; GnuTLS AES-CCM when built
+ *       with -DVWIFI_CCM_GNUTLS) is bit-identical to the plain transform,
+ *       rejects forgeries without touching the frame, survives key eviction;
+ *       then a throughput comparison.
  *
  * Build & run (from the project root):
  *   make test-crypto
  * or directly:
  *   cc -O2 -Isrc -o tests/test_ccmp tests/test_ccmp.c -lcrypto && ./tests/test_ccmp
+ *   (add -DVWIFI_CCM_GNUTLS ... -lgnutls for the GnuTLS-backed cache)
  */
 #include <openssl/aes.h>
 #include <openssl/evp.h>
@@ -21,6 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdbool.h>
+#include <time.h>
 
 #include "vwifi_ath9k_crypto.h"
 
@@ -406,6 +412,123 @@ static void test_keycache_and_datapath(void)
     printf("  %s\n", (fails>base) ? "FAILED" : "OK (layout inverts ath9k split; TX->RX recovers plaintext & slot)");
 }
 
+/* ---- [6] Cached / GnuTLS path == plain transform; speed ---- */
+
+/* Random protected MPDU: data (QoS or not, 3 or 4 addresses) or mgmt. */
+static int rand_mpdu(uint8_t *f, int plen)
+{
+    int type = rand() % 4, hl = 24, i;
+    uint16_t fc;
+
+    if (type == 0) {
+        fc = 0x00d0;                    /* mgmt action */
+    } else {
+        fc = 0x0008 | (type == 1 ? 0 : 0x0080);  /* data / QoS data */
+        if (type == 3) {
+            fc |= 0x0300;               /* 4-address */
+        }
+    }
+    fc |= 0x4000 | (rand() & 0x0800 ? 0x0800 : 0);  /* Protected, maybe Retry */
+    for (i = 0; i < 2400; i++) {
+        f[i] = (uint8_t)rand();
+    }
+    f[0] = fc & 0xff;
+    f[1] = fc >> 8;
+    hl = vwifi_dot11_hdrlen(f, 2);
+    f[hl + 2] = 0;                      /* CCMP: reserved, ExtIV + KeyID */
+    f[hl + 3] = 0x20 | ((rand() & 3) << 6);
+    return hl + 8 + plen;
+}
+
+static double now_s(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
+static void test_cache_path(void)
+{
+    VwifiCcmCache c;
+    uint8_t keys[12][16];
+    int base = fails, i, n;
+
+    printf("\n[6] cached path (%s) vs plain transform\n",
+#ifdef VWIFI_CCM_GNUTLS
+           "GnuTLS AES-CCM-8"
+#else
+           "software, schedule cached"
+#endif
+          );
+    memset(&c, 0, sizeof(c));
+    for (i = 0; i < 12; i++) {
+        for (n = 0; n < 16; n++) keys[i][n] = (uint8_t)rand();
+    }
+    for (i = 0; i < 4000; i++) {
+        uint8_t a[2500], b[2500], orig[2500];
+        const uint8_t *k = keys[rand() % 12];   /* 12 keys > 8 slots: evicts */
+        int plen = (i < 64) ? i : rand() % 2305;
+        int flen = rand_mpdu(a, plen), la = flen, lb = flen;
+
+        memcpy(b, a, sizeof(a));
+        memcpy(orig, a, flen);
+        if (vwifi_ccmp_encrypt(k, a, &la, sizeof(a)) != 0 ||
+            vwifi_ccmp_encrypt_c(&c, k, b, &lb, sizeof(b)) != 0 ||
+            la != lb || memcmp(a, b, la) != 0) {
+            printf("  encrypt mismatch plen=%d\n", plen); fails++; break;
+        }
+        if (vwifi_ccmp_decrypt_c(&c, k, b, lb) != 0 ||
+            memcmp(b, orig, flen) != 0) {
+            printf("  cached decrypt failed plen=%d\n", plen); fails++; break;
+        }
+        /* forgery: flip one bit of the ciphertext or MIC */
+        {
+            int hl = vwifi_dot11_hdrlen(a, la);
+            int pos = hl + 8 + rand() % (la - hl - 8);
+            a[pos] ^= (uint8_t)(1 << (rand() % 8));
+            memcpy(b, a, la);
+            if (vwifi_ccmp_decrypt_c(&c, k, b, la) == 0) {
+                printf("  forgery at %d accepted\n", pos); fails++; break;
+            }
+#ifdef VWIFI_CCM_GNUTLS
+            if (memcmp(a, b, la) != 0) {
+                printf("  rejected frame was modified\n"); fails++; break;
+            }
+#endif
+        }
+    }
+    printf("  frames: %llu accelerated, %llu software; %llu key loads\n",
+           (unsigned long long)c.hw_frames, (unsigned long long)c.sw_frames,
+           (unsigned long long)c.key_loads);
+#ifdef VWIFI_CCM_GNUTLS
+    if (c.sw_frames) {
+        printf("  GnuTLS refused AES-CCM-8: frames fell back\n"); fails++;
+    }
+#endif
+    printf("  %s\n", (fails > base) ? "FAILED" : "OK (bit-identical; forgeries rejected; eviction)");
+
+    /* speed: 1500-byte QoS data frames, one key */
+    {
+        static uint8_t f[2500];
+        int flen, l, iters = 100000;
+        double t0, t1, t2;
+
+        flen = rand_mpdu(f, 1500);
+        f[0] = 0x88; f[1] = 0x41;
+        flen = 26 + 8 + 1500;
+        t0 = now_s();
+        for (i = 0; i < iters; i++) { l = flen; vwifi_ccmp_encrypt(keys[0], f, &l, sizeof(f)); }
+        t1 = now_s();
+        for (i = 0; i < iters; i++) { l = flen; vwifi_ccmp_encrypt_c(&c, keys[0], f, &l, sizeof(f)); }
+        t2 = now_s();
+        printf("  1500-byte frames: plain %.2f us, cached %.2f us (%.1fx); "
+               "cached = %.0f Mbit/s per core\n",
+               (t1 - t0) / iters * 1e6, (t2 - t1) / iters * 1e6,
+               (t1 - t0) / (t2 - t1), iters * 1500 * 8 / (t2 - t1) / 1e6);
+    }
+    vwifi_ccm_cache_free(&c);
+}
+
 int main(void)
 {
     srand(12345);
@@ -414,6 +537,7 @@ int main(void)
     test_mic_rejection();
     test_mgmt_pmf();
     test_keycache_and_datapath();
+    test_cache_path();
     printf("\n%s\n", fails ? "*** TESTS FAILED ***" : "*** ALL TESTS PASSED ***");
     return fails ? 1 : 0;
 }

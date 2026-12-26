@@ -1,0 +1,116 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  vwifi-connect.sys — software Wi-Fi miniport (userspace-service backend).
+
+  Reuses the backend-agnostic WDI upper half from the PCI driver
+  (..\..\..\drivers\vwifi\windows\src) and swaps the lower half:
+
+    REUSED verbatim : oids.c, monitor.c, wdi_*.c, tlv_mem.cpp, tlv_shim.cpp
+    NEW here        : src\backend_service.c   (was hardware.c + rings.c)
+    FORKED (TODO)   : driver.c and data.c need a create-path / TX-path
+                      seam swap (PCI bring-up -> VwcBackendCreate; DMA TX
+                      -> arena TX). See README.md. They are intentionally
+                      NOT listed below yet, so this project does not claim
+                      to build a complete driver — it is the agreed
+                      skeleton. Add the forked copies under src\ and list
+                      them here once written.
+
+  Build: EWDK or VS2022 + WDK 10.0.22621+ (ExAllocatePool2). Debug|x64.
+-->
+<Project DefaultTargets="Build" ToolsVersion="17.0"
+         xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64">
+      <Configuration>Debug</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{B1C2D3E4-0000-4a00-9000-00000000C0DE}</ProjectGuid>
+    <TargetVersion>Windows10</TargetVersion>
+    <ConfigurationType>Driver</ConfigurationType>
+    <DriverType>WDM</DriverType>
+    <DriverTargetPlatform>Desktop</DriverTargetPlatform>
+    <!-- WDK kernel-mode toolset; without it MSBuild defaults to v100
+         (MSB8020). Provided by the WDK/EWDK build integration. -->
+    <PlatformToolset>WindowsKernelModeDriver10.0</PlatformToolset>
+  </PropertyGroup>
+
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <ImportGroup Label="PropertySheets">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props"
+            Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" />
+  </ImportGroup>
+
+  <PropertyGroup>
+    <TargetName>vwifi-connect</TargetName>
+  </PropertyGroup>
+
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <!-- transport header (..\, i.e. connect\windows), the shared ABI,
+           the reused driver's private header + TLV shim, and the WDI TLV
+           headers the upper half needs. -->
+      <AdditionalIncludeDirectories>$(MSBuildThisFileDirectory)..;$(MSBuildThisFileDirectory)..\..\..\abi;$(MSBuildThisFileDirectory)..\..\..\drivers\vwifi\windows\src;$(WdiTlvIncludeDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <!-- VWIFI_WDI_VERSION: pin the advertised WDI version to the OS's
+           inbox WDI host version so NDIS does not log EVENT_NDIS_BAD_VERSION
+           (event 5006). The 26H2 EWDK's WDI_VERSION_LATEST (1.1.13) is
+           newer than the host; the Win10 22H2 host reports peer version
+           0x0001010a (1.1.10) in the DbgPrint trace, so match it. Override
+           per target OS if you build for a different one. -->
+      <PreprocessorDefinitions>NDIS_MINIPORT_DRIVER;NDIS650_MINIPORT=1;NDIS_WDM=1;VWIFI_CONNECT=1;VWIFI_WDI_VERSION=WDI_VERSION_1_1_10;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <ClCompile Condition="'$(Configuration)'=='Debug'">
+      <PreprocessorDefinitions>DBG=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <Link>
+      <!-- ndis.lib: NDIS miniport imports (not auto-linked by the WDK
+           targets). $(WdiTlvLib): the WDI 1.0 TLV generator/parser
+           static lib the reused tlv_*.cpp call into; build.cmd/b_drv.bat
+           set WdiTlvLib to its full path in the kit
+           (Lib\<ver>\km\x64\wlan\1.0\TLVGeneratorParser.lib). -->
+      <AdditionalDependencies>ndis.lib;$(WdiTlvLib);%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+
+  <ItemGroup>
+    <!-- NEW: the software lower half (reg page + arena + IOCTLs + the
+         software VwifiRingsAllocate/Free and VwifiHw* bring-up). -->
+    <ClCompile Include="src\backend_service.c" />
+
+    <!-- SHARED with the PCI driver, compiled with VWIFI_CONNECT defined:
+         driver.c (DriverEntry, NDIS/WDI registration, handlers) and
+         data.c (TX path) need no fork — their register writes route
+         through the VwifiWrite32 hook — and rings.c contributes only its
+         generic ring walkers (its DMA allocator is #ifndef VWIFI_CONNECT). -->
+    <ClCompile Include="..\..\..\drivers\vwifi\windows\src\driver.c" />
+    <ClCompile Include="..\..\..\drivers\vwifi\windows\src\data.c" />
+    <ClCompile Include="..\..\..\drivers\vwifi\windows\src\rings.c" />
+
+    <!-- REUSED upper half (backend-agnostic). -->
+    <ClCompile Include="..\..\..\drivers\vwifi\windows\src\oids.c" />
+    <ClCompile Include="..\..\..\drivers\vwifi\windows\src\monitor.c" />
+    <ClCompile Include="..\..\..\drivers\vwifi\windows\src\wdi_common.c" />
+    <ClCompile Include="..\..\..\drivers\vwifi\windows\src\wdi_connect.c" />
+    <ClCompile Include="..\..\..\drivers\vwifi\windows\src\wdi_data.c" />
+    <ClCompile Include="..\..\..\drivers\vwifi\windows\src\wdi_keys.c" />
+    <ClCompile Include="..\..\..\drivers\vwifi\windows\src\wdi_ops.c" />
+    <ClCompile Include="..\..\..\drivers\vwifi\windows\src\wdi_peer.c" />
+    <ClCompile Include="..\..\..\drivers\vwifi\windows\src\wdi_scan.c" />
+    <ClCompile Include="..\..\..\drivers\vwifi\windows\src\wdi_tal.c" />
+    <ClCompile Include="..\..\..\drivers\vwifi\windows\src\tlv_mem.cpp" />
+    <ClCompile Include="..\..\..\drivers\vwifi\windows\src\tlv_shim.cpp" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Inf Include="inf\vwifi-connect.inx" />
+  </ItemGroup>
+
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

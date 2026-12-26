@@ -303,6 +303,9 @@
 #define AR_RSSI_THR                 0x8018
 #define AR_USEC                     0x801C
 #define AR_BEACON_PERIOD            0x8020
+#define AR_BEACON_RESET_TSF         0x01000000  /* in AR_BEACON (0x8020) */
+#define AR_TSF_L32                  0x804c
+#define AR_TSF_U32                  0x8050
 #define AR_DBA_PERIOD               0x8024
 
 #define AR_RX_FILTER                0x803C

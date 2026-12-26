@@ -41,6 +41,16 @@
  * uncached memory would cost real throughput.
  * ============================================================ */
 
+/*
+ * The DMA-coherent allocator below (down to VwifiRingsFree) is the PCI
+ * driver's. The software driver (vwifi-connect.sys) has no DMA adapter:
+ * it carves the same rings/pools out of one shared arena and supplies
+ * its own VwifiRingsAllocate / VwifiRingsFree in backend_service.c, so
+ * this whole block is compiled out there. Everything below the #endif —
+ * the generic ring walkers — is shared verbatim by both drivers.
+ */
+#ifndef VWIFI_CONNECT
+
 NDIS_STATUS
 VwifiDmaAlloc(
     _Inout_ PVWIFI_ADAPTER Adapter,
@@ -263,6 +273,8 @@ VwifiRingsFree(_Inout_ PVWIFI_ADAPTER Adapter)
     }
 }
 
+#endif /* !VWIFI_CONNECT — PCI/DMA allocator; generic walkers follow */
+
 /* ============================================================
  * VwifiRingsProgramMmio — write each ring's physical address and
  * size into the corresponding MMIO registers. Must be done BEFORE
@@ -391,6 +403,9 @@ VwifiCtrlSendSync(
     if (InLen > VWIFI_CTRL_PAYLOAD_SIZE) {
         return NDIS_STATUS_INVALID_LENGTH;
     }
+#ifdef VWIFI_CONNECT
+    if (!VwcServiceReady()) return NDIS_STATUS_ADAPTER_NOT_READY;
+#endif
 
     /* Allocate a request id and a pending record. */
     req.ReqId  = (ULONG)InterlockedIncrement(&Adapter->NextReqId);
@@ -461,6 +476,62 @@ VwifiCtrlSendSync(
     return req.Status;
 }
 
+VOID
+VwifiCtrlFailPending(_Inout_ PVWIFI_ADAPTER Adapter)
+{
+    KIRQL old;
+
+    KeAcquireSpinLock(&Adapter->PendingReqLock, &old);
+    while (!IsListEmpty(&Adapter->PendingReqList)) {
+        PVWIFI_PENDING_REQ req =
+            CONTAINING_RECORD(RemoveHeadList(&Adapter->PendingReqList),
+                              VWIFI_PENDING_REQ, Link);
+
+        req->Status = NDIS_STATUS_REQUEST_ABORTED;
+        /* It lives on the waiter's stack: not touched after this. */
+        KeSetEvent(&req->CompletionEvent, 0, FALSE);
+    }
+    KeReleaseSpinLock(&Adapter->PendingReqLock, old);
+}
+
+/* Post a control request and do not wait. Request id 0 marks it, so the
+ * drain knows nobody is expecting the answer. */
+NDIS_STATUS
+VwifiCtrlPost(
+    _Inout_ PVWIFI_ADAPTER Adapter,
+    _In_ USHORT Opcode,
+    _In_reads_bytes_(InLen) const VOID *InPayload,
+    _In_ ULONG InLen)
+{
+    ULONG slot;
+    struct vwifi_ctrl_req_desc *desc;
+
+    if (InLen > VWIFI_CTRL_PAYLOAD_SIZE) return NDIS_STATUS_INVALID_LENGTH;
+#ifdef VWIFI_CONNECT
+    if (!VwcServiceReady()) return NDIS_STATUS_ADAPTER_NOT_READY;
+#endif
+
+    slot = InterlockedIncrement((volatile LONG *)&Adapter->CtrlReqRing.NextIndex) - 1;
+    slot &= Adapter->CtrlReqRing.Mask;
+    desc = (struct vwifi_ctrl_req_desc *)
+        ((PUCHAR)Adapter->CtrlReqRing.VirtualAddress +
+         slot * sizeof(struct vwifi_ctrl_req_desc));
+
+    RtlCopyMemory((PUCHAR)Adapter->CtrlReqPayloadVa +
+                      slot * VWIFI_CTRL_PAYLOAD_SIZE,
+                  InPayload, InLen);
+    RtlZeroMemory(desc, sizeof(*desc));
+    desc->opcode       = Opcode;
+    desc->req_id       = 0;
+    desc->payload_addr = Adapter->CtrlReqPayloadPa.QuadPart
+                       + slot * VWIFI_CTRL_PAYLOAD_SIZE;
+    desc->payload_len  = InLen;
+    desc->flags        = VWIFI_DESC_F_OWN;
+
+    VwifiWrite32(Adapter, VWIFI_REG_CTRL_REQ_RING_DOORBELL, slot + 1);
+    return NDIS_STATUS_SUCCESS;
+}
+
 /* ============================================================
  * VwifiCtrlRspDrain — DPC-context: consume every descriptor on
  * the ctrl-rsp ring, match to pending request (by req_id), or
@@ -517,12 +588,22 @@ VwifiCtrlRspDrain(_Inout_ PVWIFI_ADAPTER Adapter)
                 VwifiKeysOnInstalled(Adapter, payload, d->payload_len);
                 break;
 
+            case VWIFI_EV_SAE_AUTH:
+                VwifiConnectOnSaeEvent(Adapter, payload, d->payload_len);
+                break;
+
             /* Phase 5+ events. */
             case VWIFI_EV_MGMT_RX:
             default:
                 VWIFI_INFO("unhandled event 0x%04x status=%d payload=%u",
                            d->opcode, d->status, d->payload_len);
                 break;
+            }
+        } else if (d->req_id == 0) {
+            /* The answer to a VwifiCtrlPost. */
+            if (d->status != 0) {
+                VWIFI_WARN("posted opcode 0x%04x refused by the device: %d",
+                           d->opcode, d->status);
             }
         } else {
             /* Match to pending request by req_id. Already at

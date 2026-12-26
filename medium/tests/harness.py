@@ -78,7 +78,8 @@ def make_frame(tx_mac: bytes,
                center_freq1: int = 0,
                center_freq2: int = 0,
                payload: bytes = b'\x00' * 32,
-               rate_code: int = 0x0B) -> bytes:
+               rate_code: int = 0x0B,
+               flags: int = 0) -> bytes:
     """Build a complete wire message: [len_be][hdr V2][payload].
 
     All channel fields default to 0 which is the "unknown / broadcast"
@@ -96,7 +97,7 @@ def make_frame(tx_mac: bytes,
         rate_code,
         -30,                    # rssi
         0, 0,                   # tsf_lo, tsf_hi
-        0,                      # flags (TTL=0; hub stamps it)
+        flags,                  # flags (TTL=0; hub stamps it)
         channel_freq,
         channel_flags,
         channel_bond_freq,
@@ -110,18 +111,31 @@ def make_frame(tx_mac: bytes,
 
 HELLO_MAGIC = 0x52495756   # "VWIR"
 HELLO_FLAG_PHYSICAL = 0x01
+HELLO_FLAG_LINKS = 0x02
+HELLO_FLAG_NODE = 0x08
+LINKS_MAGIC = 0x4c495756   # "VWIL"
+HELLO_FLAG_AIR = 0x04
+AIR_MAGIC = 0x41495756     # "VWIA"
+FRAME_F_DELIVERED = 0x04
 
 
-def make_hello(node_id: str, physical: bool = False) -> bytes:
+def make_hello(node_id: str, physical: bool = False, links: bool = False,
+               air: bool = False, node: bool = False) -> bytes:
     """Build a hello/registration message: [len_be][HELLO_MAGIC][node_id\\0][flags?].
 
     `physical=True` appends the flag byte that marks the peer as a real
     radio (the phys bridge), so the hub exempts its links from the
-    simulated physics model.
+    simulated physics model. `node=True` sets FLAG_NODE, which tells the
+    hub a peer arriving over TCP is a single radio (vwifi-connect), to be
+    channel-filtered like a local node rather than treated as an inter-hub
+    trunk.
     """
     payload = struct.pack('<I', HELLO_MAGIC) + node_id.encode() + b'\x00'
-    if physical:
-        payload += bytes([HELLO_FLAG_PHYSICAL])
+    if physical or links or air or node:
+        payload += bytes([(HELLO_FLAG_PHYSICAL if physical else 0) |
+                          (HELLO_FLAG_LINKS if links else 0) |
+                          (HELLO_FLAG_AIR if air else 0) |
+                          (HELLO_FLAG_NODE if node else 0)])
     return struct.pack('!I', len(payload)) + payload
 
 
@@ -1244,6 +1258,56 @@ def test_c1_channel_change_mid_stream(h: Harness):
         a.close(); b.close()
 
 
+def test_c1_channel_announcement(h: Harness):
+    h.section('C1: header-only channel announcement retunes a silent (monitor) peer')
+    h.restart_hub()
+    a = h.data_conn()   # transmitter on ch6
+    m = h.data_conn()   # monitor: transmits nothing after its last scan
+    c = h.data_conn()   # bystander on ch6
+    try:
+        mac_a = b'\x02\x00\x00\x00\x61\xaa'
+        mac_m = b'\x02\x00\x00\x00\x61\xbb'
+        mac_c = b'\x02\x00\x00\x00\x61\xcc'
+        m.sendall(make_hello('annmon'))
+        time.sleep(0.2)
+        _tune(a, mac_a, channel_freq=CH6, channel_flags=CHF_2GHZ | CHF_HT20)
+        _tune(c, mac_c, channel_freq=CH6, channel_flags=CHF_2GHZ | CHF_HT20)
+        # The monitor's last transmission was a probe on ch1.
+        _tune(m, mac_m, channel_freq=CH1, channel_flags=CHF_2GHZ | CHF_HT20)
+        _drain_all([a, m, c])
+
+        m1 = b'ANNOUNCE-PRE-' + os.urandom(16)
+        a.sendall(make_frame(mac_a, channel_freq=CH6,
+                             channel_flags=CHF_2GHZ | CHF_HT20,
+                             payload=m1.ljust(64, b'\x00')))
+        got1, _ = _recv_with_marker(m, m1, timeout=0.3)
+        h.expect(not got1, 'monitor still filtered as ch1 before announcing')
+        _drain_all([a, c], settle=0.2)   # c (ch6) rightly heard m1
+
+        # Retune: header only, frame_len 0, carrying ch6.
+        m.sendall(make_frame(mac_m, channel_freq=CH6,
+                             channel_flags=CHF_2GHZ | CHF_HT20, payload=b''))
+        for peer, name in ((a, 'transmitter'), (c, 'bystander')):
+            peer.settimeout(0.3)
+            try:
+                leaked = peer.recv(8192)
+            except socket.timeout:
+                leaked = b''
+            h.expect(leaked == b'', f'announcement is delivered to nobody ({name})',
+                     f'{name} received {len(leaked)} bytes')
+
+        m2 = b'ANNOUNCE-POST-' + os.urandom(16)
+        a.sendall(make_frame(mac_a, channel_freq=CH6,
+                             channel_flags=CHF_2GHZ | CHF_HT20,
+                             payload=m2.ljust(64, b'\x00')))
+        got2, _ = _recv_with_marker(m, m2, timeout=0.5)
+        h.expect(got2, 'monitor hears ch6 after announcing ch6')
+        line = _peer_line(h.ctl_cmd('LIST_PEERS'), 'annmon')
+        h.expect('chan=6 ' in line, 'LIST_PEERS shows the announced channel', line)
+    finally:
+        a.close(); m.close(); c.close()
+
+
 def test_h1h2_h7_node_recycling(h: Harness):
     h.section('H1+H2 / H7: node and peer recycling under churn')
     h.restart_hub()
@@ -1320,6 +1384,45 @@ def test_b_bridge_trunk_not_channel_filtered(h: Harness):
         a.close(); br.close()
 
 
+def test_node_flag_demotes_tcp_peer_to_radio(h: Harness):
+    h.section('B: FLAG_NODE makes a TCP peer a channel-filtered single radio')
+    h.restart_hub(tcp_port=54331)
+    a  = h.data_conn()       # local single radio on ch1
+    nd = h.bridge_conn()     # arrives over TCP -> a bridge trunk by default...
+    try:
+        mac_a  = b'\x02\x00\x00\x05\x00\xaa'
+        mac_nd = b'\x02\x00\x00\x05\x00\xbb'
+
+        # ...but it registers as a single radio (vwifi-connect), so the hub
+        # must treat it as an ordinary node: channel-filtered, not a trunk.
+        nd.sendall(make_hello('remote-radio', node=True))
+        nd.sendall(make_frame(mac_nd, channel_freq=CH36,
+                              channel_flags=CHF_5GHZ | CHF_HT20))
+        _tune(a, mac_a, channel_freq=CH1, channel_flags=CHF_2GHZ | CHF_HT20)
+        _drain_all([a, nd])
+
+        # The control channel reports it as a node (bridge=0), not a trunk.
+        diag = h.ctl_cmd('DIAG')
+        line = next((l for l in diag.splitlines()
+                     if 'node=remote-radio' in l), '')
+        h.expect('bridge=0' in line,
+                 'FLAG_NODE peer is a node (bridge=0) despite arriving over TCP',
+                 line[:200] or repr(diag[:200]))
+
+        # A transmits on ch1. A trunk would receive it (previous test); this
+        # node is tuned to ch36 and must NOT, i.e. it is channel-filtered.
+        marker = b'NODE-CH1-' + os.urandom(16)
+        a.sendall(make_frame(mac_a, channel_freq=CH1,
+                             channel_flags=CHF_2GHZ | CHF_HT20,
+                             payload=marker.ljust(64, b'\x00')))
+        got, n = _recv_with_marker(nd, marker, timeout=0.5)
+        h.expect(not got,
+                 'single-radio TCP peer is channel-filtered (drops cross-channel)',
+                 f'unexpectedly received {n} bytes with the marker')
+    finally:
+        a.close(); nd.close()
+
+
 def test_phys_bridge_exempt_from_physics(h: Harness):
     h.section('Bridge: a physical-radio peer is exempt from the simulated '
               'physics model')
@@ -1364,6 +1467,96 @@ def test_phys_bridge_exempt_from_physics(h: Harness):
                  'non-physical peer is dropped by the 100% loss link (control)')
     finally:
         ap.close(); physbr.close(); normal.close()
+
+
+def _read_link_reports(sock, timeout):
+    """Read length-prefixed messages for up to `timeout` s and return the
+    link reports among them, each as {mac: (kind, value)}."""
+    reports, buf = [], b''
+    end = time.time() + timeout
+    while time.time() < end:
+        sock.settimeout(max(0.01, end - time.time()))
+        try:
+            chunk = sock.recv(65536)
+        except socket.timeout:
+            break
+        if not chunk:
+            break
+        buf += chunk
+        while len(buf) >= 4:
+            (n,) = struct.unpack('!I', buf[:4])
+            if len(buf) < 4 + n:
+                break
+            body, buf = buf[4:4 + n], buf[4 + n:]
+            if n >= 6 and struct.unpack('<I', body[:4])[0] == LINKS_MAGIC:
+                (count,) = struct.unpack('<H', body[4:6])
+                rep = {}
+                for i in range(count):
+                    e = body[6 + 10 * i:16 + 10 * i]
+                    rep[e[:6]] = (e[6], struct.unpack('<h', e[8:10])[0])
+                reports.append(rep)
+    return reports
+
+
+def test_links_reports_and_delivered_frames(h: Harness):
+    h.section('Retries: link reports to peers that ask, and DELIVERED frames '
+              'skip the receiver\'s loss draw only')
+    h.restart_hub()
+    tx = h.data_conn()
+    rx = h.data_conn()
+    by = h.data_conn()
+    plain = h.data_conn()
+    try:
+        mac_tx = b'\x02\x00\x00\x07\x00\x01'
+        mac_rx = b'\x02\x00\x00\x07\x00\x02'
+        mac_by = b'\x02\x00\x00\x07\x00\x03'
+        mac_pl = b'\x02\x00\x00\x07\x00\x04'
+        tx.sendall(make_hello('lktx', links=True))
+        rx.sendall(make_hello('lkrx'))
+        by.sendall(make_hello('lkby'))
+        plain.sendall(make_hello('lkplain'))
+        chan = dict(channel_freq=CH6, channel_flags=CHF_2GHZ | CHF_HT20)
+        for s, m in ((tx, mac_tx), (rx, mac_rx), (by, mac_by), (plain, mac_pl)):
+            _tune(s, m, **chan)
+        r1 = h.ctl_cmd('SET_LOSS lktx lkrx 1.0')
+        r2 = h.ctl_cmd('SET_LOSS lktx lkby 1.0')
+        h.expect('OK' in r1 and 'OK' in r2, 'loss links set', repr((r1[:60], r2[:60])))
+        _drain_all([rx, by, plain])
+
+        reps = _read_link_reports(tx, 2.5)
+        last = reps[-1] if reps else {}
+        h.expect(bool(reps), 'a peer that asked gets link reports')
+        h.expect(last.get(mac_rx) == (2, 10000),
+                 'the report gives the fixed loss to the receiver (1/10000)',
+                 repr(last.get(mac_rx)))
+        h.expect(mac_tx not in last, 'the report leaves out the peer itself')
+        h.expect(not _read_link_reports(plain, 1.2),
+                 'a peer that did not ask gets no link reports')
+
+        # An 802.11 data frame to mac_rx: FC, duration, addr1, addr2, addr3.
+        def data(marker):
+            hdr = b'\x08\x00\x00\x00' + mac_rx + mac_tx + mac_tx + b'\x00\x00'
+            return (hdr + marker).ljust(64, b'\x00')
+
+        m1 = b'LK-DELIVERED-' + os.urandom(12)
+        tx.sendall(make_frame(mac_tx, payload=data(m1), flags=FRAME_F_DELIVERED, **chan))
+        got_rx, _ = _recv_with_marker(rx, m1, timeout=0.5)
+        got_by, _ = _recv_with_marker(by, m1, timeout=0.5)
+        h.expect(got_rx, 'a DELIVERED frame reaches its receiver despite 100% loss')
+        h.expect(not got_by, 'a bystander still draws its own loss for it')
+
+        m2 = b'LK-PLAIN-' + os.urandom(12)
+        tx.sendall(make_frame(mac_tx, payload=data(m2), **chan))
+        got_rx, _ = _recv_with_marker(rx, m2, timeout=0.5)
+        h.expect(not got_rx, 'without DELIVERED the hub draws the loss (control)')
+
+        h.ctl_cmd('SET_MODEL none')
+        _drain_all([tx])
+        reps = _read_link_reports(tx, 1.5)
+        h.expect(bool(reps) and reps[-1] == {},
+                 'with the model off the reports are empty', repr(reps[-1:]))
+    finally:
+        tx.close(); rx.close(); by.close(); plain.close()
 
 
 def test_hub_survives_garbage(h: Harness):
@@ -1497,10 +1690,79 @@ def test_diag_reports_sender_channel(h: Harness):
         zero.close(); good.close()
 
 
+def _read_air_reports(sock, timeout):
+    """Read length-prefixed messages for up to `timeout` s and return the
+    air reports among them as (freq, radios, backlog_us)."""
+    reports, buf = [], b''
+    end = time.time() + timeout
+    while time.time() < end:
+        sock.settimeout(max(0.01, end - time.time()))
+        try:
+            chunk = sock.recv(65536)
+        except socket.timeout:
+            break
+        if not chunk:
+            break
+        buf += chunk
+        while len(buf) >= 4:
+            (n,) = struct.unpack('!I', buf[:4])
+            if len(buf) < 4 + n:
+                break
+            body, buf = buf[4:4 + n], buf[4 + n:]
+            if n >= 12 and struct.unpack('<I', body[:4])[0] == AIR_MAGIC:
+                reports.append(struct.unpack('<HHI', body[4:12]))
+    return reports
+
+
+def test_air_reports_shared_channel(h: Harness):
+    h.section('Shared airtime: the channel\'s backlog goes to the radios on '
+              'it that ask, and to no one else')
+    h.restart_hub()
+    a, b, plain, other = (h.data_conn() for _ in range(4))
+    try:
+        mac_a = b'\x02\x00\x00\x08\x00\x01'
+        mac_b = b'\x02\x00\x00\x08\x00\x02'
+        mac_p = b'\x02\x00\x00\x08\x00\x03'
+        mac_o = b'\x02\x00\x00\x08\x00\x04'
+        a.sendall(make_hello('aira', air=True))
+        b.sendall(make_hello('airb', air=True))
+        plain.sendall(make_hello('airplain'))
+        other.sendall(make_hello('airother', air=True))
+        ch6 = dict(channel_freq=CH6, channel_flags=CHF_2GHZ | CHF_HT20)
+        for s, m in ((a, mac_a), (b, mac_b), (plain, mac_p)):
+            _tune(s, m, **ch6)
+        _tune(other, mac_o, channel_freq=CH11, channel_flags=CHF_2GHZ | CHF_HT20)
+        _drain_all([a, b, plain, other], settle=0.2)
+        time.sleep(0.01)
+        # b sends 20 unicast 1500-byte data frames at 6 Mbit/s: ~2.2 ms each.
+        data = b'\x08\x00\x00\x00' + mac_a + mac_b + mac_b + b'\x00\x00'
+        data += b'\x00' * (1500 - len(data))
+        for _ in range(20):
+            b.sendall(make_frame(mac_b, payload=data, rate_code=0x0B, **ch6))
+        ra = _read_air_reports(a, 0.4)
+        rp = _read_air_reports(plain, 0.2)
+        ro = _read_air_reports(other, 0.2)
+        h.expect(len(ra) >= 1 and ra[0][0] == CH6,
+                 'a radio on the channel that asked gets an air report for it',
+                 repr(ra[:3]))
+        h.expect(bool(ra) and max(r[2] for r in ra) >= 10000,
+                 'its backlog reflects the other radio\'s frames (>= 10 ms)',
+                 repr(ra[:3]))
+        h.expect(bool(ra) and ra[0][1] >= 1, 'it counts the radios sending',
+                 repr(ra[:3]))
+        h.expect(rp == [], 'a radio that did not ask gets none', repr(rp[:3]))
+        h.expect(ro == [], 'a radio on another channel gets none', repr(ro[:3]))
+        r = h.ctl_cmd('STATS')
+        h.expect('air_reports=' in r, 'STATS counts air reports', repr(r[:120]))
+    finally:
+        a.close(); b.close(); plain.close(); other.close()
+
+
 TESTS = [
     test_c4_socket_perms,
     test_list_peers_empty,
     test_l6_tx_drop_column,
+    test_air_reports_shared_channel,
     test_c3_maclist_capacity,
     test_mac1_scan_randomization_does_not_fill_the_table,
     test_mac2_full_table_still_learns_the_current_address,
@@ -1531,10 +1793,13 @@ TESTS = [
     test_c1_vht80_80_center2_mismatch_drops,
     test_m3_he_mcs_rate_thresholds,
     test_c1_channel_change_mid_stream,
+    test_c1_channel_announcement,
     # B: inter-hub bridge trunk must not be channel-filtered
     test_b_bridge_trunk_not_channel_filtered,
+    test_node_flag_demotes_tcp_peer_to_radio,
     # Physical bridge: real-radio links bypass the simulated physics
     test_phys_bridge_exempt_from_physics,
+    test_links_reports_and_delivered_frames,
     # Mode inference + channel utilisation ("site survey")
     test_mode_and_channel_in_list_peers,
     test_survey_channel_utilisation,

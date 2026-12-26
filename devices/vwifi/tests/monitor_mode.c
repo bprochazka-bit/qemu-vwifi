@@ -252,6 +252,36 @@ int main(void)
     assert(found_inject);
     printf("  injection uses frame addr2 as tx_mac: PASS\n");
 
+    /* --- Retuning in monitor mode announces the channel to the hub ---
+     * A header with frame_len 0 and nothing after it: the hub records the
+     * channel and delivers it to nobody (abi/vwifi.h). Without it the hub
+     * keeps filtering a silent monitor by the last channel it transmitted
+     * on, and the capture stays empty. */
+    mock_backend_clear_events(m);
+    struct vwifi_channel ch11 = { .primary_freq = 2462 };
+    assert(ctrl_send(VWIFI_OP_SET_CHANNEL, &ch11, sizeof(ch11)) == 0);
+    int announces = 0;
+    for (size_t i = 0; i < mock_backend_event_count(m); i++) {
+        const struct mock_event *e = &mock_backend_events(m)[i];
+        if (e->kind != MOCK_EV_MEDIUM_TX) continue;
+        const struct vwifi_frame_hdr *h =
+            (const struct vwifi_frame_hdr *)(e->medium_buf + 4);
+        assert(e->medium_len == 4 + sizeof(*h));     /* header only */
+        assert(h->frame_len == 0);
+        assert(h->channel_freq == 2462);
+        assert(memcmp(h->tx_mac, sta_mac, 6) == 0);
+        announces++;
+    }
+    assert(announces == 1);
+    printf("  SET_CHANNEL in monitor mode announces the channel: PASS\n");
+
+    /* An announcement that reaches a device (an older hub forwards it)
+     * is not a frame: nothing goes up the RX ring. */
+    rx_tail_before = rreg(VWIFI_REG_RX_RING_TAIL);
+    medium_inject_rx(beacon, 0, 2462, -42, other_tx);
+    assert(rreg(VWIFI_REG_RX_RING_TAIL) == rx_tail_before);
+    printf("  a header-only frame is never delivered: PASS\n");
+
     printf("monitor_mode: PASS\n");
     free(g_dev);
     mock_backend_free(m);

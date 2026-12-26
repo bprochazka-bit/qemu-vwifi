@@ -135,6 +135,14 @@ test-crypto:
 	cc -O2 -Wall -Wno-deprecated-declarations -Isrc -I../../abi \
 		-o tests/build/test_ccmp tests/test_ccmp.c -lcrypto
 	./tests/build/test_ccmp
+	@if pkg-config --exists gnutls 2>/dev/null; then \
+		echo "=== again, with the GnuTLS-backed key cache ==="; \
+		cc -O2 -Wall -Wno-deprecated-declarations -Isrc -I../../abi \
+			-DVWIFI_CCM_GNUTLS $$(pkg-config --cflags gnutls) \
+			-o tests/build/test_ccmp_gnutls tests/test_ccmp.c -lcrypto \
+			$$(pkg-config --libs gnutls) && \
+		./tests/build/test_ccmp_gnutls; \
+	else echo "(gnutls development files not found: GnuTLS path not tested)"; fi
 
 .PHONY: test-wep
 test-wep:
@@ -162,6 +170,13 @@ test-ampdu:
 	cc -O2 -Wall -Isrc -I../../abi \
 		-o tests/build/test_ampdu tests/test_ampdu.c
 	./tests/build/test_ampdu
+
+.PHONY: test-ba
+test-ba:
+	@echo "=== Building and running Block Ack recipient unit test ==="
+	@mkdir -p tests/build
+	cc -O2 -Wall -Wextra -I../../abi -o tests/build/test_ba tests/test_ba.c
+	./tests/build/test_ba
 
 # ---- Static analysis (optional, requires cppcheck) ----------------
 

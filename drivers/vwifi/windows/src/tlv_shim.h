@@ -180,7 +180,34 @@ typedef struct _VWIFI_ASSOC_PARAMS
     USHORT AkmSuite;        /* VWIFI_AKM_*                      */
     USHORT CipherPairwise;  /* VWIFI_CIPHER_*                   */
     USHORT CipherGroup;     /* VWIFI_CIPHER_*                   */
+    BOOLEAN Mfp;            /* 802.11w negotiated               */
 } VWIFI_ASSOC_PARAMS;
+
+/* The authentication-frame body after the status field: finite cyclic
+ * group, token, scalar, element, and for hash-to-element the token and
+ * rejected-groups containers. The device's frame buffer is 1024. */
+#define VWIFI_SAE_BODY_MAX 960
+
+/* Turn an OID_WDI_SET_SAE_AUTH_PARAMS M1 into the device's request.
+ * `Buf` receives a struct vwifi_sae_auth and its body; *SaeStatus the
+ * WDI_SAE_STATUS that came with it, for the log. */
+NDIS_STATUS VwifiTlvParseSaeAuthParams(
+    _In_ ULONG PeerVersion,
+    _In_reads_bytes_(BufferLen) const VOID *Buffer,
+    _In_ ULONG BufferLen,
+    _Out_writes_bytes_to_(Cap, *Len) struct vwifi_sae_auth *Buf,
+    _In_ ULONG Cap,
+    _Out_ PULONG Len,
+    _Out_ PULONG SaeStatus);
+
+/* `Frame` is the AP's whole authentication frame, Ev->frame_len bytes,
+ * or empty for the kinds that carry none. */
+NDIS_STATUS VwifiTlvGenerateSaeParamsNeeded(
+    _In_ ULONG PeerVersion,
+    _In_ const struct vwifi_sae_ev *Ev,
+    _In_reads_bytes_opt_(Ev->frame_len) const UCHAR *Frame,
+    _Outptr_result_bytebuffer_(*BufferLen) VOID **Buffer,
+    _Out_ PULONG BufferLen);
 
 NDIS_STATUS VwifiTlvGenerateAssociationResult(
     _In_ ULONG PeerVersion,

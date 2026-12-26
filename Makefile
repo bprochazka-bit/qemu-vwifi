@@ -61,13 +61,18 @@ HOST_BINS := \
 	$(BUILD)/vwifi-host-relay \
 	$(BUILD)/vwifi-ctl
 
-USERSPACE_BINS := $(MEDIUM_BINS) $(HOST_BINS)
+# The remote client: connect to a medium over TCP and expose a local card.
+CONNECT_BINS := \
+	$(BUILD)/vwifi-connect
 
-.PHONY: all userspace medium host-tools
+USERSPACE_BINS := $(MEDIUM_BINS) $(HOST_BINS) $(CONNECT_BINS)
+
+.PHONY: all userspace medium host-tools connect
 all: userspace
 userspace: $(USERSPACE_BINS)
 medium: $(MEDIUM_BINS)
 host-tools: $(HOST_BINS)
+connect: $(CONNECT_BINS)
 
 $(BUILD):
 	@mkdir -p $(BUILD)
@@ -86,6 +91,9 @@ $(BUILD)/vwifi-host-relay: host/tools/vwifi_host_relay.c $(ABI)/vwifi.h | $(BUIL
 	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ $<
 
 $(BUILD)/vwifi-ctl: host/tools/vwifi_ctl.c $(ABI)/vwifi.h $(ABI)/vwifi_host_ioctl.h | $(BUILD)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ $<
+
+$(BUILD)/vwifi-connect: connect/linux/vwifi_connect.c $(ABI)/vwifi.h $(ABI)/vwifi_host_ioctl.h | $(BUILD)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ $<
 
 # ---------- Legacy medium hubs ----------
@@ -350,15 +358,31 @@ qemu-clean: check-qemu-src
 # kernel headers. Both QEMU device models keep their logic in a portable
 # core that the tests drive through a mock backend.
 
-.PHONY: test test-medium test-devices
-test: test-medium test-devices
+.PHONY: test test-medium test-devices test-pseudohost
+test: test-medium test-devices test-pseudohost
 
-test-medium: $(BUILD)/vwifi-medium
+test-medium: $(BUILD)/vwifi-medium $(BUILD)/test-bridge-rate $(BUILD)/test-bridge-radiotap
 	VWIFI_MEDIUM=$(BUILD)/vwifi-medium python3 medium/tests/harness.py
+	$(BUILD)/test-bridge-rate
+	$(BUILD)/test-bridge-radiotap
+
+# The bridge's rate control, with its main() renamed (see the source).
+$(BUILD)/test-bridge-rate: medium/tests/bridge_rate.c medium/tools/vwifi_phys_bridge.c $(ABI)/vwifi.h | $(BUILD)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ $<
+
+# The bridge's radiotap parsing (rate, MCS, A-MPDU marker).
+$(BUILD)/test-bridge-radiotap: medium/tests/bridge_radiotap.c medium/tools/vwifi_phys_bridge.c $(ABI)/vwifi.h | $(BUILD)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ $<
 
 test-devices:
 	$(MAKE) -C devices/vwifi test
 	$(MAKE) -C devices/ath9k test-crypto test-wep test-tkip test-ampdu
+
+# The pseudo-host suite is pure Python (stdlib only): crypto KATs, the
+# WPA2 four-way handshake against an in-process authenticator, the
+# netstack/DHCP, and a full connect against an in-process mock hub+AP.
+test-pseudohost:
+	python3 -m unittest discover -s pseudohost/tests -p 'test_*.py'
 
 # ---------- Clean ----------
 

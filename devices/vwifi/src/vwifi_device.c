@@ -24,7 +24,21 @@
 
 #include <string.h>
 #include <errno.h>
-#include <arpa/inet.h>   /* htonl/ntohl — no other network deps */
+/*
+ * htonl/ntohl for the wire length prefix. POSIX puts these in
+ * <arpa/inet.h>, which does not exist on Windows. The portable core is
+ * deliberately free of platform network headers (and of <winsock2.h> in
+ * particular), so on Windows — where every target is little-endian, just
+ * like the hosts the Linux/QEMU build runs on — map them to the MSVC
+ * byte-swap intrinsic, which produces byte-for-byte identical output.
+ */
+#if defined(_WIN32)
+#  include <stdlib.h>     /* _byteswap_ulong */
+#  define htonl(x) _byteswap_ulong((unsigned long)(x))
+#  define ntohl(x) _byteswap_ulong((unsigned long)(x))
+#else
+#  include <arpa/inet.h>  /* htonl/ntohl — no other network deps */
+#endif
 
 #include "vwifi_device.h"
 #include "vwifi_abi.h"      /* device <-> guest driver PCI contract */
@@ -150,6 +164,10 @@ struct vwifi_scan {
 
     /* Channel to restore when the scan finishes. */
     struct vwifi_channel saved_channel;
+
+    /* We told the AP we were dozing before leaving its channel (a Null
+     * frame with the PM bit), and owe it a wake-up when we are back. */
+    bool     ps_hold;
 };
 
 /* ============================================================
@@ -166,15 +184,22 @@ struct vwifi_key_slot {
     bool     valid;
     uint16_t cipher;                       /* VWIFI_CIPHER_* */
     uint8_t  key_idx;
-    struct vwifi_aes128 aes;               /* expanded key schedule */
+    union {                                /* expanded key, by cipher */
+        struct vwifi_aes128 aes;           /* CCMP-128, BIP-CMAC-128 */
+        struct vwifi_gcm256 gcm;           /* GCMP-256, BIP-GMAC-256 */
+    };
     uint8_t  tx_pn[VWIFI_PN_LEN];          /* next PN to transmit */
     uint8_t  rx_pn[VWIFI_PN_LEN];          /* highest PN seen */
     bool     rx_pn_valid;
+    /* Protected management frames count separately on receive. */
+    uint8_t  rx_mgmt_pn[VWIFI_PN_LEN];
+    bool     rx_mgmt_pn_valid;
 };
 
 struct vwifi_keys {
     struct vwifi_key_slot pairwise;        /* PTK */
     struct vwifi_key_slot group[4];        /* GTK, indexed by key id */
+    struct vwifi_key_slot igtk[2];         /* IGTK, key ids 4 and 5 */
 };
 
 /* ============================================================
@@ -195,6 +220,7 @@ struct vwifi_timers {
     uint64_t scan_us;      /* next scan channel hop */
     uint64_t conn_us;      /* auth/assoc response timeout */
     uint64_t beacon_us;    /* next beacon transmission */
+    uint64_t saq_us;       /* SA Query retry */
 };
 
 /* ============================================================
@@ -262,6 +288,9 @@ struct vwifi_ap {
 /* ============================================================
  * Connect / association state machine
  *
+ * With SAE the first step is instead an exchange with the OS supplicant
+ * and the AP (CONN_SAE; see struct vwifi_sae_auth in the ABI header).
+ *
  * op_connect -> send Auth Request  -> AUTH_SENT
  *   Auth Response (status 0)       -> send Assoc Request -> ASSOC_SENT
  *   Assoc Response (status 0)      -> ASSOCIATED, emit ASSOC_RESULT
@@ -280,6 +309,7 @@ struct vwifi_ap {
 enum vwifi_conn_state {
     VWIFI_CONN_IDLE = 0,
     VWIFI_CONN_AUTH_SENT,
+    VWIFI_CONN_SAE,            /* SAE exchange; see struct vwifi_sae_auth */
     VWIFI_CONN_ASSOC_SENT,
     VWIFI_CONN_ASSOCIATED,
 };
@@ -316,6 +346,17 @@ enum vwifi_conn_state {
  * this timer is to fail eventually, not quickly. */
 #define VWIFI_CONN_TIMEOUT_MS  5000
 
+/* SAE frames are retransmitted by this device (the OS supplicant only
+ * supplies their contents). Three tries a second apart. */
+#define VWIFI_SAE_RETRY_MS     1000
+#define VWIFI_SAE_TRIES        3
+#define VWIFI_SAE_FRAME_MAX    1024
+
+/* SA Query: asked when an unprotected deauth claims the AP forgot us.
+ * No answer to any of them means it did. */
+#define VWIFI_SAQ_RETRY_MS     200
+#define VWIFI_SAQ_TRIES        5
+
 /* Max association-response IEs we keep to hand back to the driver. */
 #define VWIFI_ASSOC_IE_MAX  512
 
@@ -330,6 +371,7 @@ struct vwifi_conn {
     uint16_t cipher_pairwise;
     uint16_t cipher_group;
     uint16_t akm_suite;
+    uint8_t  akm_sel;          /* the 00-0F-AC suite chosen for it */
     uint16_t aid;
 
     /* IEs the driver asked us to include in the Assoc Request. */
@@ -344,6 +386,22 @@ struct vwifi_conn {
      * which RSN element was exchanged. */
     uint8_t  sent_frame[VWIFI_ASSOC_IE_MAX];
     uint16_t sent_frame_len;
+
+    /* Management-frame protection negotiated: asked for, and offered by
+     * the AP (always, with SAE). Never on for an AP that lacks it -- we
+     * would ignore its deauths, all of which are unprotected. */
+    bool     mfp;
+
+    /* SAE: the authentication frame we last sent, for retransmission. */
+    uint8_t  sae_frame[VWIFI_SAE_FRAME_MAX];
+    uint16_t sae_len;
+    uint16_t sae_trans;        /* 0 nothing sent yet, 1 commit, 2 confirm */
+    uint8_t  sae_tries;
+    bool     sae_wait_host;    /* the next move is the supplicant's */
+    bool     sae_h2e;          /* commit used hash-to-element */
+
+    uint16_t saq_tid;
+    uint8_t  saq_tries;        /* 0 = no SA Query running */
 };
 
 struct vwifi_dev {
@@ -354,6 +412,13 @@ struct vwifi_dev {
     /* Node identity for logging; owned by the backend. */
     const char *node_id;
     bool        verbose;
+
+    /* Extra flag byte appended to the hub hello (VWIFI_HELLO_FLAG_*).
+     * 0 for the native QEMU/vfio paths. A backend whose uplink is a TCP
+     * connection to a remote hub sets VWIFI_HELLO_FLAG_NODE here (via
+     * vwifi_set_hello_flags), so the hub treats this single radio as a
+     * channel-filtered node rather than an inter-hub bridge trunk. */
+    uint8_t     hello_flags;
 
     /* MMIO register shadow. */
     uint32_t regs[VWIFI_MMIO_SIZE / 4];
@@ -418,6 +483,9 @@ static void medium_send_frame(struct vwifi_dev *d, const uint8_t *frame,
                               uint16_t channel_freq, uint64_t tsf_us,
                               bool inject);
 static void conn_timeout(struct vwifi_dev *d);
+static void saq_tick(struct vwifi_dev *d);
+static bool conn_exchanging(const struct vwifi_dev *d);
+static void sta_send_null_pm(struct vwifi_dev *d, bool pm);
 static bool conn_rx_mgmt(struct vwifi_dev *d,
                          const uint8_t *frame, uint16_t frame_len);
 static bool sta_is_our_data_frame(const struct vwifi_dev *d,
@@ -432,6 +500,10 @@ struct vwifi_key_slot;
 static struct vwifi_key_slot *key_slot_for_rx(struct vwifi_dev *d,
                                               const uint8_t *frame,
                                               uint8_t key_id);
+static int slot_encrypt(struct vwifi_key_slot *ks, uint8_t *frame,
+                        size_t len, size_t cap);
+static int slot_decrypt(const struct vwifi_key_slot *ks, uint8_t *frame,
+                        size_t len);
 static void timers_rearm(struct vwifi_dev *d);
 static void timer_set_rel(struct vwifi_dev *d, uint64_t *slot, uint32_t ms);
 static void timer_clear(struct vwifi_dev *d, uint64_t *slot);
@@ -532,12 +604,15 @@ void vwifi_medium_hello(struct vwifi_dev *d)
 
     if (id_len > sizeof(buf) - 8) id_len = sizeof(buf) - 8;
 
-    payload_len = 4 + (uint32_t)id_len;
+    /* Optional trailing flags byte (see vwifi_dev.hello_flags). */
+    payload_len = 4 + (uint32_t)id_len + (d->hello_flags ? 1u : 0u);
     len_be = htonl(payload_len);
 
     memcpy(buf + off, &len_be, 4); off += 4;
     memcpy(buf + off, &magic,  4); off += 4;
     memcpy(buf + off, id, id_len); off += id_len;
+    if (d->hello_flags)
+        buf[off++] = d->hello_flags;
 
     (void)d->ops->medium_send(d->be, buf, off);
 
@@ -570,6 +645,23 @@ static bool frame_get_addr2(const uint8_t *frame, uint16_t frame_len,
 
     memcpy(out_mac, frame + 10, 6);
     return true;
+}
+
+/*
+ * Tell the hub which channel we are on without putting anything on the
+ * air: a header with frame_len 0 (abi/vwifi.h). The hub filters what it
+ * delivers by the channel each peer last transmitted on, and in monitor
+ * mode we transmit nothing, so without this a retuned monitor captures
+ * only whatever channel the last scan happened to end on.
+ */
+static void medium_announce_channel(struct vwifi_dev *d)
+{
+    static const uint8_t none[1];
+
+    if (!d->channel.primary_freq) return;
+    medium_send_frame(d, none, 0, 0, 0, 0, false);
+    VWIFI_TRACE(d, "announced channel %u MHz to the hub",
+                d->channel.primary_freq);
 }
 
 static void medium_send_frame(struct vwifi_dev *d, const uint8_t *frame,
@@ -830,10 +922,10 @@ static void medium_deliver_rx(struct vwifi_dev *d,
                     return;
                 }
 
-                dlen = vwifi_ccmp_decrypt(&ks->aes, work, frame_len, NULL, NULL);
+                dlen = slot_decrypt(ks, work, frame_len);
                 if (dlen < 0) {
                     VWIFI_TRACE(d, "rx dropped: %s",
-                                dlen == -2 ? "MIC failure" : "malformed CCMP");
+                                dlen == -2 ? "MIC failure" : "malformed");
                     d->drops++;
                     d->regs[VWIFI_REG_DIAG_DROPS / 4] = d->drops;
                     return;
@@ -930,7 +1022,11 @@ static void medium_process_rxbuf(struct vwifi_dev *d)
                 uint32_t hdr_size = (hdr->version >= 2)
                                     ? VWIFI_HDR_SIZE
                                     : VWIFI_HDR_SIZE_V1;
-                if (msg_len >= hdr_size + hdr->frame_len) {
+                /* frame_len 0 is a channel announcement meant for the
+                 * hub alone; one that reaches us (an older hub) is not
+                 * a frame. */
+                if (hdr->frame_len &&
+                    msg_len >= hdr_size + hdr->frame_len) {
                     medium_deliver_rx(d, hdr, msg + hdr_size, hdr->frame_len);
                 }
             }
@@ -1516,6 +1612,13 @@ static void scan_finish(struct vwifi_dev *d, int32_t status)
     /* Restore the pre-scan channel. */
     d->channel = d->scan.saved_channel;
 
+    /* Back on the AP's channel: wake, and it releases what it held. */
+    if (d->scan.ps_hold) {
+        d->scan.ps_hold = false;
+        if (d->conn.state == VWIFI_CONN_ASSOCIATED)
+            sta_send_null_pm(d, false);
+    }
+
     VWIFI_TRACE(d, "scan complete (status %d), restored %u MHz",
                 st, d->channel.primary_freq);
 
@@ -1560,6 +1663,7 @@ static void timers_rearm(struct vwifi_dev *d)
 
     const uint64_t cands[] = {
         d->timers.scan_us, d->timers.conn_us, d->timers.beacon_us,
+        d->timers.saq_us,
     };
     for (unsigned i = 0; i < sizeof(cands)/sizeof(cands[0]); i++) {
         if (cands[i] == 0) continue;            /* inactive */
@@ -1601,10 +1705,11 @@ void vwifi_timer_expired(struct vwifi_dev *d)
     }
     if (d->timers.conn_us && now >= d->timers.conn_us) {
         d->timers.conn_us = 0;
-        if (d->conn.state == VWIFI_CONN_AUTH_SENT ||
-            d->conn.state == VWIFI_CONN_ASSOC_SENT) {
-            conn_timeout(d);
-        }
+        if (conn_exchanging(d)) conn_timeout(d);
+    }
+    if (d->timers.saq_us && now >= d->timers.saq_us) {
+        d->timers.saq_us = 0;
+        saq_tick(d);
     }
     if (d->timers.beacon_us && now >= d->timers.beacon_us) {
         uint64_t due = d->timers.beacon_us;
@@ -1626,8 +1731,7 @@ static int32_t op_scan(struct vwifi_dev *d, const void *in_buf, uint32_t in_len)
     if (d->op_mode == VWIFI_MODE_MONITOR) return -1;    /* no scan in NetMon */
     /* Don't hop channels out from under an in-flight auth/assoc
      * exchange — they share the one-shot timer and the radio. */
-    if (d->conn.state == VWIFI_CONN_AUTH_SENT ||
-        d->conn.state == VWIFI_CONN_ASSOC_SENT) return -16;
+    if (conn_exchanging(d)) return -16;
 
     /* Nor out from under a 4-way handshake, which is the same kind of
      * exchange and was not covered by the test above.
@@ -1727,6 +1831,13 @@ static int32_t op_scan(struct vwifi_dev *d, const void *in_buf, uint32_t in_len)
     d->scan.cur_channel   = 0;
     d->scan.state         = VWIFI_SCAN_DWELL;
 
+    /* Associated: doze before leaving the AP's channel (see
+     * sta_send_null_pm), so what it sends meanwhile waits for us. */
+    if (d->conn.state == VWIFI_CONN_ASSOCIATED) {
+        sta_send_null_pm(d, true);
+        d->scan.ps_hold = true;
+    }
+
     VWIFI_TRACE(d, "scan start: %u channels, dwell %u ms, %u ssids",
                 d->scan.num_channels, d->scan.dwell_ms, d->scan.num_ssids);
 
@@ -1752,6 +1863,10 @@ static int32_t op_scan_abort(struct vwifi_dev *d)
 #define IEEE80211_SUBTYPE_AUTH        11
 #define IEEE80211_SUBTYPE_DEAUTH      12
 #define IEEE80211_SUBTYPE_DISASSOC    10
+#define IEEE80211_SUBTYPE_ACTION      13
+
+#define IEEE80211_CATEGORY_SA_QUERY    8
+#define IEEE80211_STATUS_SAE_H2E     126
 
 #define IEEE80211_AUTH_ALG_OPEN        0
 #define IEEE80211_AUTH_ALG_SAE         3
@@ -1768,6 +1883,22 @@ static inline void put_le16(uint8_t *p, uint16_t v)
     p[1] = (uint8_t)(v >> 8);
 }
 
+/* An authentication or association exchange is in flight. */
+static bool conn_exchanging(const struct vwifi_dev *d)
+{
+    return d->conn.state == VWIFI_CONN_AUTH_SENT ||
+           d->conn.state == VWIFI_CONN_SAE ||
+           d->conn.state == VWIFI_CONN_ASSOC_SENT;
+}
+
+/* Management-frame protection is in force: negotiated, and the pairwise
+ * key it needs is installed. */
+static bool conn_mfp_active(const struct vwifi_dev *d)
+{
+    return d->conn.state == VWIFI_CONN_ASSOCIATED && d->conn.mfp &&
+           d->keys.pairwise.valid;
+}
+
 /* Build the common 24-byte management header. */
 static uint16_t mgmt_hdr(struct vwifi_dev *d, uint8_t *buf, uint8_t subtype,
                          const uint8_t da[6], const uint8_t bssid[6])
@@ -1780,6 +1911,33 @@ static uint16_t mgmt_hdr(struct vwifi_dev *d, uint8_t *buf, uint8_t subtype,
     memcpy(buf + 16, bssid, 6);            /* addr3 = BSSID */
     put_le16(buf + 22, (uint16_t)(d->seq_num++ << 4));   /* seq ctrl */
     return IEEE80211_MGMT_HDR_LEN;
+}
+
+/*
+ * A Null data frame to our AP, ToDS, PM bit as given. With PM set the AP
+ * buffers what it has for us instead of sending it into a channel we
+ * have left; clearing it makes the AP release the buffer. This is what
+ * any real station does around an off-channel scan while associated.
+ *
+ * Without it every scan was a blackout. NetworkManager's wpa_supplicant
+ * background-scans every 30 s when the driver cannot monitor signal
+ * strength, the sweep takes ~1.6 s, and a ping running alongside lost
+ * 5% of its replies all hour while ath9k in the same guest lost none.
+ */
+static void sta_send_null_pm(struct vwifi_dev *d, bool pm)
+{
+    uint8_t f[IEEE80211_MGMT_HDR_LEN];
+
+    memset(f, 0, sizeof(f));
+    f[0] = 0x48;                          /* type data, subtype Null */
+    f[1] = 0x01 | (pm ? 0x10 : 0);        /* ToDS, PwrMgt */
+    memcpy(f + 4,  d->conn.bssid, 6);     /* addr1 = BSSID (RA) */
+    memcpy(f + 10, d->sta_mac, 6);        /* addr2 = us (TA) */
+    memcpy(f + 16, d->conn.bssid, 6);     /* addr3 = BSSID */
+    put_le16(f + 22, (uint16_t)(d->seq_num++ << 4));
+    medium_send_frame(d, f, sizeof(f), 0, d->conn.channel_freq,
+                      d->ops->now_us(d->be), false);
+    VWIFI_TRACE(d, "null frame to the AP, PM=%d", pm);
 }
 
 static void conn_send_auth_req(struct vwifi_dev *d)
@@ -1845,14 +2003,15 @@ static uint8_t rsn_akm_selector(uint16_t akm)
     case VWIFI_AKM_8021X: return 1;
     case VWIFI_AKM_PSK:   return 2;
     case VWIFI_AKM_SAE:   return 8;
+    case VWIFI_AKM_8021X_192: return 12;
     default:              return 0;
     }
 }
 
 static uint16_t ie_put_rsn(uint8_t *buf, uint16_t len,
-                           uint16_t akm, uint16_t pairwise, uint16_t group)
+                           uint8_t akm_sel, uint16_t pairwise,
+                           uint16_t group, bool mfp)
 {
-    uint8_t akm_sel      = rsn_akm_selector(akm);
     uint8_t pairwise_sel = rsn_cipher_selector(pairwise);
     uint8_t group_sel    = rsn_cipher_selector(group);
 
@@ -1862,7 +2021,7 @@ static uint16_t ie_put_rsn(uint8_t *buf, uint16_t len,
     if (group_sel == 0) group_sel = pairwise_sel;
 
     buf[len++] = IEEE80211_EID_RSN;
-    buf[len++] = 20;
+    buf[len++] = akm_sel == 12 ? 26 : 20;
 
     put_le16(buf + len, 1);                 /* version */
     len += 2;
@@ -1878,17 +2037,45 @@ static uint16_t ie_put_rsn(uint8_t *buf, uint16_t len,
     memcpy(buf + len, rsn_oui, 3); len += 3;
     buf[len++] = akm_sel;
 
-    put_le16(buf + len, 0);                 /* RSN capabilities */
+    /* RSN capabilities: MFPC alone. Not MFPR -- a station that requires
+     * protection refuses transition-mode networks, and the AP enforces
+     * its own requirement. The group management cipher is left out,
+     * which means BIP-CMAC-128, except in the 192-bit mode, which has
+     * to say BIP-GMAC-256 (after an empty PMKID list). */
+    put_le16(buf + len, mfp ? 0x0080 : 0);
     len += 2;
+    if (akm_sel == 12) {
+        put_le16(buf + len, 0); len += 2;
+        memcpy(buf + len, rsn_oui, 3); len += 3;
+        buf[len++] = 12;
+    }
 
     return len;
+}
+
+/* Did the driver supply this element for the association request? */
+static bool req_has_ie(const struct vwifi_dev *d, uint8_t eid)
+{
+    const uint8_t *p = d->conn.req_ies;
+    uint16_t n = d->conn.req_ie_len;
+
+    while (n >= 2) {
+        uint16_t l = (uint16_t)(2 + p[1]);
+
+        if (p[0] == eid) return true;
+        if (l > n) return false;
+        p += l;
+        n = (uint16_t)(n - l);
+    }
+    return false;
 }
 
 static void conn_send_assoc_req(struct vwifi_dev *d)
 {
     /* mgmt header + fixed body + SSID + rates + whatever the driver adds */
     uint8_t frame[IEEE80211_MGMT_HDR_LEN + 4 + (2 + 33) +
-                  (2 + 8) + (2 + 4) + (2 + 20) + VWIFI_ASSOC_IE_MAX];
+                  (2 + 8) + (2 + 4) + (2 + 26) + (2 + 1) +
+                  VWIFI_ASSOC_IE_MAX];
     uint16_t len = mgmt_hdr(d, frame, IEEE80211_SUBTYPE_ASSOC_REQ,
                             d->conn.bssid, d->conn.bssid);
     uint16_t rsn_bytes = 0;
@@ -1917,13 +2104,24 @@ static void conn_send_assoc_req(struct vwifi_dev *d)
     len = ie_put_supp_rates(frame, len, d->conn.channel_freq);
 
     /* RSN, when the connect asked for a protected network. Built here
-     * because nothing above builds it -- see ie_put_rsn. */
-    {
+     * because WDI does not build it -- see ie_put_rsn. A driver that
+     * supplies one (Linux: wpa_supplicant's) knows better, and it is the
+     * one the four-way handshake will be checked against. */
+    if (!req_has_ie(d, IEEE80211_EID_RSN)) {
         uint16_t before = len;
 
-        len = ie_put_rsn(frame, len, d->conn.akm_suite,
-                         d->conn.cipher_pairwise, d->conn.cipher_group);
+        len = ie_put_rsn(frame, len, d->conn.akm_sel,
+                         d->conn.cipher_pairwise, d->conn.cipher_group,
+                         d->conn.mfp);
         rsn_bytes = (uint16_t)(len - before);
+    }
+
+    /* RSNXE, when the SAE commit used hash-to-element: an AP rejects an
+     * H2E station that does not repeat the capability here. */
+    if (d->conn.sae_h2e && !req_has_ie(d, 244)) {
+        frame[len++] = 244;
+        frame[len++] = 1;
+        frame[len++] = 0x20;
     }
 
     /* Driver-supplied IEs (vendor elements; WDI passes only those). */
@@ -1974,25 +2172,103 @@ static void conn_send_assoc_req(struct vwifi_dev *d)
     }
 
     VWIFI_TRACE(d, "conn: -> Assoc Request (ssid='%s', %u RSN bytes "
-                   "[akm %u cipher %u/%u], %u extra IE bytes)",
-                d->conn.ssid, rsn_bytes, d->conn.akm_suite,
+                   "[akm suite %u cipher %u/%u], %u extra IE bytes)",
+                d->conn.ssid, rsn_bytes, d->conn.akm_sel,
                 d->conn.cipher_pairwise, d->conn.cipher_group,
                 d->conn.req_ie_len);
     medium_send_frame(d, frame, len, 0, d->conn.channel_freq,
                       d->ops->now_us(d->be), false);
 }
 
+/* Send a robust management frame (deauth, disassoc, action), protected
+ * when protection is in force. An AP that negotiated it ignores an
+ * unprotected deauth from us and goes on believing we are associated,
+ * which then costs the next connect an SA Query timeout. */
+static void mgmt_send_robust(struct vwifi_dev *d, uint8_t *frame,
+                             uint16_t len, size_t cap)
+{
+    if (conn_mfp_active(d)) {
+        struct vwifi_key_slot *ks = &d->keys.pairwise;
+        int elen = slot_encrypt(ks, frame, len, cap);
+
+        if (elen < 0) return;
+        len = (uint16_t)elen;
+    }
+    medium_send_frame(d, frame, len, 0, d->conn.channel_freq,
+                      d->ops->now_us(d->be), false);
+}
+
 static void conn_send_deauth(struct vwifi_dev *d, uint16_t reason)
 {
-    uint8_t frame[IEEE80211_MGMT_HDR_LEN + 2];
+    uint8_t frame[IEEE80211_MGMT_HDR_LEN + 2 + 24];
     uint16_t len = mgmt_hdr(d, frame, IEEE80211_SUBTYPE_DEAUTH,
                             d->conn.bssid, d->conn.bssid);
     put_le16(frame + len, reason);
     len += 2;
 
-    VWIFI_TRACE(d, "conn: -> Deauth (reason %u)", reason);
-    medium_send_frame(d, frame, len, 0, d->conn.channel_freq,
-                      d->ops->now_us(d->be), false);
+    VWIFI_TRACE(d, "conn: -> Deauth (reason %u)%s", reason,
+                conn_mfp_active(d) ? " protected" : "");
+    mgmt_send_robust(d, frame, len, sizeof(frame));
+}
+
+/* ------------------------------------------------------------
+ * SA Query (802.11-2016 11.14)
+ * ------------------------------------------------------------ */
+
+static void saq_send(struct vwifi_dev *d, uint8_t action, const uint8_t tid[2])
+{
+    uint8_t frame[IEEE80211_MGMT_HDR_LEN + 4 + 24];
+    uint16_t len = mgmt_hdr(d, frame, IEEE80211_SUBTYPE_ACTION,
+                            d->conn.bssid, d->conn.bssid);
+
+    frame[len++] = IEEE80211_CATEGORY_SA_QUERY;
+    frame[len++] = action;                      /* 0 request, 1 response */
+    frame[len++] = tid[0];
+    frame[len++] = tid[1];
+    mgmt_send_robust(d, frame, len, sizeof(frame));
+}
+
+static void saq_stop(struct vwifi_dev *d)
+{
+    d->conn.saq_tries = 0;
+    timer_clear(d, &d->timers.saq_us);
+}
+
+static void saq_try(struct vwifi_dev *d)
+{
+    uint8_t tid[2];
+
+    d->conn.saq_tries++;
+    put_le16(tid, d->conn.saq_tid);
+    VWIFI_TRACE(d, "conn: -> SA Query request %u/%u",
+                d->conn.saq_tries, VWIFI_SAQ_TRIES);
+    saq_send(d, 0, tid);
+    timer_set_rel(d, &d->timers.saq_us, VWIFI_SAQ_RETRY_MS);
+}
+
+static void saq_start(struct vwifi_dev *d)
+{
+    if (d->conn.saq_tries) return;              /* already asking */
+    d->conn.saq_tid++;
+    saq_try(d);
+}
+
+static void saq_tick(struct vwifi_dev *d)
+{
+    struct vwifi_disconnect_ev ev = { 0 };
+
+    if (!d->conn.saq_tries || !conn_mfp_active(d)) return;
+    if (d->conn.saq_tries < VWIFI_SAQ_TRIES) {
+        saq_try(d);
+        return;
+    }
+
+    VWIFI_TRACE(d, "conn: SA Query unanswered -- the AP has lost us");
+    d->conn.saq_tries = 0;
+    d->conn.state = VWIFI_CONN_IDLE;
+    memset(&d->keys, 0, sizeof(d->keys));
+    ev.reason_code = 6;      /* class 2 frame from nonauthenticated STA */
+    vwifi_post_event(d, VWIFI_EV_DISCONNECTED, &ev, sizeof(ev));
 }
 
 /* Emit ASSOC_RESULT to the driver. */
@@ -2009,6 +2285,7 @@ static void conn_emit_assoc_result(struct vwifi_dev *d, uint16_t status_code,
 
     memset(r, 0, sizeof(*r));
     memcpy(r->bssid, d->conn.bssid, 6);
+    r->flags       = d->conn.mfp ? VWIFI_ASSOC_F_MFP : 0;
     r->status_code = status_code;
     r->aid         = d->conn.aid;
     r->ie_len      = ie_len;
@@ -2036,6 +2313,139 @@ static void conn_fail(struct vwifi_dev *d, uint16_t status_code)
     conn_emit_assoc_result(d, status_code, NULL, 0);
 }
 
+/* ------------------------------------------------------------
+ * SAE
+ * ------------------------------------------------------------ */
+
+static void sae_post(struct vwifi_dev *d, uint16_t kind,
+                     const uint8_t *frame, uint16_t frame_len)
+{
+    uint8_t buf[sizeof(struct vwifi_sae_ev) + VWIFI_SAE_FRAME_MAX];
+    struct vwifi_sae_ev *ev = (struct vwifi_sae_ev *)buf;
+
+    if (frame_len > VWIFI_SAE_FRAME_MAX) return;
+    memset(ev, 0, sizeof(*ev));
+    memcpy(ev->bssid, d->conn.bssid, 6);
+    ev->kind      = kind;
+    ev->frame_len = frame_len;
+    if (frame_len) memcpy(buf + sizeof(*ev), frame, frame_len);
+
+    /* Everything but an error leaves the next move with the supplicant. */
+    if (kind != VWIFI_SAE_EV_ERROR) {
+        d->conn.sae_wait_host = true;
+        timer_set_rel(d, &d->timers.conn_us, VWIFI_CONN_TIMEOUT_MS);
+    }
+    vwifi_post_event(d, VWIFI_EV_SAE_AUTH, buf,
+                     (uint32_t)(sizeof(*ev) + frame_len));
+}
+
+static void sae_transmit(struct vwifi_dev *d)
+{
+    /* A fresh sequence number each time: a retransmission from here is a
+     * new frame, not a MAC-level retry. */
+    put_le16(d->conn.sae_frame + 22, (uint16_t)(d->seq_num++ << 4));
+    d->conn.sae_tries++;
+    medium_send_frame(d, d->conn.sae_frame, d->conn.sae_len, 0,
+                      d->conn.channel_freq, d->ops->now_us(d->be), false);
+    timer_set_rel(d, &d->timers.conn_us, VWIFI_SAE_RETRY_MS);
+}
+
+static void sae_timeout(struct vwifi_dev *d)
+{
+    if (!d->conn.sae_wait_host && d->conn.sae_tries < VWIFI_SAE_TRIES) {
+        if (d->conn.sae_trans == 1) {
+            VWIFI_TRACE(d, "sae: no answer to our commit, sending it again");
+            sae_transmit(d);
+        } else {
+            /* The AP may have taken our confirm and lost its own, and
+             * then only a confirm with a higher counter gets a reply. */
+            VWIFI_TRACE(d, "sae: no answer to our confirm, asking for "
+                           "a new one");
+            sae_post(d, VWIFI_SAE_EV_CONFIRM_RESEND, NULL, 0);
+        }
+        return;
+    }
+    VWIFI_TRACE(d, "sae: gave up waiting for the %s",
+                d->conn.sae_wait_host ? "supplicant" : "AP");
+    sae_post(d, VWIFI_SAE_EV_ERROR, NULL, 0);
+    conn_fail(d, 16);
+}
+
+/* An SAE authentication frame from the AP. The supplicant judges it,
+ * status code included: an anti-clogging request (76) or a rejected
+ * group (77) is an answer to act on, not a failure. */
+static void sae_rx(struct vwifi_dev *d, const uint8_t *frame,
+                   uint16_t frame_len)
+{
+    uint16_t trans  = get_le16(frame + IEEE80211_MGMT_HDR_LEN + 2);
+    uint16_t status = get_le16(frame + IEEE80211_MGMT_HDR_LEN + 4);
+
+    if (d->conn.sae_wait_host || trans != d->conn.sae_trans) {
+        VWIFI_TRACE(d, "sae: <- transaction %u ignored (expecting %u%s)",
+                    trans, d->conn.sae_trans,
+                    d->conn.sae_wait_host ? ", supplicant busy" : "");
+        return;
+    }
+    VWIFI_TRACE(d, "sae: <- %s status %u, %u bytes",
+                trans == 1 ? "commit" : "confirm", status, frame_len);
+    sae_post(d, trans == 1 ? VWIFI_SAE_EV_COMMIT_RX
+                           : VWIFI_SAE_EV_CONFIRM_RX, frame, frame_len);
+}
+
+static int32_t op_sae_auth(struct vwifi_dev *d,
+                           const void *in_buf, uint32_t in_len)
+{
+    const struct vwifi_sae_auth *a = in_buf;
+    uint8_t *f = d->conn.sae_frame;
+    uint16_t len;
+
+    if (in_len < sizeof(*a) || in_len < sizeof(*a) + a->body_len) return -22;
+    if (d->conn.state != VWIFI_CONN_SAE ||
+        memcmp(a->bssid, d->conn.bssid, 6) != 0) return -22;
+
+    if (a->transaction == 0) {
+        if (a->status != IEEE80211_STATUS_SUCCESS) {
+            VWIFI_TRACE(d, "sae: the supplicant refused the AP (%u)",
+                        a->status);
+            conn_fail(d, a->status);
+            return 0;
+        }
+        VWIFI_TRACE(d, "sae: authenticated, associating");
+        d->conn.state = VWIFI_CONN_ASSOC_SENT;
+        conn_send_assoc_req(d);
+        timer_set_rel(d, &d->timers.conn_us, VWIFI_CONN_TIMEOUT_MS);
+        return 0;
+    }
+
+    if (a->transaction > 2) return -22;
+    if (IEEE80211_MGMT_HDR_LEN + 6 + a->body_len > VWIFI_SAE_FRAME_MAX) {
+        return -22;
+    }
+
+    len = mgmt_hdr(d, f, IEEE80211_SUBTYPE_AUTH, d->conn.bssid, d->conn.bssid);
+    put_le16(f + len, IEEE80211_AUTH_ALG_SAE); len += 2;
+    put_le16(f + len, a->transaction);         len += 2;
+    put_le16(f + len, a->status);              len += 2;
+    memcpy(f + len, (const uint8_t *)in_buf + sizeof(*a), a->body_len);
+    len = (uint16_t)(len + a->body_len);
+
+    /* A repeated confirm is a retry the supplicant was asked for, and
+     * counts against the same limit. */
+    if (a->transaction != d->conn.sae_trans || a->transaction == 1) {
+        d->conn.sae_tries = 0;
+    }
+    if (a->transaction == 1) {
+        d->conn.sae_h2e = (a->status == IEEE80211_STATUS_SAE_H2E);
+    }
+    d->conn.sae_trans     = a->transaction;
+    d->conn.sae_len       = len;
+    d->conn.sae_wait_host = false;
+    VWIFI_TRACE(d, "sae: -> %s status %u, %u bytes",
+                a->transaction == 1 ? "commit" : "confirm", a->status, len);
+    sae_transmit(d);
+    return 0;
+}
+
 /* Handle an Auth Response addressed to us. */
 static void conn_rx_auth_resp(struct vwifi_dev *d,
                               const uint8_t *frame, uint16_t frame_len)
@@ -2043,6 +2453,14 @@ static void conn_rx_auth_resp(struct vwifi_dev *d,
     const uint8_t *body = frame + IEEE80211_MGMT_HDR_LEN;
     uint16_t seq, status;
 
+    if (d->conn.state == VWIFI_CONN_SAE) {
+        if (frame_len >= IEEE80211_MGMT_HDR_LEN + 6 &&
+            memcmp(frame + 10, d->conn.bssid, 6) == 0 &&
+            get_le16(body) == IEEE80211_AUTH_ALG_SAE) {
+            sae_rx(d, frame, frame_len);
+        }
+        return;
+    }
     if (d->conn.state != VWIFI_CONN_AUTH_SENT) return;
     if (frame_len < IEEE80211_MGMT_HDR_LEN + 6) return;
     if (memcmp(frame + 10, d->conn.bssid, 6) != 0) return;   /* not our AP */
@@ -2126,6 +2544,7 @@ static void conn_rx_deauth(struct vwifi_dev *d,
     ev.local = 0;
 
     timer_clear(d, &d->timers.conn_us);
+    saq_stop(d);
     d->conn.state = VWIFI_CONN_IDLE;
     memset(&d->keys, 0, sizeof(d->keys));
 
@@ -2133,9 +2552,69 @@ static void conn_rx_deauth(struct vwifi_dev *d,
     vwifi_post_event(d, VWIFI_EV_DISCONNECTED, &ev, sizeof(ev));
 }
 
+/* What a BSS's RSN element offers, from whichever frame we have heard. */
+struct bss_rsn {
+    uint32_t akms;             /* bit n = AKM suite 00-0F-AC:n */
+    bool     mfp_capable;
+};
+
+static bool bss_get_rsn(struct vwifi_dev *d, const uint8_t bssid[6],
+                        struct bss_rsn *out)
+{
+    const struct vwifi_bss *b = bss_find(d, bssid);
+    const uint8_t *f, *r;
+    uint16_t len, off, n, count;
+
+    memset(out, 0, sizeof(*out));
+    if (!b || !b->valid) return false;
+    f   = b->beacon_len ? b->beacon : b->probe;
+    len = b->beacon_len ? b->beacon_len : b->probe_len;
+
+    for (off = IEEE80211_IE_OFFSET; off + 2 <= len;
+         off = (uint16_t)(off + 2 + f[off + 1])) {
+        if (f[off] != IEEE80211_EID_RSN) continue;
+        r = f + off + 2;
+        len = f[off + 1] < len - off - 2 ? f[off + 1]
+                                         : (uint16_t)(len - off - 2);
+        /* version, group suite, pairwise list, AKM list, capabilities */
+        n = 6;
+        for (unsigned list = 0; list < 2; list++) {
+            if (n + 2 > len) return list > 0;
+            count = get_le16(r + n);
+            n = (uint16_t)(n + 2);
+            if (count > (len - n) / 4) return false;
+            for (; count; count--, n = (uint16_t)(n + 4)) {
+                if (list == 1 && memcmp(r + n, rsn_oui, 3) == 0 &&
+                    r[n + 3] < 32) {
+                    out->akms |= 1u << r[n + 3];
+                }
+            }
+        }
+        out->mfp_capable = n + 2 <= len && (r[n] & 0x80) != 0;
+        return true;
+    }
+    return false;
+}
+
+/* The AKM suite to ask for. WDI and the ABI name a family -- 802.1X, PSK
+ * -- and the network decides the member: a WPA3-Enterprise-only AP offers
+ * just the SHA-256 one. The original suite wins where both are offered. */
+static uint8_t conn_pick_akm(uint16_t akm, const struct bss_rsn *rsn)
+{
+    uint8_t base = rsn_akm_selector(akm);
+    uint8_t sha256 = base == 1 ? 5 : base == 2 ? 6 : 0;
+
+    if (sha256 && !(rsn->akms & (1u << base)) &&
+        (rsn->akms & (1u << sha256))) {
+        return sha256;
+    }
+    return base;
+}
+
 static int32_t op_connect(struct vwifi_dev *d, const void *in_buf, uint32_t in_len)
 {
     const struct vwifi_connect_req *req = in_buf;
+    struct bss_rsn rsn;
 
     if (in_len < sizeof(*req)) return -22;                  /* -EINVAL */
     if (d->op_mode == VWIFI_MODE_MONITOR) return -1;
@@ -2151,6 +2630,13 @@ static int32_t op_connect(struct vwifi_dev *d, const void *in_buf, uint32_t in_l
     d->conn.cipher_pairwise = req->cipher_pairwise;
     d->conn.cipher_group    = req->cipher_group;
     d->conn.akm_suite       = req->akm_suite;
+    (void)bss_get_rsn(d, req->bssid, &rsn);
+    d->conn.mfp = req->auth_algo == VWIFI_AUTH_SAE ||
+                  req->akm_suite == VWIFI_AKM_8021X_192 ||
+                  ((req->flags & VWIFI_CONNECT_F_MFP) != 0 &&
+                   rsn.mfp_capable);
+    d->conn.akm_sel = conn_pick_akm(req->akm_suite, &rsn);
+    timer_clear(d, &d->timers.saq_us);
 
     /* Copy the driver's association IEs (RSN element etc). */
     d->conn.req_ie_len = req->assoc_ie_len;
@@ -2199,6 +2685,13 @@ static int32_t op_connect(struct vwifi_dev *d, const void *in_buf, uint32_t in_l
                 d->conn.bssid[3], d->conn.bssid[4], d->conn.bssid[5],
                 d->conn.ssid, d->conn.channel_freq, d->conn.akm_suite);
 
+    if (d->conn.auth_algo == VWIFI_AUTH_SAE) {
+        /* Nothing goes out until the supplicant has made a commit. */
+        d->conn.state = VWIFI_CONN_SAE;
+        sae_post(d, VWIFI_SAE_EV_COMMIT_NEEDED, NULL, 0);
+        return 0;
+    }
+
     d->conn.state = VWIFI_CONN_AUTH_SENT;
     conn_send_auth_req(d);
     timer_set_rel(d, &d->timers.conn_us, VWIFI_CONN_TIMEOUT_MS);
@@ -2246,6 +2739,7 @@ static int32_t op_disconnect(struct vwifi_dev *d,
     }
 
     timer_clear(d, &d->timers.conn_us);
+    saq_stop(d);
     d->conn.state = VWIFI_CONN_IDLE;
     /* Keys are per-association; drop them so a stale PTK can never be
      * used against a new AP. */
@@ -2257,18 +2751,139 @@ static int32_t op_disconnect(struct vwifi_dev *d,
     return 0;
 }
 
+/* A group-addressed deauth or disassociation from our AP, believed only
+ * with a valid BIP MIC under the IGTK. */
+static void conn_rx_group_mgmt(struct vwifi_dev *d,
+                               const uint8_t *frame, uint16_t frame_len)
+{
+    uint8_t subtype = (frame[0] >> 4) & 0xF;
+    uint8_t ipn[VWIFI_PN_LEN], kid = 0;
+    struct vwifi_key_slot *ks;
+    size_t mmie;
+    int plen;
+
+    if (!conn_mfp_active(d)) return;
+    if (subtype != IEEE80211_SUBTYPE_DEAUTH &&
+        subtype != IEEE80211_SUBTYPE_DISASSOC) return;
+    if (memcmp(frame + 10, d->conn.bssid, 6) != 0) return;
+
+    mmie = d->conn.akm_sel == 12 ? VWIFI_MMIE_GMAC_LEN : VWIFI_MMIE_LEN;
+    if (!vwifi_bip_parse(frame, frame_len, mmie, ipn, &kid) ||
+        kid < 4 || kid > 5 || !d->keys.igtk[kid - 4].valid) {
+        VWIFI_TRACE(d, "conn: unprotected broadcast deauth ignored (MFP)");
+        return;
+    }
+    ks = &d->keys.igtk[kid - 4];
+    if (ks->rx_mgmt_pn_valid && vwifi_pn_cmp(ipn, ks->rx_mgmt_pn) <= 0) {
+        VWIFI_TRACE(d, "conn: replayed broadcast deauth ignored");
+        return;
+    }
+    plen = ks->cipher == VWIFI_CIPHER_BIP_GMAC256
+               ? vwifi_bip_gmac_verify(&ks->gcm, frame, frame_len)
+               : vwifi_bip_verify(&ks->aes, frame, frame_len);
+    if (plen < 0) {
+        VWIFI_TRACE(d, "conn: forged broadcast deauth ignored (bad MIC)");
+        return;
+    }
+    memcpy(ks->rx_mgmt_pn, ipn, VWIFI_PN_LEN);
+    ks->rx_mgmt_pn_valid = true;
+    conn_rx_deauth(d, frame, (uint16_t)plen);
+}
+
+/* Decrypt a protected unicast management frame into `out`. Returns the
+ * plaintext length, or 0 if it should be dropped. */
+static uint16_t mgmt_decrypt(struct vwifi_dev *d, const uint8_t *frame,
+                             uint16_t frame_len, uint8_t *out, size_t cap)
+{
+    struct vwifi_key_slot *ks = &d->keys.pairwise;
+    uint8_t pn[VWIFI_PN_LEN];
+    int len;
+
+    if (!ks->valid || frame_len > cap ||
+        frame_len < IEEE80211_MGMT_HDR_LEN + VWIFI_CCMP_HDR_LEN +
+                    VWIFI_CCMP_MIC_LEN ||
+        memcmp(frame + 10, d->conn.bssid, 6) != 0) {
+        return 0;
+    }
+    memcpy(out, frame, frame_len);
+    vwifi_ccmp_parse_header(out + IEEE80211_MGMT_HDR_LEN, pn, NULL);
+    if (ks->rx_mgmt_pn_valid && vwifi_pn_cmp(pn, ks->rx_mgmt_pn) <= 0) {
+        VWIFI_TRACE(d, "conn: replayed management frame dropped");
+        return 0;
+    }
+    len = slot_decrypt(ks, out, frame_len);
+    if (len < 0) {
+        VWIFI_TRACE(d, "conn: management frame failed to decrypt (%d)", len);
+        return 0;
+    }
+    memcpy(ks->rx_mgmt_pn, pn, VWIFI_PN_LEN);
+    ks->rx_mgmt_pn_valid = true;
+    return (uint16_t)len;
+}
+
+/* An action frame that decrypted under our pairwise key. */
+static void conn_rx_action(struct vwifi_dev *d,
+                           const uint8_t *frame, uint16_t frame_len)
+{
+    const uint8_t *b = frame + IEEE80211_MGMT_HDR_LEN;
+
+    if (frame_len < IEEE80211_MGMT_HDR_LEN + 4 ||
+        b[0] != IEEE80211_CATEGORY_SA_QUERY) return;
+
+    if (b[1] == 0) {
+        VWIFI_TRACE(d, "conn: <- SA Query request, answering");
+        saq_send(d, 1, b + 2);
+    } else if (b[1] == 1 && d->conn.saq_tries &&
+               get_le16(b + 2) == d->conn.saq_tid) {
+        VWIFI_TRACE(d, "conn: <- SA Query response: still associated, the "
+                       "deauth was forged");
+        saq_stop(d);
+    }
+}
+
 /* Route a management frame addressed to us into the connect machine.
  * Returns true if the frame was consumed internally. */
 static bool conn_rx_mgmt(struct vwifi_dev *d,
                          const uint8_t *frame, uint16_t frame_len)
 {
+    uint8_t plain[VWIFI_MAX_FRAME_SIZE];
     uint8_t subtype;
 
     if (frame_len < IEEE80211_MGMT_HDR_LEN) return false;
     if (((frame[0] >> 2) & 0x3) != 0) return false;          /* not mgmt */
+    if (frame[4] & 0x01) {
+        conn_rx_group_mgmt(d, frame, frame_len);
+        return false;
+    }
     if (memcmp(frame + 4, d->sta_mac, 6) != 0) return false; /* not for us */
 
     subtype = (frame[0] >> 4) & 0xF;
+
+    if ((frame[1] & 0x40) && subtype != IEEE80211_SUBTYPE_AUTH) {
+        frame_len = mgmt_decrypt(d, frame, frame_len, plain, sizeof(plain));
+        if (frame_len == 0) return true;
+        frame = plain;
+        if (subtype == IEEE80211_SUBTYPE_ACTION) {
+            conn_rx_action(d, frame, frame_len);
+            return true;
+        }
+    } else if (conn_mfp_active(d) &&
+               (subtype == IEEE80211_SUBTYPE_DEAUTH ||
+                subtype == IEEE80211_SUBTYPE_DISASSOC)) {
+        /* The deauthentication attack protection exists for. Reason 6 or
+         * 7 is also what an AP that rebooted sends, so ask it. */
+        uint16_t reason = frame_len >= IEEE80211_MGMT_HDR_LEN + 2
+                          ? get_le16(frame + IEEE80211_MGMT_HDR_LEN) : 0;
+
+        VWIFI_TRACE(d, "conn: unprotected deauth ignored (MFP, reason %u)",
+                    reason);
+        if ((reason == 6 || reason == 7) &&
+            memcmp(frame + 10, d->conn.bssid, 6) == 0) {
+            saq_start(d);
+        }
+        return true;
+    }
+
     switch (subtype) {
     case IEEE80211_SUBTYPE_AUTH:
         conn_rx_auth_resp(d, frame, frame_len);
@@ -2288,6 +2903,11 @@ static bool conn_rx_mgmt(struct vwifi_dev *d,
 /* Connect timeout — no Auth/Assoc Response arrived in time. */
 static void conn_timeout(struct vwifi_dev *d)
 {
+    if (d->conn.state == VWIFI_CONN_SAE) {
+        sae_timeout(d);
+        return;
+    }
+
     /* Which stage ran out, by name. "timeout in state 1" needs the
      * enum to hand at the moment the log is meant to be answering a
      * question, and the two stages fail for different reasons: no Auth
@@ -2831,23 +3451,54 @@ static struct vwifi_key_slot *key_slot_for_rx(struct vwifi_dev *d,
     return d->keys.pairwise.valid ? &d->keys.pairwise : NULL;
 }
 
+/* Encrypt under a slot's own cipher and next PN, advancing it. */
+static int slot_encrypt(struct vwifi_key_slot *ks, uint8_t *frame,
+                        size_t len, size_t cap)
+{
+    int n = ks->cipher == VWIFI_CIPHER_GCMP256
+        ? vwifi_gcmp_encrypt(&ks->gcm, frame, len, ks->tx_pn, ks->key_idx, cap)
+        : vwifi_ccmp_encrypt(&ks->aes, frame, len, ks->tx_pn, ks->key_idx, cap);
+
+    if (n >= 0) vwifi_pn_increment(ks->tx_pn);
+    return n;
+}
+
+static int slot_decrypt(const struct vwifi_key_slot *ks, uint8_t *frame,
+                        size_t len)
+{
+    return ks->cipher == VWIFI_CIPHER_GCMP256
+        ? vwifi_gcmp_decrypt(&ks->gcm, frame, len, NULL, NULL)
+        : vwifi_ccmp_decrypt(&ks->aes, frame, len, NULL, NULL);
+}
+
 static int32_t op_set_key(struct vwifi_dev *d, const void *in_buf, uint32_t in_len)
 {
     const struct vwifi_key *k = in_buf;
     struct vwifi_key_slot *slot;
     struct vwifi_key_id ev;
+    bool wide, bip;
 
     if (in_len < sizeof(*k)) return -22;
-    if (k->cipher != VWIFI_CIPHER_CCMP128) {
-        VWIFI_ERR(d, "unsupported cipher %u (only CCMP-128)", k->cipher);
+    bip  = k->cipher == VWIFI_CIPHER_BIP_CMAC128 ||
+           k->cipher == VWIFI_CIPHER_BIP_GMAC256;
+    wide = k->cipher == VWIFI_CIPHER_GCMP256 ||
+           k->cipher == VWIFI_CIPHER_BIP_GMAC256;
+    if (!bip && !wide && k->cipher != VWIFI_CIPHER_CCMP128) {
+        VWIFI_ERR(d, "unsupported cipher %u", k->cipher);
         return -95;   /* -EOPNOTSUPP */
     }
-    if (k->key_len != VWIFI_CCMP_KEY_LEN) {
-        VWIFI_ERR(d, "bad key length %u for CCMP-128", k->key_len);
+    if (k->key_len != (wide ? VWIFI_GCMP_KEY_LEN : VWIFI_CCMP_KEY_LEN)) {
+        VWIFI_ERR(d, "bad key length %u for cipher %u", k->key_len,
+                  k->cipher);
         return -22;
     }
 
-    if (k->id.pairwise) {
+    if (bip) {
+        if (k->id.pairwise || k->id.key_idx < 4 || k->id.key_idx > 5) {
+            return -22;
+        }
+        slot = &d->keys.igtk[k->id.key_idx - 4];
+    } else if (k->id.pairwise) {
         slot = &d->keys.pairwise;
     } else {
         if (k->id.key_idx >= 4) return -22;
@@ -2855,7 +3506,11 @@ static int32_t op_set_key(struct vwifi_dev *d, const void *in_buf, uint32_t in_l
     }
 
     memset(slot, 0, sizeof(*slot));
-    vwifi_aes128_key_expand(k->key, &slot->aes);
+    if (wide) {
+        vwifi_gcm256_init(k->key, &slot->gcm);
+    } else {
+        vwifi_aes128_key_expand(k->key, &slot->aes);
+    }
     slot->cipher      = k->cipher;
     slot->key_idx     = k->id.key_idx;
     slot->valid       = true;
@@ -2881,6 +3536,8 @@ static int32_t op_del_key(struct vwifi_dev *d, const void *in_buf, uint32_t in_l
 
     if (id->pairwise) {
         memset(&d->keys.pairwise, 0, sizeof(d->keys.pairwise));
+    } else if (id->key_idx == 4 || id->key_idx == 5) {
+        memset(&d->keys.igtk[id->key_idx - 4], 0, sizeof(d->keys.igtk[0]));
     } else {
         if (id->key_idx >= 4) return -22;
         memset(&d->keys.group[id->key_idx], 0, sizeof(d->keys.group[0]));
@@ -2954,7 +3611,8 @@ static int32_t op_get_caps(struct vwifi_dev *d, void *out_buf, uint32_t *out_len
     memset(c, 0, sizeof(*c));
     c->abi_version = VWIFI_ABI_VERSION;
     c->caps = VWIFI_CAP_MONITOR | VWIFI_CAP_INJECT | VWIFI_CAP_STA |
-              VWIFI_CAP_WPA2 | VWIFI_CAP_SOFTAP;
+              VWIFI_CAP_WPA2 | VWIFI_CAP_SOFTAP | VWIFI_CAP_SAE_MFP |
+              VWIFI_CAP_WPA3;
     memcpy(c->default_mac, d->sta_mac, 6);
     c->supported_channels_24 = 0x3FFE;       /* channels 1..13 */
     /* 25 UNII channels, indexed as in op_scan's table. */
@@ -2974,6 +3632,7 @@ static int32_t op_set_op_mode(struct vwifi_dev *d,
     if (m->mode > VWIFI_MODE_SOFTAP) return -1;
     VWIFI_TRACE(d, "op_mode %u -> %u", d->op_mode, m->mode);
     d->op_mode = m->mode;
+    if (d->op_mode == VWIFI_MODE_MONITOR) medium_announce_channel(d);
     return 0;
 }
 
@@ -2985,6 +3644,7 @@ static int32_t op_set_channel(struct vwifi_dev *d,
     d->channel = *c;
     VWIFI_TRACE(d, "channel -> %u MHz (flags 0x%04x)",
                 c->primary_freq, c->flags);
+    if (d->op_mode == VWIFI_MODE_MONITOR) medium_announce_channel(d);
     return 0;
 }
 
@@ -3048,6 +3708,7 @@ static void handle_ctrl_req(struct vwifi_dev *d,
     case VWIFI_OP_SCAN_ABORT:     status = op_scan_abort(d); break;
     case VWIFI_OP_CONNECT:        status = op_connect(d, in_buf, in_len); break;
     case VWIFI_OP_DISCONNECT:     status = op_disconnect(d, in_buf, in_len); break;
+    case VWIFI_OP_SAE_AUTH:       status = op_sae_auth(d, in_buf, in_len); break;
     case VWIFI_OP_SET_KEY:        status = op_set_key(d, in_buf, in_len); break;
     case VWIFI_OP_DEL_KEY:        status = op_del_key(d, in_buf, in_len); break;
     case VWIFI_OP_START_AP:       status = op_start_ap(d, in_buf, in_len); break;
@@ -3149,6 +3810,18 @@ static void process_tx_ring(struct vwifi_dev *d)
                                             pre80211 ? "802.11" : "802.3");
                                 d->drops++;
                             } else {
+                                /* Dozing through a scan: every frame we
+                                 * send has to say so. mac80211 takes a
+                                 * data frame with PM clear as "awake",
+                                 * releases its buffer and sends the
+                                 * rest into a channel we have left --
+                                 * which is what happened to a ping
+                                 * running through the first version of
+                                 * sta_send_null_pm. (Outside CCMP's AAD,
+                                 * which masks the bit.) */
+                                if (d->scan.ps_hold)
+                                    frame80211[1] |= 0x10;
+
                                 /* Encrypt unless this is EAPOL (the
                                  * handshake must run in the clear) or
                                  * no key is installed yet. */
@@ -3160,24 +3833,32 @@ static void process_tx_ring(struct vwifi_dev *d)
                                         : eth_is_eapol(frame, desc.frame_len);
 
                                 if (ks && !eapol) {
-                                    int elen = vwifi_ccmp_encrypt(
-                                        &ks->aes, frame80211, len,
-                                        ks->tx_pn, ks->key_idx,
+                                    int elen = slot_encrypt(
+                                        ks, frame80211, len,
                                         sizeof(frame80211));
                                     if (elen < 0) {
-                                        VWIFI_TRACE(d, "tx dropped: ccmp encrypt failed");
+                                        VWIFI_TRACE(d, "tx dropped: encrypt failed");
                                         d->drops++;
                                         goto tx_done;
                                     }
                                     len = (uint16_t)elen;
-                                    vwifi_pn_increment(ks->tx_pn);
                                 } else if (eapol) {
                                     VWIFI_TRACE(d, "tx: EAPOL frame, sending unencrypted");
                                 }
 
+                                /* On the AP's channel even mid-scan: the
+                                 * radio is "away" only for receiving
+                                 * (the AP holds that for us, see
+                                 * sta_send_null_pm); a real stack would
+                                 * defer this frame until it is back, and
+                                 * sending it home now is the same thing
+                                 * a few ms early -- where stamping the
+                                 * scan's channel lost it outright. */
                                 medium_send_frame(d, frame80211, len,
                                                   desc.rate_code,
-                                                  desc.channel_freq,
+                                                  desc.channel_freq ?
+                                                      desc.channel_freq :
+                                                      d->conn.channel_freq,
                                                   d->ops->now_us(d->be), false);
                             }
                         }
@@ -3292,7 +3973,8 @@ void vwifi_device_reset(struct vwifi_dev *d, bool link_up)
     d->regs[VWIFI_REG_SIGNATURE / 4]   = VWIFI_SIGNATURE;
     d->regs[VWIFI_REG_ABI_VERSION / 4] = VWIFI_ABI_VERSION;
     d->regs[VWIFI_REG_CAPS / 4]        = VWIFI_CAP_MONITOR | VWIFI_CAP_INJECT |
-                                         VWIFI_CAP_STA | VWIFI_CAP_WPA2;
+                                         VWIFI_CAP_STA | VWIFI_CAP_WPA2 |
+                                         VWIFI_CAP_SAE_MFP | VWIFI_CAP_WPA3;
     d->regs[VWIFI_REG_NUM_VECTORS / 4] = VWIFI_NUM_VECTORS;
     d->status = link_up ? VWIFI_STATUS_LINK_UP : 0;
     d->regs[VWIFI_REG_STATUS / 4] = d->status;
@@ -3312,6 +3994,7 @@ void vwifi_dev_init(struct vwifi_dev *d,
     d->be      = be;
     d->node_id = node_id;
     d->verbose = verbose;
+    d->hello_flags = 0;
     memcpy(d->sta_mac, default_mac, 6);
 
     ring_reset(&d->ctrl_req, "ctrl-req", sizeof(struct vwifi_ctrl_req_desc));
@@ -3320,6 +4003,11 @@ void vwifi_dev_init(struct vwifi_dev *d,
     ring_reset(&d->rx,       "rx",       sizeof(struct vwifi_rx_desc));
 
     vwifi_device_reset(d, false);
+}
+
+void vwifi_set_hello_flags(struct vwifi_dev *d, uint8_t flags)
+{
+    d->hello_flags = flags;
 }
 
 size_t vwifi_dev_sizeof(void) { return sizeof(struct vwifi_dev); }

@@ -11,3 +11,5 @@
 system_ss.add(when: 'CONFIG_VWIFI_ATH9K', if_true: files(
   'vwifi_ath9k_pci.c',
 ))
+# CCMP runs through GnuTLS's AES-CCM when QEMU is built with it.
+system_ss.add(when: ['CONFIG_VWIFI_ATH9K', gnutls], if_true: gnutls)

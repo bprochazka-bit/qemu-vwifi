@@ -1,0 +1,15 @@
+[Unit]
+Description=fakenet - offline internet for lab networks
+After=libvirtd.service network-online.target
+Wants=libvirtd.service
+
+[Service]
+Type=simple
+ExecStartPre=/usr/local/sbin/fakenet-ctl up
+ExecStart=/usr/sbin/ip netns exec fakenet /usr/bin/python3 /usr/local/lib/fakenet/fakenet.py --config /etc/fakenet/fakenet.json
+ExecStopPost=/usr/local/sbin/fakenet-ctl down
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

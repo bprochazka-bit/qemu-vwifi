@@ -53,6 +53,7 @@ the hub's stderr log in the temp directory.
 | HE MCS thresholds       | M3        | SNR=20 dB: MCS0 delivers ~all, MCS9/MCS11 drop every frame |
 | bridge trunk no filter  | B         | TCP bridge receives off-channel frames (trunk, not radio) |
 | channel change          | C1        | peer is reachable again after switching channels          |
+| channel announcement    | C1        | header-only frame retunes a silent monitor, reaches nobody |
 | node recycling          | H1+H2/H7  | 100 connect/disconnect cycles leave 0 online              |
 | garbage tolerance       | -         | bad length / truncated frames don't kill hub              |
 

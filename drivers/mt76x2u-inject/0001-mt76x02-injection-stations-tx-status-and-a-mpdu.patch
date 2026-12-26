@@ -1,0 +1,507 @@
+diff -ruN ka/mt76/mt76x0/main.c kb/mt76/mt76x0/main.c
+--- a/drivers/net/wireless/mediatek/mt76/mt76x0/main.c
++++ b/drivers/net/wireless/mediatek/mt76/mt76x0/main.c
+@@ -26,6 +26,7 @@
+ 		tasklet_enable(&dev->dfs_pd.dfs_tasklet);
+ 	}
+ 	mt76x02_pre_tbtt_enable(dev, true);
++	mt76x02_mac_work_restart(mphy);
+ 
+ 	return 0;
+ }
+diff -ruN ka/mt76/mt76x02_debugfs.c kb/mt76/mt76x02_debugfs.c
+--- a/drivers/net/wireless/mediatek/mt76/mt76x02_debugfs.c
++++ b/drivers/net/wireless/mediatek/mt76/mt76x02_debugfs.c
+@@ -129,6 +129,105 @@
+ 	return 0;
+ }
+ 
++/*
++ * inject_sta (see struct mt76x02_inject_sta). Write one command per line:
++ *   add <mac> [<tids> [<ba_size> [<density>]]]   (tids: hex bitmap, 0 = none)
++ *   del <mac>
++ *   flush
++ * Read: idx mac tids ba_size density, then the TX statuses still pending
++ * for it ("pending N dma-done N", "listed" while on the status-check
++ * list), one active entry per line.
++ */
++static ssize_t
++mt76x02_inject_sta_write(struct file *file, const char __user *ubuf,
++			 size_t count, loff_t *ppos)
++{
++	struct mt76x02_dev *dev = file->private_data;
++	char buf[96], cmd[8], mac[18];
++	unsigned int tids = 0, ba = 63, density = IEEE80211_HT_MPDU_DENSITY_8;
++	u8 addr[ETH_ALEN];
++	int n, ret;
++
++	if (count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, ubuf, count))
++		return -EFAULT;
++	buf[count] = '\0';
++
++	n = sscanf(buf, "%7s %17s %x %u %u", cmd, mac, &tids, &ba, &density);
++	if (n >= 1 && !strcmp(cmd, "flush")) {
++		mt76x02_inject_sta_flush(dev);
++		return count;
++	}
++	if (n < 2 || !mac_pton(mac, addr))
++		return -EINVAL;
++	if (!strcmp(cmd, "add")) {
++		if (tids > 0xff || ba > 63 || density > 7)
++			return -EINVAL;
++		ret = mt76x02_inject_sta_set(dev, addr, tids, ba, density);
++	} else if (!strcmp(cmd, "del")) {
++		ret = mt76x02_inject_sta_del(dev, addr);
++	} else {
++		return -EINVAL;
++	}
++	return ret ? ret : count;
++}
++
++static int mt76x02_inject_sta_show(struct seq_file *s, void *data)
++{
++	struct mt76x02_dev *dev = s->private;
++	int i;
++
++	rcu_read_lock();
++	for (i = 0; i < MT76x02_INJECT_STA_MAX; i++) {
++		struct mt76x02_inject_sta *is = rcu_dereference(dev->inject_sta[i]);
++
++		if (!is || !smp_load_acquire(&is->active))
++			continue;
++		struct sk_buff *skb;
++		int id, pending = 0, dma_done = 0;
++
++		spin_lock_bh(&dev->mt76.status_lock);
++		idr_for_each_entry(&is->wcid.pktid, skb, id) {
++			pending++;
++			if (mt76_tx_skb_cb(skb)->flags & MT_TX_CB_DMA_DONE)
++				dma_done++;
++		}
++		spin_unlock_bh(&dev->mt76.status_lock);
++		seq_printf(s, "%u %pM 0x%02x %u %u pending %d dma-done %d%s\n",
++			   is->wcid.idx, is->addr, READ_ONCE(is->tids),
++			   READ_ONCE(is->ba_size), READ_ONCE(is->density),
++			   pending, dma_done,
++			   list_empty(&is->wcid.list) ? "" : " listed");
++	}
++	rcu_read_unlock();
++	return 0;
++}
++
++static int mt76x02_inject_sta_open(struct inode *inode, struct file *file)
++{
++	if (file->f_mode & FMODE_READ)
++		return single_open(file, mt76x02_inject_sta_show,
++				   inode->i_private);
++	file->private_data = inode->i_private;
++	return 0;
++}
++
++static int mt76x02_inject_sta_release(struct inode *inode, struct file *file)
++{
++	if (file->f_mode & FMODE_READ)
++		return single_release(inode, file);
++	return 0;
++}
++
++static const struct file_operations fops_inject_sta = {
++	.open = mt76x02_inject_sta_open,
++	.read = seq_read,
++	.write = mt76x02_inject_sta_write,
++	.llseek = seq_lseek,
++	.release = mt76x02_inject_sta_release,
++};
++
+ void mt76x02_init_debugfs(struct mt76x02_dev *dev)
+ {
+ 	struct dentry *dir;
+@@ -153,5 +252,10 @@
+ 	debugfs_create_devm_seqfile(dev->mt76.dev, "agc", dir, read_agc);
+ 
+ 	debugfs_create_u32("tx_hang_reset", 0400, dir, &dev->tx_hang_reset);
++
++	/* USB only: the USB driver frees the entries when it stops */
++	if (mt76_is_usb(&dev->mt76))
++		debugfs_create_file("inject_sta", 0600, dir, dev,
++				    &fops_inject_sta);
+ }
+ EXPORT_SYMBOL_GPL(mt76x02_init_debugfs);
+diff -ruN ka/mt76/mt76x02.h kb/mt76/mt76x02.h
+--- a/drivers/net/wireless/mediatek/mt76/mt76x02.h
++++ b/drivers/net/wireless/mediatek/mt76/mt76x02.h
+@@ -84,6 +84,32 @@
+ 	};
+ };
+ 
++/*
++ * Injection stations, for a monitor-mode bridge (vwifi-phys-bridge) that
++ * owns the BSSIDs it injects for (own address + MBSS mask, so the MAC
++ * hears the ACKs). An injected frame normally goes out under the global
++ * WCID (255): no TX status ever comes back, and nothing is aggregated.
++ * The bridge registers each station on the air in debugfs "inject_sta";
++ * the station gets a WCID with its address in the WCID table, injected
++ * unicast frames to it carry that WCID, their TX status reaches the
++ * monitor interface (ACKed or not, after the hardware's retries), and
++ * QoS data for a TID with a Block Ack session (which the AP and the
++ * station negotiated through the bridge) goes out as A-MPDU.
++ *
++ * Entries are allocated once per slot and reused; they are freed only by
++ * mt76x02_inject_sta_flush(), with TX stopped.
++ */
++#define MT76x02_INJECT_STA_MAX	16
++
++struct mt76x02_inject_sta {
++	struct mt76_wcid wcid;		/* wcid.sta stays 0: not a mac80211 station */
++	u8 addr[ETH_ALEN];
++	bool active;
++	u8 tids;			/* TIDs sent as A-MPDU */
++	u8 ba_size;			/* TXWI BA window: max subframes - 1 */
++	u8 density;			/* IEEE80211_HT_MPDU_DENSITY_* */
++};
++
+ struct mt76x02_dev {
+ 	union { /* must be first */
+ 		struct mt76_dev mt76;
+@@ -144,6 +170,9 @@
+ 	u8 ed_trigger;
+ 	u8 ed_silent;
+ 	ktime_t ed_time;
++
++	struct mt76x02_inject_sta __rcu *inject_sta[MT76x02_INJECT_STA_MAX];
++	DECLARE_BITMAP(inject_wcid, MT76x02_N_WCIDS);
+ };
+ 
+ extern struct ieee80211_rate mt76x02_rates[12];
+@@ -222,6 +251,26 @@
+ 
+ void mt76x02_mac_start(struct mt76x02_dev *dev);
+ 
++/*
++ * mt76_set_channel() cancels mac_work and leaves restarting it to the
++ * driver; the mt76x0/mt76x2 set_channel callbacks never did, so after the
++ * first channel change the periodic MAC work stopped for good: no stale
++ * TX status expiry (the per-station packet-id table then fills, and every
++ * later frame gets no TX status), no survey, no MAC hang check.
++ */
++static inline void mt76x02_mac_work_restart(struct mt76_phy *mphy)
++{
++	if (test_bit(MT76_STATE_RUNNING, &mphy->state))
++		ieee80211_queue_delayed_work(mphy->hw, &mphy->mac_work,
++					     MT_MAC_WORK_INTERVAL);
++}
++
++struct mt76x02_inject_sta *
++mt76x02_inject_sta_find(struct mt76x02_dev *dev, const u8 *addr);
++int mt76x02_inject_sta_set(struct mt76x02_dev *dev, const u8 *addr, u8 tids,
++			   u8 ba_size, u8 density);
++int mt76x02_inject_sta_del(struct mt76x02_dev *dev, const u8 *addr);
++void mt76x02_inject_sta_flush(struct mt76x02_dev *dev);
+ void mt76x02_init_debugfs(struct mt76x02_dev *dev);
+ 
+ static inline bool is_mt76x0(struct mt76x02_dev *dev)
+@@ -266,7 +315,8 @@
+ 		return NULL;
+ 
+ 	wcid = rcu_dereference(dev->wcid[idx]);
+-	if (!wcid)
++	/* not a station (an injection entry): it has no mt76x02_sta around it */
++	if (!wcid || !wcid->sta)
+ 		return NULL;
+ 
+ 	return container_of(wcid, struct mt76x02_sta, wcid);
+diff -ruN ka/mt76/mt76x02_mac.c kb/mt76/mt76x02_mac.c
+--- a/drivers/net/wireless/mediatek/mt76/mt76x02_mac.c
++++ b/drivers/net/wireless/mediatek/mt76/mt76x02_mac.c
+@@ -336,6 +336,37 @@
+ 	return 0;
+ }
+ 
++/* An injection entry's QoS data on a TID with a Block Ack session: the
++ * TXWI A-MPDU bits, as mac80211 stations get them below. */
++static u16
++mt76x02_inject_ampdu(struct mt76x02_txwi *txwi, struct sk_buff *skb,
++		     struct mt76_wcid *wcid)
++{
++	struct mt76x02_inject_sta *is;
++	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
++	struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)skb->data;
++	u8 *qc, tid, density;
++
++	if (!ieee80211_is_data_qos(hdr->frame_control) ||
++	    (info->flags & IEEE80211_TX_CTL_NO_ACK))
++		return 0;
++	qc = ieee80211_get_qos_ctl(hdr);
++	if ((qc[0] & IEEE80211_QOS_CTL_ACK_POLICY_MASK) !=
++	    IEEE80211_QOS_CTL_ACK_POLICY_NORMAL)
++		return 0;
++	tid = qc[0] & IEEE80211_QOS_CTL_TID_MASK;
++	is = container_of(wcid, struct mt76x02_inject_sta, wcid);
++	if (tid >= 8 || !(READ_ONCE(is->tids) & BIT(tid)))
++		return 0;
++
++	txwi->ack_ctl |= FIELD_PREP(MT_TXWI_ACK_CTL_BA_WINDOW,
++				    READ_ONCE(is->ba_size));
++	density = max_t(u8, READ_ONCE(is->density),
++			IEEE80211_HT_MPDU_DENSITY_4);
++	return MT_TXWI_FLAGS_AMPDU |
++	       FIELD_PREP(MT_TXWI_FLAGS_MPDU_DENSITY, density);
++}
++
+ void mt76x02_mac_write_txwi(struct mt76x02_dev *dev, struct mt76x02_txwi *txwi,
+ 			    struct sk_buff *skb, struct mt76_wcid *wcid,
+ 			    struct ieee80211_sta *sta, int len)
+@@ -431,6 +462,10 @@
+ 			 FIELD_PREP(MT_TXWI_FLAGS_MPDU_DENSITY, ampdu_density);
+ 	}
+ 
++	if (!sta && wcid && wcid->idx < MT76x02_N_WCIDS &&
++	    test_bit(wcid->idx, dev->inject_wcid))
++		txwi_flags |= mt76x02_inject_ampdu(txwi, skb, wcid);
++
+ 	if (ieee80211_is_probe_resp(hdr->frame_control) ||
+ 	    ieee80211_is_beacon(hdr->frame_control))
+ 		txwi_flags |= MT_TXWI_FLAGS_TS;
+diff -ruN ka/mt76/mt76x02_txrx.c kb/mt76/mt76x02_txrx.c
+--- a/drivers/net/wireless/mediatek/mt76/mt76x02_txrx.c
++++ b/drivers/net/wireless/mediatek/mt76/mt76x02_txrx.c
+@@ -14,13 +14,24 @@
+ 	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
+ 	struct mt76x02_dev *dev = hw->priv;
+ 	struct ieee80211_vif *vif = info->control.vif;
++	struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)skb->data;
+ 	struct mt76_wcid *wcid = &dev->mt76.global_wcid;
++	struct mt76x02_inject_sta *is = NULL;
++
++	/* the entry is freed only after an RCU grace period, so it stays
++	 * valid until mt76_tx() has queued the frame on it */
++	rcu_read_lock();
++	if (!control->sta && (info->flags & IEEE80211_TX_CTL_INJECTED) &&
++	    !is_multicast_ether_addr(hdr->addr1))
++		is = mt76x02_inject_sta_find(dev, hdr->addr1);
+ 
+ 	if (control->sta) {
+ 		struct mt76x02_sta *msta;
+ 
+ 		msta = (struct mt76x02_sta *)control->sta->drv_priv;
+ 		wcid = &msta->wcid;
++	} else if (is) {
++		wcid = &is->wcid;
+ 	} else if (vif) {
+ 		struct mt76x02_vif *mvif;
+ 
+@@ -29,6 +40,7 @@
+ 	}
+ 
+ 	mt76_tx(&dev->mphy, control->sta, wcid, skb);
++	rcu_read_unlock();
+ }
+ EXPORT_SYMBOL_GPL(mt76x02_tx);
+ 
+diff -ruN ka/mt76/mt76x02_util.c kb/mt76/mt76x02_util.c
+--- a/drivers/net/wireless/mediatek/mt76/mt76x02_util.c
++++ b/drivers/net/wireless/mediatek/mt76/mt76x02_util.c
+@@ -235,6 +235,160 @@
+ }
+ EXPORT_SYMBOL_GPL(mt76x02_configure_filter);
+ 
++/* RCU (the TX path holds it): the active entry for addr */
++struct mt76x02_inject_sta *
++mt76x02_inject_sta_find(struct mt76x02_dev *dev, const u8 *addr)
++{
++	int i;
++
++	for (i = 0; i < MT76x02_INJECT_STA_MAX; i++) {
++		struct mt76x02_inject_sta *is = rcu_dereference(dev->inject_sta[i]);
++
++		if (is && smp_load_acquire(&is->active) &&
++		    ether_addr_equal(is->addr, addr))
++			return is;
++	}
++	return NULL;
++}
++EXPORT_SYMBOL_GPL(mt76x02_inject_sta_find);
++
++/* Add addr, or update it (and rewrite its WCID entry: a chip reset wipes
++ * the table, so the bridge re-adds its stations every few seconds). */
++int mt76x02_inject_sta_set(struct mt76x02_dev *dev, const u8 *addr, u8 tids,
++			   u8 ba_size, u8 density)
++{
++	struct mt76x02_inject_sta *is, *spare = NULL;
++	int i, slot = -1, idx;
++
++	if (!is_valid_ether_addr(addr) || ba_size > 63 || density > 7)
++		return -EINVAL;
++
++	mutex_lock(&dev->mt76.mutex);
++	for (i = 0; i < MT76x02_INJECT_STA_MAX; i++) {
++		is = rcu_dereference_protected(dev->inject_sta[i],
++					       lockdep_is_held(&dev->mt76.mutex));
++		if (!is) {
++			if (slot < 0)
++				slot = i;
++			continue;
++		}
++		if (!is->active) {
++			if (!spare)
++				spare = is;
++			continue;
++		}
++		if (ether_addr_equal(is->addr, addr))
++			goto update;
++	}
++
++	if (spare) {
++		/* reuse a deleted entry: frames still in flight for its old
++		 * address finish under the same WCID, which is harmless */
++		is = spare;
++		ether_addr_copy(is->addr, addr);
++	} else {
++		if (slot < 0)
++			goto nospc;
++		idx = mt76_wcid_alloc(dev->mt76.wcid_mask, MT76x02_N_WCIDS);
++		if (idx < 0)
++			goto nospc;
++		is = kzalloc(sizeof(*is), GFP_KERNEL);
++		if (!is) {
++			mt76_wcid_mask_clear(dev->mt76.wcid_mask, idx);
++			mutex_unlock(&dev->mt76.mutex);
++			return -ENOMEM;
++		}
++		ether_addr_copy(is->addr, addr);
++		is->wcid.idx = idx;
++		is->wcid.hw_key_idx = -1;
++		mt76_wcid_init(&is->wcid);
++		set_bit(idx, dev->inject_wcid);
++		rcu_assign_pointer(dev->mt76.wcid[idx], &is->wcid);
++		rcu_assign_pointer(dev->inject_sta[slot], is);
++	}
++
++update:
++	WRITE_ONCE(is->tids, tids);
++	WRITE_ONCE(is->ba_size, ba_size);
++	WRITE_ONCE(is->density, density);
++	mt76x02_mac_wcid_setup(dev, is->wcid.idx, 0, is->addr);
++	smp_store_release(&is->active, true);
++	mutex_unlock(&dev->mt76.mutex);
++	return 0;
++
++nospc:
++	mutex_unlock(&dev->mt76.mutex);
++	return -ENOSPC;
++}
++EXPORT_SYMBOL_GPL(mt76x02_inject_sta_set);
++
++int mt76x02_inject_sta_del(struct mt76x02_dev *dev, const u8 *addr)
++{
++	int i, ret = -ENOENT;
++
++	mutex_lock(&dev->mt76.mutex);
++	for (i = 0; i < MT76x02_INJECT_STA_MAX; i++) {
++		struct mt76x02_inject_sta *is;
++
++		is = rcu_dereference_protected(dev->inject_sta[i],
++					       lockdep_is_held(&dev->mt76.mutex));
++		if (!is || !is->active || !ether_addr_equal(is->addr, addr))
++			continue;
++		smp_store_release(&is->active, false);
++		WRITE_ONCE(is->tids, 0);
++		mt76x02_mac_wcid_setup(dev, is->wcid.idx, 0, NULL);
++		ret = 0;
++	}
++	mutex_unlock(&dev->mt76.mutex);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(mt76x02_inject_sta_del);
++
++/* Free every entry. Called when the device stops or goes away. */
++void mt76x02_inject_sta_flush(struct mt76x02_dev *dev)
++{
++	struct mt76x02_inject_sta *gone[MT76x02_INJECT_STA_MAX];
++	int i, n = 0;
++
++	mutex_lock(&dev->mt76.mutex);
++	for (i = 0; i < MT76x02_INJECT_STA_MAX; i++) {
++		struct mt76x02_inject_sta *is;
++
++		is = rcu_dereference_protected(dev->inject_sta[i],
++					       lockdep_is_held(&dev->mt76.mutex));
++		if (!is)
++			continue;
++		RCU_INIT_POINTER(dev->inject_sta[i], NULL);
++		spin_lock_bh(&dev->mt76.status_lock);
++		rcu_assign_pointer(dev->mt76.wcid[is->wcid.idx], NULL);
++		spin_unlock_bh(&dev->mt76.status_lock);
++		gone[n++] = is;
++	}
++	mutex_unlock(&dev->mt76.mutex);
++	if (!n)
++		return;
++
++	/* no TX path or worker can still reach them after this */
++	synchronize_rcu();
++	mt76_worker_disable(&dev->mt76.tx_worker);
++	mutex_lock(&dev->mt76.mutex);
++	for (i = 0; i < n; i++) {
++		int idx = gone[i]->wcid.idx;
++
++		mt76_wcid_cleanup(&dev->mt76, &gone[i]->wcid);
++		if (!test_bit(MT76_REMOVED, &dev->mphy.state))
++			mt76x02_mac_wcid_setup(dev, idx, 0, NULL);
++		clear_bit(idx, dev->inject_wcid);
++		mt76_wcid_mask_clear(dev->mt76.wcid_mask, idx);
++	}
++	mutex_unlock(&dev->mt76.mutex);
++	mt76_worker_enable(&dev->mt76.tx_worker);
++	synchronize_rcu();
++	for (i = 0; i < n; i++)
++		kfree(gone[i]);
++}
++EXPORT_SYMBOL_GPL(mt76x02_inject_sta_flush);
++
+ int mt76x02_sta_add(struct mt76_dev *mdev, struct ieee80211_vif *vif,
+ 		    struct ieee80211_sta *sta)
+ {
+diff -ruN ka/mt76/mt76x2/pci_main.c kb/mt76/mt76x2/pci_main.c
+--- a/drivers/net/wireless/mediatek/mt76/mt76x2/pci_main.c
++++ b/drivers/net/wireless/mediatek/mt76/mt76x2/pci_main.c
+@@ -49,6 +49,7 @@
+ 
+ 	tasklet_enable(&dev->dfs_pd.dfs_tasklet);
+ 	tasklet_enable(&dev->mt76.pre_tbtt_tasklet);
++	mt76x02_mac_work_restart(phy);
+ 
+ 	return 0;
+ }
+diff -ruN ka/mt76/mt76x2/usb.c kb/mt76/mt76x2/usb.c
+--- a/drivers/net/wireless/mediatek/mt76/mt76x2/usb.c
++++ b/drivers/net/wireless/mediatek/mt76/mt76x2/usb.c
+@@ -98,6 +98,7 @@
+ 
+ 	set_bit(MT76_REMOVED, &dev->mphy.state);
+ 	ieee80211_unregister_hw(hw);
++	mt76x02_inject_sta_flush(dev);
+ 	mt76x2u_cleanup(dev);
+ 	mt76_free_device(&dev->mt76);
+ 	usb_set_intfdata(intf, NULL);
+diff -ruN ka/mt76/mt76x2/usb_main.c kb/mt76/mt76x2/usb_main.c
+--- a/drivers/net/wireless/mediatek/mt76/mt76x2/usb_main.c
++++ b/drivers/net/wireless/mediatek/mt76/mt76x2/usb_main.c
+@@ -28,6 +28,7 @@
+ 
+ 	clear_bit(MT76_STATE_RUNNING, &dev->mphy.state);
+ 	mt76u_stop_tx(&dev->mt76);
++	mt76x02_inject_sta_flush(dev);
+ 	mt76x2u_stop_hw(dev);
+ }
+ 
+@@ -45,6 +46,7 @@
+ 	mt76x2_mac_resume(dev);
+ 
+ 	mt76x02_pre_tbtt_enable(dev, true);
++	mt76x02_mac_work_restart(mphy);
+ 
+ 	return err;
+ }

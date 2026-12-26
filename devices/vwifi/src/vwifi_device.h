@@ -36,6 +36,13 @@ void vwifi_dev_init(struct vwifi_dev *d,
  * link_up preserves the STATUS_LINK_UP bit across the reset. */
 void vwifi_device_reset(struct vwifi_dev *d, bool link_up);
 
+/* Set the flag byte appended to the hub hello (VWIFI_HELLO_FLAG_*; 0 to
+ * send none, the default). A backend whose uplink is TCP to a remote hub
+ * sets VWIFI_HELLO_FLAG_NODE so this single radio is treated as a
+ * channel-filtered node, not an inter-hub bridge trunk. Call after
+ * vwifi_dev_init and before the link comes up. */
+void vwifi_set_hello_flags(struct vwifi_dev *d, uint8_t flags);
+
 /* Guest MMIO accesses. Called from the backend's MMIO r/w callbacks. */
 uint64_t vwifi_reg_read(struct vwifi_dev *d, uint32_t offset, unsigned size);
 void     vwifi_reg_write(struct vwifi_dev *d, uint32_t offset,

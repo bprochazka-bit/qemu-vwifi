@@ -249,6 +249,49 @@ standalone beacon-only mode with an auto-generated MAC address.
   `macaddr` when you need stable, non-colliding addresses across
   several VMs sharing a medium.
 
+### `retries`
+
+```bash
+-device vwifi-ath9k,chardev=medium,node_id=ap1,retries=off
+```
+
+- On by default: the device asks the hub for link reports and draws each
+  unicast frame's attempts itself. A plain frame uses the descriptor's
+  rate series and tries (`AR_XmitDataTries0..3`). An A-MPDU subframe gets
+  one attempt, and ath9k retries the ones the BlockAck leaves out. The TX
+  status carries `AR_FrmXmitOK` or `AR_ExcessiveRetries`, `AR_DataFailCnt`
+  and `AR_FinalTxIdx` as the hardware's would. See "Retries" in
+  [`medium/README.md`](../../medium/README.md#retries).
+- `off`: every frame is ACKed on the first try (the earlier behaviour);
+  the hub's model still drops frames, but nothing retries them.
+- The exit log line counts `modelled`, `retries` and `failed`.
+
+### `airtime`
+
+```bash
+-device vwifi-ath9k,chardev=medium,node_id=ap1,airtime=off
+```
+
+- On by default: every transmission books the radio for its time on air (a
+  channel access with the mean best-effort backoff, the PPDU at its rate,
+  SIFS and the ACK, again for each attempt; an aggregate pays the access,
+  preamble and BlockAck once). A data queue (0-3) that would run more than
+  4 ms ahead stops at the next frame with TXE still set, as a busy QCU
+  would, and resumes when 2 ms is left. So throughput follows the rate: two
+  guests at MCS 7 (65 Mbit/s) move 56.5 / 56.6 Mbit/s, a client forced to
+  MCS 3 (26 Mbit/s) 22.9.
+- `off`: no notion of time (566 / 631 and 545 Mbit/s in the same test).
+- Radios on one channel share it: the device asks the hub for air reports
+  ("Shared airtime" in [`medium/README.md`](../../medium/README.md#shared-airtime))
+  and never books the air earlier than the channel's clock. One ath9k link
+  alone (2x MCS 7, 65 Mbit/s): 48-50 Mbit/s each way; both ways at once
+  27 + 27.
+- The exit log line counts `air-ms`, `air-waits`, `air-reports` and
+  `rx-overruns`. The counters are also QOM properties, readable live
+  (`qom-get` on the device): `stat-tx-frames`, `stat-rx-medium`,
+  `stat-rx-frames`, `stat-rx-overruns`, `stat-tx-modelled`, `stat-tx-retries`,
+  `stat-tx-failed`, `stat-air-ns`, `stat-air-waits`, `stat-air-reports`.
+
 ### Full multi-VM example
 
 Two VMs sharing one medium hub, each with a stable id and MAC:
@@ -268,6 +311,14 @@ qemu-system-x86_64 -machine q35 -m 2048 \
 ```
 
 See `CHEATSHEET.md` for more ready-to-run command lines.
+
+### Channel announcements
+
+The hub delivers to each peer only what is on the channel that peer last transmitted on. A
+guest using the card in monitor mode transmits nothing, so after `iw set channel` it would
+keep hearing the channel its last scan ended on. The device sends the hub a header-only
+message (frame_len 0, abi/vwifi.h) whenever the synthesizer lands on a new channel and on
+connecting; the exit log counts them (`chan-announces`).
 
 ## Debugging
 
@@ -424,6 +475,21 @@ Both endpoints run this same emulated engine over the virtual medium, so the
 transform round-trips; because it is real, spec-compliant AES-CCM it also
 interoperates with a genuine software-CCMP peer.
 
+### Speed
+
+The transform runs in the vCPU thread of the VM whose driver queued or
+received the frame, so it bounds an emulated card's encrypted throughput.
+Each device keeps the last 8 keys it used with their AES schedules expanded,
+and when QEMU is built with GnuTLS (`CONFIG_GNUTLS`, the default on Debian)
+each of those keys also holds a GnuTLS AES-128-CCM-8 handle, which runs on
+AES-NI.  On an i5-1135G7 that is about 2 µs per 1500-byte frame against
+about 27 µs for the table AES it replaces.  If GnuTLS refuses the cipher (a
+FIPS policy, say) that key falls back to the table AES.  The device's exit
+log line counts frames each way (`ccmp-accel`, `ccmp-soft`); vwifi-mt76
+shows the same counts as `stat-ccmp-accel` and `stat-ccmp-soft`.
+`make test-crypto` checks the cached path bit-for-bit against the plain
+transform, with and without GnuTLS.
+
 ### Key selection
 
 On TX the key-cache slot comes straight from the descriptor (`AR_DestIdx`).
@@ -547,8 +613,10 @@ A-MPDU as a chain of TX descriptors, each carrying one subframe, all with
 `AR_IsAggr` set and `AR_MoreAggr` set on every subframe but the last.  The
 device:
 
-1. Forwards each subframe MPDU to the medium as an ordinary frame (the medium is
-   frame-level; there is no on-air aggregate to model).
+1. Forwards each subframe MPDU to the medium as its own message (the medium is
+   frame-level), marked as a subframe of this aggregate: `VWIFI_FRAME_F_AMPDU`
+   and a reference number in the header flags, `VWIFI_FRAME_F_AMPDU_LAST` on the
+   last one (`abi/vwifi.h`). Captures show the aggregate.
 2. On the **last** subframe's descriptor — the one the driver reads as
    `bf_lastbf` — synthesizes the immediate Block-Ack the peer would have
    returned: `AR_TxBaStatus` in `ds_txstatus0`, the per-subframe ACK bitmap in
@@ -559,9 +627,20 @@ device:
    driver retransmits precisely that MPDU (the default `MODEL_NONE` medium is
    lossless, so every subframe is ACKed).
 
-On receive, de-aggregated subframes arrive as individual frames; mac80211's
-reorder buffer (keyed on the BA session and sequence numbers) puts them back in
-order.  The RX path raises **one coalesced `RXOK`** per drained burst rather than
+On receive, subframes arrive as individual frames; mac80211's reorder buffer
+(keyed on the BA session and sequence numbers) puts them back in order. A
+subframe's RX status carries `AR_RxAggr`, plus `AR_RxMoreAggr` on all but the
+last, so the driver reports A-MPDU details (monitor radiotap shows them) and
+takes the signal from the last subframe, as with the chip.
+
+The MAC also answers: an aggregate addressed to it ends with a compressed
+BlockAck on the medium, and so does a BlockAckReq (`abi/vwifi_ba.h`, a
+recipient scoreboard per transmitter and TID, shared with vwifi-mt76).
+"Addressed to it" is the MAC's own match, `AR_STA_ID0/1` under the BSSID mask
+`AR_BSSMSKL/U`, so a multi-BSS AP answers for all its BSSIDs. The sender does
+not need the BlockAck (it synthesizes its TX status, above); it is there for
+captures, monitor-mode radios and bridges (`vwifi-phys-bridge` does not inject
+it).  The RX path raises **one coalesced `RXOK`** per drained burst rather than
 one interrupt per frame — the driver's RX tasklet already drains the ring to
 completion, so this matches how an aggregate completes on real hardware and cuts
 per-frame interrupt cost.
@@ -586,6 +665,9 @@ lab's `htmode='NONE'` guidance is unchanged.  Aggregation is for the pure
 VM-to-VM path.)
 
 ### Verification
+
+`make test-ba` runs `tests/test_ba.c`, the BlockAck responder's scoreboard,
+window, wrap, lost-last-subframe and BAR cases.
 
 `make test-ampdu` builds and runs `tests/test_ampdu.c`, which checks the
 sequence-number / Block-Ack-bitmap arithmetic in `src/vwifi_ath9k_ampdu.h`

@@ -555,6 +555,7 @@ static int vwifi_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	init_completion(&p->ctrl_done);
 	INIT_WORK(&p->rsp_work, rsp_work_fn);
 	INIT_DELAYED_WORK(&p->scan_timeout, vwifi_scan_timeout_fn);
+	INIT_WORK(&p->sae_work, vwifi_sae_start_fn);
 
 	ret = pcim_iomap_regions(pdev, BIT(0), VWIFI_DRV_NAME);
 	if (ret) {

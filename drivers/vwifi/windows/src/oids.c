@@ -485,114 +485,51 @@ VwifiHandleSetAdapterConfiguration(_Inout_ PVWIFI_ADAPTER Adapter,
     return VwifiWdiAckHeaderOnly(Req, NDIS_STATUS_SUCCESS);
 }
 
-/* Accept a task: write the M2, return NDIS_STATUS_INDICATION_REQUIRED.
+/* Accept a task: write the header-only response and return SUCCESS.
  *
- * A task acknowledgement has two independent status fields and this
- * function used to conflate them:
+ * SUCCESS means "started", not "finished". wdiwifi's Task object then
+ * waits for the completion indication, for up to 30 s. Any other status
+ * means the device refused to start, and that includes
+ * NDIS_STATUS_INDICATION_REQUIRED, informational severity or not. This
+ * driver returned that for every task, and wdiwifi's own WPP trace
+ * (19041.5794, decoded with trace-wdi.ps1) says what came of it:
  *
- *   the M2 header's Status   what the port driver reads out of the
- *                            output buffer. SUCCESS: the request was
- *                            understood.
- *   the OID's return value   what MiniportOidRequest hands back to
- *                            NDIS. INDICATION_REQUIRED: accepted, the
- *                            outcome follows as the M3.
+ *   [ERROR] OID request OID_0x6 failed inline. Status = 0x40230001
+ *   [ERROR] M3 NDIS Status is not successful. Got 0x40230001
+ *   [ERROR] Task execution failed with 0x40230001
+ *   [Connect] Connect command failed/successful association was not
+ *             indicated. Trying to reconnect best-effort.
+ *   CheckAndStartScanProcess ... FinishJob: 0x40230001
  *
- * VwifiWdiAckHeaderOnly only writes the first. It ALWAYS returns
- * NDIS_STATUS_SUCCESS, whatever it was passed, so the OID's return
- * value has to be stated separately -- which is why this reads as two
- * statements rather than one `return`.
+ * So the connect job was abandoned about 6 ms in, having started a scan
+ * as its fallback -- the scan that always turned up right behind the
+ * connect -- and nothing was left to take ASSOCIATION_RESULT and
+ * configure the peer. An association that beat those 6 ms worked; WPA2
+ * over a fast medium often did, and SAE, which needs several round
+ * trips through the OS, never could.
  *
- * The previous build returned SUCCESS from both. That came from a
- * hardware breakpoint on wdiwifi!CScanJob::FinishJob, taken from the
- * host through QEMU's gdbstub:
- *
- *   gate 1  status        = 0x40230001
- *   gate 2  m_bCancelled  = 0x0
- *   gate 3  port id       = 0x0
- *
- * 0x40230001 is STATUS_NDIS_INDICATION_REQUIRED, and FinishJob writes
- * WfcPortPropertyGoodScanStartTime only when its status argument is
- * zero:
- *
- *   +0x98  test ebp,ebp / jne skip
- *   +0xa6  cmp byte ptr [rbx+78Ah],bpl
- *   +0xd2  SetPropertyBuffer(cache, 0x47, 8, &startTime)
- *
- * That sample is real and it does prove the OID's return value reaches
- * that gate. What it does not prove is that this is the only FinishJob
- * call for the job: the harness detached after the FIRST hit, so the
- * scan's real completion -- driven by our M3, and the one that would
- * carry status 0 -- was never in the sample.
- *
- * Returning SUCCESS settled it, against. The driver's own debugcon
- * trace, same guest, same profile, differing only in this value:
- *
- *   INDICATION_REQUIRED   one GET_BSS_ENTRY_LIST after SCAN_COMPLETE
- *                         SCAN_COMPLETE "for 3 task(s)" -- merged
- *   SUCCESS               TEN GET_BSS_ENTRY_LIST in 80 ms, all BEFORE
- *                         SCAN_COMPLETE, all answered "cache is empty"
- *                         SCAN_COMPLETE "for 1 task(s)", never merged
- *
- * SUCCESS makes wdiwifi believe the scan finished the instant the OID
- * completed: it polls for results that do not exist yet and stops
- * holding scan tasks open, which is why they stop merging. Our M3 then
- * arrives 1.6 s later for a job the port driver has already closed. And
- * the connect still failed -- so SUCCESS fixed nothing and broke the
- * scan job's lifetime.
- *
- * That is also the interesting part of the result. Under SUCCESS gate 1
- * reads 0 and gates 2 and 3 already passed, so the good-scan property
- * should have been written on that early FinishJob and the connect
- * should have gone ahead. It did not. Either the property is still not
- * written, or it is not the only thing the connect job is waiting on.
- *
- * Which leaves a third reading of the same evidence, and it is the one
- * to test next: the right answer may be neither, but plain
- * NDIS_STATUS_PENDING with a later NdisMOidRequestComplete. PENDING
- * keeps the job open the way INDICATION_REQUIRED does, and completes it
- * with a status of 0 the way SUCCESS does, which is exactly the pair of
- * properties no single-value return can give. It is not being changed
- * in the same build as this revert -- two variants at once and neither
- * result can be attributed.
- *
- * scripts/gdb-wdi-connect.sh is what decides it. It stays attached and
- * prints EVERY hit, so one run says whether FinishJob is called a
- * second time with status 0 under INDICATION_REQUIRED. If it is not,
- * PENDING is the answer.
- *
- * The M2 itself is unchanged and not in doubt. WABIModel gives every
- * task a FromIhv message --
- *
- *   <message commandId="WDI_TASK_SCAN" type="WDI_SCAN_RESULTS"
- *            description="No TLV data needed, header is sufficient"
- *            direction="FromIhv" />
- *
- * -- where "header is sufficient" means the header is required, not
- * that nothing is.
+ * OID_WDI_TASK_SCAN is the exception and uses VwifiWdiTaskPending
+ * below: with SUCCESS it was measured polling for results before there
+ * were any. Note what that costs: wdiwifi issues one command at a time,
+ * so everything else waits while a scan's OID is outstanding.
  *
  * Callers `return VwifiWdiTaskAccepted(Req)` rather than calling it and
  * returning a status of their own, so the next task handler cannot
- * write the M2 and then contradict it.
+ * write the response and then contradict it.
  */
 NDIS_STATUS
 VwifiWdiTaskAccepted(_In_ PNDIS_OID_REQUEST Req)
 {
-    /* Two statements, not one `return`. The M2's own Status stays
-     * SUCCESS -- "the request was understood" -- and
-     * VwifiWdiAckHeaderOnly writes only that: it ALWAYS returns
-     * NDIS_STATUS_SUCCESS whatever it is passed. The OID's own return
-     * value is a separate field and has to be stated separately. */
-    (VOID)VwifiWdiAckHeaderOnly(Req, NDIS_STATUS_SUCCESS);
-    return NDIS_STATUS_INDICATION_REQUIRED;
+    return VwifiWdiAckHeaderOnly(Req, NDIS_STATUS_SUCCESS);
 }
 
 /* Accept a task and keep its OID outstanding: write the M2, return
  * NDIS_STATUS_PENDING. The caller owns Req from here until it calls
  * VwifiWdiTaskComplete on it, exactly once.
  *
- * This is the third reading described above, and the measurement that
- * forced it. A four-point breakpoint trace over a whole failed connect,
- * with the task OIDs returning INDICATION_REQUIRED:
+ * For OID_WDI_TASK_SCAN, and the measurement that forced it. A
+ * four-point breakpoint trace over a whole failed connect, with the task
+ * OIDs returning INDICATION_REQUIRED:
  *
  *   [1] CScanJob::FinishJob  status=0x40230001 cancelled=0x0 portid=0x0
  *   [2] CheckAndUpdateCandidates+0x317  DISCARDING CANDIDATES  1 -> 0
@@ -626,10 +563,7 @@ VwifiWdiTaskAccepted(_In_ PNDIS_OID_REQUEST Req)
  * repeat what NDIS_STATUS_SUCCESS did -- there the OID completed before
  * the sweep had found anything at all.
  *
- * Only OID_WDI_TASK_SCAN uses this so far. The other twelve task
- * handlers still return INDICATION_REQUIRED: the scan job is the one
- * whose FinishJob was measured, and changing all of them at once would
- * make the next result unattributable again.
+ * Only OID_WDI_TASK_SCAN uses this.
  */
 NDIS_STATUS
 VwifiWdiTaskPending(_In_ PNDIS_OID_REQUEST Req)
@@ -1507,6 +1441,12 @@ VwifiOidRequest(
                 VwifiHandleDeleteCipherKeys(adapter, OidRequest);
             return VwifiWdiAckHeaderOnly(OidRequest, keyStatus);
         }
+        case OID_WDI_SET_SAE_AUTH_PARAMS: {
+            /* Documented as a direct OID; accepted here as well. */
+            NDIS_STATUS saeStatus =
+                VwifiHandleSetSaeAuthParams(adapter, OidRequest);
+            return VwifiWdiAckHeaderOnly(OidRequest, saeStatus);
+        }
         default:
             break;
         }
@@ -1521,6 +1461,42 @@ VwifiOidRequest(
     VWIFI_INFO("OID: unhandled 0x%08x %s -> NOT_SUPPORTED",
                oid, VwifiOidName(oid));
     return NDIS_STATUS_NOT_SUPPORTED;
+}
+
+/* ============================================================
+ * Direct OIDs
+ *
+ * Not serialised with ordinary OIDs, and possibly at DISPATCH_LEVEL, so
+ * nothing here may wait for the device.
+ * ============================================================ */
+_Use_decl_annotations_
+NDIS_STATUS
+VwifiDirectOidRequest(
+    NDIS_HANDLE MiniportAdapterContext,
+    PNDIS_OID_REQUEST OidRequest)
+{
+    PVWIFI_ADAPTER adapter = (PVWIFI_ADAPTER)MiniportAdapterContext;
+
+    if (OidRequest->RequestType == NdisRequestMethod &&
+        OidRequest->DATA.METHOD_INFORMATION.Oid ==
+            OID_WDI_SET_SAE_AUTH_PARAMS) {
+        NDIS_STATUS st = VwifiHandleSetSaeAuthParams(adapter, OidRequest);
+
+        return VwifiWdiAckHeaderOnly(OidRequest, st);
+    }
+
+    VWIFI_INFO("direct OID: unhandled 0x%08x -> NOT_SUPPORTED",
+               OidRequest->DATA.QUERY_INFORMATION.Oid);
+    return NDIS_STATUS_NOT_SUPPORTED;
+}
+
+_Use_decl_annotations_
+VOID
+VwifiCancelDirectOidRequest(NDIS_HANDLE MiniportAdapterContext, PVOID RequestId)
+{
+    /* Every direct OID completes before its handler returns. */
+    UNREFERENCED_PARAMETER(MiniportAdapterContext);
+    UNREFERENCED_PARAMETER(RequestId);
 }
 
 /* ============================================================

@@ -36,10 +36,15 @@
 #include "vwifi_ath9k_eeprom.h"
 #include "vwifi_ath9k_dma.h"
 #include "vwifi_ath9k_ampdu.h"
+#ifdef CONFIG_GNUTLS
+#define VWIFI_CCM_GNUTLS 1      /* AES-CCM through GnuTLS (AES-NI) */
+#endif
 #include "vwifi_ath9k_crypto.h"
 #include "vwifi_ath9k_wep.h"
 #include "vwifi_ath9k_tkip.h"
 #include "vwifi.h"
+#include "vwifi_ba.h"
+#include "vwifi_link.h"
 
 /* -------------------------------------------------------------------
  *  Compile-time knobs
@@ -73,6 +78,9 @@
 #define ATH9K_PM_FULL_SLEEP 2
 
 #define ATH9K_BEACON_INTERVAL_MS  100
+#define VWIFI_ATH9K_BCN_SLOTS     8        /* ATH_BCBUF: beacon vifs per radio */
+#define VWIFI_ATH9K_BCN_MAX       512
+#define VWIFI_ATH9K_BCN_EXPIRE_MS 30000
 
 /* AR_PHY(0x37) – Channel select register, written by ar5008_hw_set_channel()
  * on the *older* AR5416/AR9160 chips.  The AR9285 we emulate is an
@@ -150,12 +158,26 @@ struct VwifiAth9kState {
     bool swba_timer_active;
     bool swba_pending;          /* true from SWBA raise until driver acknowledges */
 
-    /* Cached beacon for auto-retransmit when driver TX path stalls */
-    uint8_t  cached_beacon[256];
-    uint16_t cached_beacon_len;
+    /*
+     * Beacon buffers, one per BSS (a multi-BSS AP has a beacon per vif),
+     * like the hardware's preloaded beacon buffer: the last beacon the
+     * driver sent for each BSSID is re-sent every beacon interval until the
+     * driver sends a fresher one; a BSSID the driver stops beaconing
+     * (vif removed) expires.
+     */
+    struct {
+        uint8_t  frame[VWIFI_ATH9K_BCN_MAX];
+        uint16_t len;
+        int64_t  driver_ms;      /* last time the driver itself sent it */
+        int64_t  sent_ms;        /* last time it went on the medium */
+    } bcn[VWIFI_ATH9K_BCN_SLOTS];
     int64_t  last_beacon_tx_ms;  /* virtual clock time of last beacon TX */
     uint32_t tsf_lo;
     uint32_t tsf_hi;
+    /* Free-running TSF (AR_TSF_L32/U32) = virtual-clock us + offset; the
+     * driver reads it to pick the beacon slot of a multi-BSS AP. */
+    int64_t  tsf_offset_us;
+    uint32_t tsf_l32_written;
 
     /* --- Phase 3: Virtual wireless medium --- */
     char       *macaddr;          /* -device vwifi-ath9k,macaddr=00:03:7f:... */
@@ -185,7 +207,28 @@ struct VwifiAth9kState {
     uint64_t tx_frames_processed;
     uint64_t rx_frames_injected;
     uint64_t tx_frames_to_medium;
+    uint64_t chan_announces;            /* header-only channel announcements sent */
     uint64_t rx_frames_from_medium;
+    uint64_t rx_overruns;           /* frames lost to a full RX ring */
+
+    /* A-MPDU on the medium (abi/vwifi.h VWIFI_FRAME_F_AMPDU*) */
+    uint32_t tx_hdr_flags;          /* flags for the frame being sent */
+    uint16_t tx_ampdu_ref;          /* reference of the aggregate being sent */
+    VwifiCcmCache ccm;              /* CCMP keys, schedules expanded once */
+    struct vwifi_ba_rx ba_rx;       /* Block Ack recipient (BlockAck responses) */
+
+    /* Retries (abi/vwifi_link.h): the hub's last link report, and what
+     * the attempts drawn against it came to. */
+    bool     model_retries;         /* property "retries" (default on) */
+    bool     airtime;               /* property "airtime" (default on) */
+    int64_t  air_free;              /* ns: what has been booked on air ends */
+    QEMUTimer *air_timer;           /* resumes the paused TX queues */
+    uint32_t air_paused;            /* those queues */
+    uint64_t air_ns, air_waits, air_reports;
+    struct vwifi_links links;
+    uint64_t tx_modelled;           /* frames whose attempts were drawn */
+    uint64_t tx_retries;            /* extra attempts among them */
+    uint64_t tx_failed;             /* ... and frames that never got through */
 
 };
 
@@ -307,6 +350,8 @@ static inline void vwifi_ath9k_reg_write_raw(VwifiAth9kState *s, hwaddr addr,
  * in several passes (some intermediate/analog writes are not clean channel
  * values), so clamping to the band rejects garbage rather than latching it.
  */
+static void vwifi_ath9k_announce_channel(VwifiAth9kState *s);
+
 static void vwifi_ath9k_synth_set_channel(VwifiAth9kState *s, uint32_t reg32)
 {
     uint32_t channel_sel;
@@ -338,6 +383,7 @@ static void vwifi_ath9k_synth_set_channel(VwifiAth9kState *s, uint32_t reg32)
         s->current_channel_flags = VWIFI_CHAN_FLAG_2GHZ;
         vwifi_ath9k_trace("CHANNEL: tuned to %u MHz (synth 0x%08x)",
                           freq, reg32);
+        vwifi_ath9k_announce_channel(s);
     }
 }
 
@@ -377,6 +423,29 @@ static void vwifi_ath9k_update_irq(VwifiAth9kState *s)
 {
     bool level = (s->ier & AR_IER_ENABLE) && (s->isr & s->imr);
     pci_set_irq(&s->parent_obj, level ? 1 : 0);
+}
+
+/*
+ * AR_ISR's TX bits summarise the per-queue secondary registers: set while
+ * any queue's bit is, cleared with the last of them (which is why the
+ * driver never writes them back to AR_ISR itself).
+ */
+static void vwifi_ath9k_isr_summary(VwifiAth9kState *s)
+{
+    static const struct { uint32_t mask, bit; } sum[] = {
+        { AR_ISR_S0_QCU_TXOK,   AR_ISR_TXOK },
+        { AR_ISR_S0_QCU_TXDESC, AR_ISR_TXDESC },
+        { AR_ISR_S1_QCU_TXERR,  AR_ISR_TXERR },
+        { AR_ISR_S1_QCU_TXEOL,  AR_ISR_TXEOL },
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(sum); i++) {
+        uint32_t sec = i < 2 ? s->isr_s0 : s->isr_s1;   /* S0: 0-1, S1: 2-3 */
+        if (sec & sum[i].mask) {
+            s->isr |= sum[i].bit;
+        } else {
+            s->isr &= ~sum[i].bit;
+        }
+    }
 }
 
 static void vwifi_ath9k_raise_irq(VwifiAth9kState *s, uint32_t isr_bits)
@@ -435,17 +504,18 @@ static void vwifi_ath9k_drain_rxbuf(VwifiAth9kState *s);
  * Wire format per the vwifi v2 standard (see vwifi.h):
  *   [uint32 net len][uint32 VWIFI_HELLO_MAGIC][node_id\0][flags?]
  *
- * We deliberately omit the trailing optional flags byte, so the hub
- * reads flags = 0 -- i.e. NOT VWIFI_HELLO_FLAG_PHYSICAL. This is a
+ * The flags byte never carries VWIFI_HELLO_FLAG_PHYSICAL: this is a
  * simulated station, not a real radio, so it must stay subject to the
  * hub's propagation model (synthetic FER drops and RSSI rewrite); only
- * the physical bridge sets that flag to be exempted.
+ * the physical bridge sets that flag to be exempted. It carries
+ * VWIFI_HELLO_FLAG_LINKS unless retries=off: the device then draws its own
+ * attempts against the hub's link reports (abi/vwifi_link.h).
  */
 static void vwifi_ath9k_send_hello(VwifiAth9kState *s)
 {
     size_t   id_len;
     uint32_t payload_len, net_len, hello_magic = HELLO_MAGIC;
-    uint8_t  hello_buf[4 + 4 + 32];
+    uint8_t  hello_buf[4 + 4 + 32 + 1];
 
     if (!s->node_id || s->node_id[0] == '\0')
         return;
@@ -454,12 +524,15 @@ static void vwifi_ath9k_send_hello(VwifiAth9kState *s)
     if (id_len > sizeof(hello_buf) - 8)
         id_len = sizeof(hello_buf) - 8;
 
-    payload_len = 4 + (uint32_t)id_len;
+    payload_len = 4 + (uint32_t)id_len + 1;
     net_len     = htonl(payload_len);
     memcpy(hello_buf, &net_len, 4);
     memcpy(hello_buf + 4, &hello_magic, 4);
     memcpy(hello_buf + 8, s->node_id, id_len);
     hello_buf[8 + id_len - 1] = '\0';
+    hello_buf[8 + id_len] = (s->model_retries ? VWIFI_HELLO_FLAG_LINKS : 0) |
+                            (s->airtime ? VWIFI_HELLO_FLAG_AIR : 0);
+    s->links.n = 0;             /* a new hub sends its own report */
 
     qemu_chr_fe_write_all(&s->chr, hello_buf, 4 + payload_len);
 }
@@ -515,6 +588,7 @@ static void vwifi_ath9k_chr_event(void *opaque, QEMUChrEvent ev)
         s->medium_connected  = true;
         s->medium_rxbuf_used = 0;
         vwifi_ath9k_send_hello(s);
+        vwifi_ath9k_announce_channel(s);
         qemu_log_mask(LOG_GUEST_ERROR,
                       "vwifi-ath9k: medium connected "
                       "(node_id=%s, MAC %02x:%02x:%02x:%02x:%02x:%02x)\n",
@@ -539,6 +613,40 @@ static void vwifi_ath9k_chr_event(void *opaque, QEMUChrEvent ev)
  */
 static void vwifi_ath9k_send_rate(VwifiAth9kState *s, const uint8_t *frame,
                                    uint16_t frame_len, uint8_t rate_code);
+
+/*
+ * Tell the hub our channel without putting anything on the air: a header
+ * with frame_len 0 (abi/vwifi.h). The hub delivers to each peer only what
+ * is on the channel that peer last transmitted on, so a guest running the
+ * card in monitor mode (which transmits nothing) would otherwise keep
+ * hearing whatever channel its last scan ended on after it retunes.
+ */
+static void vwifi_ath9k_announce_channel(VwifiAth9kState *s)
+{
+    struct vwifi_frame_hdr hdr;
+    uint8_t buf[4 + VWIFI_HDR_SIZE];
+
+    if (!s->medium_connected || !s->current_channel_freq) {
+        return;
+    }
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic = VWIFI_MAGIC;
+    hdr.version = VWIFI_VERSION;
+    memcpy(hdr.tx_mac, s->our_mac, 6);
+    hdr.rate_code = VWIFI_DEFAULT_RATE;
+    hdr.rssi = VWIFI_DEFAULT_RSSI;
+    hdr.tsf_lo = s->tsf_lo;
+    hdr.tsf_hi = s->tsf_hi;
+    hdr.channel_freq = s->current_channel_freq;
+    hdr.channel_flags = s->current_channel_flags;
+    stl_be_p(buf, VWIFI_HDR_SIZE);
+    memcpy(buf + 4, &hdr, VWIFI_HDR_SIZE);
+    if (qemu_chr_fe_write_all(&s->chr, buf, sizeof(buf)) == (int)sizeof(buf)) {
+        s->chan_announces++;
+        vwifi_ath9k_trace("CHANNEL: announced %u MHz to the hub",
+                          s->current_channel_freq);
+    }
+}
 
 static void vwifi_ath9k_send(VwifiAth9kState *s, const uint8_t *frame,
                               uint16_t frame_len)
@@ -569,7 +677,7 @@ static void vwifi_ath9k_send_rate(VwifiAth9kState *s, const uint8_t *frame,
     hdr.rssi = VWIFI_DEFAULT_RSSI;
     hdr.tsf_lo = s->tsf_lo;
     hdr.tsf_hi = s->tsf_hi;
-    hdr.flags = 0;
+    hdr.flags = s->tx_hdr_flags & VWIFI_FRAME_F_MASK;
     hdr.channel_freq = s->current_channel_freq;
     hdr.channel_flags = s->current_channel_flags;
     hdr.channel_bond_freq = 0;
@@ -650,6 +758,13 @@ static void vwifi_ath9k_keycache_material(VwifiAth9kState *s, unsigned slot,
  * Reconstruct the 128-bit CCMP key stored in cache entry `slot`.
  * Returns false if the slot is not a valid CCM (AES-CCM) entry.
  */
+/* Beacon buffers / TSF (defined with the SWBA timer below). */
+static void vwifi_ath9k_beacon_store(VwifiAth9kState *s,
+                                     const uint8_t *frame, uint16_t len);
+static void vwifi_ath9k_beacon_clear(VwifiAth9kState *s);
+static uint64_t vwifi_ath9k_tsf_now(VwifiAth9kState *s);
+static void vwifi_ath9k_tsf_set(VwifiAth9kState *s, uint64_t tsf);
+
 static bool vwifi_ath9k_keycache_ccm(VwifiAth9kState *s, unsigned slot,
                                      uint8_t key[16])
 {
@@ -723,6 +838,56 @@ static bool vwifi_ath9k_keycache_tkip(VwifiAth9kState *s, unsigned slot,
  * `dst` (same length) and the matching key-cache slot is returned via
  * `*out_keyix`.  Returns false if no key decrypts the frame.
  */
+/*
+ * Does the key cache hold any key of the kind this frame needs (CCMP/TKIP
+ * for an Extended-IV frame, WEP otherwise)? If not, real hardware has a key
+ * miss: it hands the frame up still encrypted and without an error, and
+ * mac80211 decrypts it in software -- which is how a driver loaded with
+ * nohwcrypt=1 (it never programs the cache) does all of its crypto.
+ */
+static bool vwifi_ath9k_keycache_has(VwifiAth9kState *s, bool ext_iv)
+{
+    uint8_t key[16];
+
+    for (unsigned slot = 0; slot < AR_KEY_CACHE_SIZE; slot++) {
+        if (ext_iv ? (vwifi_ath9k_keycache_ccm(s, slot, key) ||
+                      vwifi_ath9k_keycache_tkip(s, slot, key))
+                   : vwifi_ath9k_keycache_wep(s, slot, key) > 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * Is there a hardware key for this transmitter? The key search matches the
+ * frame's A2 against each entry's MAC. When a frame fails under every key
+ * and none is this station's, that is a key miss too, not a decrypt error:
+ * the station uses a cipher the hardware lacks (GCMP-256, say) while other
+ * networks on the same radio have CCMP keys loaded.
+ */
+static bool vwifi_ath9k_keycache_has_ta(VwifiAth9kState *s,
+                                        const uint8_t *ta)
+{
+    uint32_t lo = ta[0] | ta[1] << 8 | ta[2] << 16 | (uint32_t)ta[3] << 24;
+    uint32_t hi = ta[4] | ta[5] << 8;
+
+    /* As ath_hw_keysetmac() stores it: 48 bits shifted right by one. */
+    lo = lo >> 1 | (hi & 1) << 31;
+    hi >>= 1;
+    for (unsigned slot = 0; slot < AR_KEY_CACHE_SIZE; slot++) {
+        uint32_t m1 = vwifi_ath9k_reg_read_raw(s, AR_KEYTABLE_MAC1(slot));
+
+        if ((vwifi_ath9k_reg_read_raw(s, AR_KEYTABLE_TYPE(slot)) &
+             AR_KEYTABLE_TYPE_MASK) != AR_KEYTABLE_TYPE_CLR &&
+            (m1 & 0x7fff) == hi && (m1 & AR_KEYTABLE_VALID) &&
+            vwifi_ath9k_reg_read_raw(s, AR_KEYTABLE_MAC0(slot)) == lo) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool vwifi_ath9k_rx_decrypt(VwifiAth9kState *s, const uint8_t *src,
                                    uint8_t *dst, int len, uint8_t *out_keyix)
 {
@@ -735,7 +900,7 @@ static bool vwifi_ath9k_rx_decrypt(VwifiAth9kState *s, const uint8_t *src,
             continue;
         }
         memcpy(dst, src, len);
-        if (vwifi_ccmp_decrypt(key, dst, len) == 0) {
+        if (vwifi_ccmp_decrypt_c(&s->ccm, key, dst, len) == 0) {
             *out_keyix = (uint8_t)slot;
             return true;
         }
@@ -798,8 +963,75 @@ static bool vwifi_ath9k_rx_decrypt_tkip(VwifiAth9kState *s, const uint8_t *src,
     return false;
 }
 
+/*
+ * Airtime (property "airtime", default on). Every transmission books the
+ * radio: a channel access (AIFS + mean CWmin backoff, best effort), the
+ * PPDU at its rate, SIFS and the ACK, again for each attempt; an
+ * aggregate's subframes book their bytes, and its last one the access,
+ * preamble and BlockAck. A data queue (0-3) whose walk would run more than
+ * AIR_FIFO_NS ahead of the booked airtime stops at the next frame (never
+ * inside an aggregate) with TXE still set, as a busy QCU would, and
+ * air_timer resumes it once half of that is left. So a lower rate costs
+ * throughput; before, the medium had no notion of time. Radios on one
+ * channel share it: the hub's air reports (abi/vwifi_link.h) move air_free
+ * up to the channel's clock.
+ */
+#define AIR_ACCESS_US   (34 + 68)
+#define AIR_FIFO_NS     (4 * 1000 * 1000)
+
+static int64_t vwifi_ath9k_ppdu_ns(uint8_t code, size_t bytes, bool preamble)
+{
+    int64_t pre = code >= 0x80 ? 40 : (code & 0xf0) == 0x10 ? 192 : 20;
+    return (preamble ? pre * 1000 : 0) +
+           (int64_t)((double)bytes * 8 * 1000 / vwifi_rate_mbps(code));
+}
+
+static void vwifi_ath9k_air_book(VwifiAth9kState *s, int64_t ns)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    if (!s->airtime) {
+        return;
+    }
+    s->air_free = MAX(s->air_free, now) + ns;
+    s->air_ns += ns;
+}
+
+static bool vwifi_ath9k_air_full(VwifiAth9kState *s, int qnum)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    if (!s->airtime || qnum > 3 || s->air_free - now <= AIR_FIFO_NS) {
+        return false;
+    }
+    if (!s->air_paused) {
+        s->air_waits++;
+    }
+    s->air_paused |= 1u << qnum;
+    if (!timer_pending(s->air_timer)) {
+        timer_mod(s->air_timer, s->air_free - AIR_FIFO_NS / 2);
+    }
+    return true;
+}
+
+static void vwifi_ath9k_process_tx_queue(VwifiAth9kState *s, int qnum);
+
+static void vwifi_ath9k_air_timer(void *opaque)
+{
+    VwifiAth9kState *s = opaque;
+    uint32_t m = s->air_paused;
+
+    s->air_paused = 0;
+    for (int q = 0; m; q++, m >>= 1) {
+        if ((m & 1) && (s->regs[AR_Q_TXE / 4] & (1u << q))) {
+            vwifi_ath9k_process_tx_queue(s, q);
+        }
+    }
+}
+
 static void vwifi_ath9k_process_tx_queue(VwifiAth9kState *s, int qnum)
 {
+    bool air_stop = false;
     uint32_t desc_addr = s->tx_queues[qnum].txdp;
     uint32_t ds_link, ds_data, ds_ctl0, ds_ctl1;
     uint16_t frame_len, buf_len;
@@ -814,8 +1046,24 @@ static void vwifi_ath9k_process_tx_queue(VwifiAth9kState *s, int qnum)
      * for every legacy (non-aggregated) frame, so this leaves the legacy
      * TX path unchanged.
      */
-    uint16_t agg_seqnos[VWIFI_ATH9K_MAX_AGGR];
+    uint16_t agg_seqnos[VWIFI_ATH9K_MAX_AGGR];   /* delivered subframes */
     int      agg_n = 0;
+    int      agg_seen = 0;                       /* all subframes */
+    uint8_t  agg_rate = 0;                       /* its series-0 rate */
+    /*
+     * The last descriptor this walk touched. Real QCU hardware keeps its
+     * pointer on it after the queue drains, and on the next TXE re-reads
+     * its link to find frames the driver appended - which is why ath9k
+     * holds that last descriptor back ("holding descriptor") instead of
+     * freeing it. Driver-side, TXDP is only written when the queue was
+     * empty; every other frame is linked onto the tail and kicked with a
+     * bare TXE. Walking from the stale TXDP instead (as this model used
+     * to) runs through descriptors the driver has since recycled, can end
+     * before the new tail, and leaves frames unsent until ath9k's
+     * tx-hang watchdog resets the chip and drops the queue (seen as "TX
+     * Path Hang" and "tx failed", capping TCP at ~6 Mbit/s).
+     */
+    uint32_t last_desc = 0;
 
     if (desc_addr == 0) {
         return;
@@ -825,6 +1073,12 @@ static void vwifi_ath9k_process_tx_queue(VwifiAth9kState *s, int qnum)
 
     while (desc_addr != 0 && count < ATH9K_VIRT_MAX_DESC_WALK) {
         uint32_t ds_txstatus9;
+        /* This frame's attempts (see "Retries" below): by default one,
+         * and it got through. */
+        bool     tx_delivered = true;
+        unsigned tx_attempts = 1, tx_final_idx = 0, tx_final_fails = 0;
+        bool     tx_modelled = false;
+        uint8_t  air_rate = VWIFI_DEFAULT_RATE;  /* the rate it went at */
 
         if (pci_dma_read(&s->parent_obj, desc_addr + DESC_OFF_LINK,
                          &ds_link, 4) != 0) {
@@ -857,6 +1111,7 @@ static void vwifi_ath9k_process_tx_queue(VwifiAth9kState *s, int qnum)
                          &ds_txstatus9, 4) != 0) {
             break;
         }
+        last_desc = desc_addr;
         if (le32_to_cpu(ds_txstatus9) & AR_TxDone) {
             /*
              * Already processed — skip to the next descriptor.
@@ -871,6 +1126,11 @@ static void vwifi_ath9k_process_tx_queue(VwifiAth9kState *s, int qnum)
             }
             desc_addr = ds_link;
             continue;
+        }
+
+        if (agg_seen == 0 && vwifi_ath9k_air_full(s, qnum)) {
+            air_stop = true;                    /* the air is booked ahead */
+            break;
         }
 
         frame_len = ds_ctl0 & AR_FrameLen;
@@ -917,9 +1177,18 @@ static void vwifi_ath9k_process_tx_queue(VwifiAth9kState *s, int qnum)
                              desc_addr + DESC_OFF_TX_CTL3,
                              &ds_ctl3, 4) == 0) {
                 tx_rate = le32_to_cpu(ds_ctl3) & 0xFF;
-                if (tx_rate == 0) {
-                    tx_rate = VWIFI_DEFAULT_RATE;
+            }
+            /* ath9k fills the rate series only in an aggregate's first
+             * subframe descriptor; the rest go at the same rate. */
+            if (ds_ctl1 & AR_IsAggr) {
+                if (tx_rate) {
+                    agg_rate = tx_rate;
+                } else {
+                    tx_rate = agg_rate;
                 }
+            }
+            if (tx_rate == 0) {
+                tx_rate = VWIFI_DEFAULT_RATE;
             }
 
             /* Read TX encryption type from descriptor ctl6 (AR_EncrType).
@@ -993,9 +1262,77 @@ static void vwifi_ath9k_process_tx_queue(VwifiAth9kState *s, int qnum)
                  * unpadded-prefix) header, so reading it here — before the
                  * crypto/padding transforms below — is safe.
                  */
-                if ((ds_ctl1 & AR_IsAggr) && agg_n < VWIFI_ATH9K_MAX_AGGR) {
-                    agg_seqnos[agg_n++] =
-                        vwifi_ath9k_frame_seqno(frame_buf, gathered);
+                /*
+                 * Retries (abi/vwifi_link.h). A unicast frame that wants
+                 * an ACK, to an address the hub's link report covers: draw
+                 * its attempts the way the hardware makes them - each rate
+                 * series in turn, AR_XmitDataTries times - and send it only
+                 * if one got through. An aggregate's subframe gets one
+                 * attempt at series 0: the BlockAck reports the ones that
+                 * failed and ath9k retries those in a later aggregate.
+                 */
+                const struct vwifi_link_entry *lk = NULL;
+                if (s->model_retries && gathered >= 10 &&
+                    !(ds_ctl1 & AR_NoAck) && !(frame_buf[4] & 1)) {
+                    lk = vwifi_links_find(&s->links, frame_buf + 4);
+                }
+                if (lk) {
+                    uint32_t ds_ctl2 = 0;
+                    pci_dma_read(&s->parent_obj, desc_addr + DESC_OFF_TX_CTL2,
+                                 &ds_ctl2, 4);
+                    ds_ctl2 = le32_to_cpu(ds_ctl2);
+                    tx_modelled = true;
+                    tx_delivered = false;
+                    tx_attempts = 0;
+                    tx_final_idx = 0;
+                    tx_final_fails = 0;
+                    for (int ser = 0; ser < 4 && !tx_delivered; ser++) {
+                        unsigned tries = (ds_ctl2 >> (16 + 4 * ser)) & 0xF;
+                        uint8_t r = (le32_to_cpu(ds_ctl3) >> (8 * ser)) & 0xFF;
+                        if (ds_ctl1 & AR_IsAggr) {
+                            tries = ser == 0;
+                            r = tx_rate;
+                        } else if (ser == 0 && (tries == 0 || r == 0)) {
+                            tries = 1;              /* malformed: one try */
+                            r = tx_rate;
+                        }
+                        if (tries == 0 || r == 0) {
+                            break;
+                        }
+                        tx_final_idx = ser;
+                        for (unsigned t = 0; t < tries; t++) {
+                            tx_attempts++;
+                            if (g_random_double() >= vwifi_link_fail(lk, r)) {
+                                tx_delivered = true;
+                                tx_final_fails = t;
+                                tx_rate = r;
+                                break;
+                            }
+                            tx_final_fails = t + 1;
+                        }
+                    }
+                    s->tx_modelled++;
+                    if (tx_attempts > 1) {
+                        s->tx_retries += tx_attempts - 1;
+                    }
+                    if (!tx_delivered) {
+                        /* An aggregate's subframe isn't lost: ath9k sends
+                         * it again (one more attempt). */
+                        if (ds_ctl1 & AR_IsAggr) {
+                            s->tx_retries++;
+                        } else {
+                            s->tx_failed++;
+                        }
+                    }
+                }
+
+                air_rate = tx_rate;
+                if (ds_ctl1 & AR_IsAggr) {
+                    agg_seen++;
+                    if (tx_delivered && agg_n < VWIFI_ATH9K_MAX_AGGR) {
+                        agg_seqnos[agg_n++] =
+                            vwifi_ath9k_frame_seqno(frame_buf, gathered);
+                    }
                 }
 
                 /*
@@ -1043,8 +1380,9 @@ static void vwifi_ath9k_process_tx_queue(VwifiAth9kState *s, int qnum)
 
                     if (vwifi_ath9k_keycache_ccm(s, keyix, key)) {
                         int enc_len = send_len;
-                        if (vwifi_ccmp_encrypt(key, frame_buf, &enc_len,
-                                               (int)sizeof(frame_buf)) == 0) {
+                        if (vwifi_ccmp_encrypt_c(&s->ccm, key, frame_buf,
+                                                 &enc_len,
+                                                 (int)sizeof(frame_buf)) == 0) {
                             vwifi_ath9k_trace("TX CCMP encrypt keyix=%u "
                                         "%u -> %d bytes", keyix, send_len,
                                         enc_len);
@@ -1120,8 +1458,31 @@ static void vwifi_ath9k_process_tx_queue(VwifiAth9kState *s, int qnum)
                 if (ota_len > 0 && ota_len < send_len) {
                     send_len = ota_len;
                 }
-                if (send_len > 0) {
+                if (send_len > 0 && tx_delivered) {
+                    /* A-MPDU subframe: mark it on the medium, so the
+                     * recipient sees the aggregate and answers its end
+                     * with a BlockAck (abi/vwifi.h). */
+                    if (ds_ctl1 & AR_IsAggr) {
+                        if (agg_n == 1) {     /* first one sent */
+                            s->tx_ampdu_ref++;
+                        }
+                        s->tx_hdr_flags = VWIFI_FRAME_F_AMPDU |
+                            ((uint32_t)s->tx_ampdu_ref <<
+                             VWIFI_FRAME_F_AMPDU_REF_SHIFT) |
+                            ((ds_ctl1 & AR_MoreAggr) ? 0
+                                                     : VWIFI_FRAME_F_AMPDU_LAST);
+                    }
+                    if (tx_modelled) {
+                        /* The attempt that got through (retries above):
+                         * the hub doesn't draw it again. The Retry bit is
+                         * outside CCMP's AAD, so setting it now is fine. */
+                        s->tx_hdr_flags |= VWIFI_FRAME_F_DELIVERED;
+                        if (tx_attempts > 1 && send_len >= 2) {
+                            frame_buf[1] |= 0x08;
+                        }
+                    }
                     vwifi_ath9k_send_rate(s, frame_buf, send_len, tx_rate);
+                    s->tx_hdr_flags = 0;
 
                     /*
                      * Cache beacon frames for auto-retransmit.
@@ -1129,12 +1490,9 @@ static void vwifi_ath9k_process_tx_queue(VwifiAth9kState *s, int qnum)
                      * Frame Control: bits[3:2]=type, bits[7:4]=subtype.
                      * Beacon FC byte 0: 0x80 (subtype=8, type=0).
                      */
-                    if (send_len >= 24 && send_len <= 256 &&
+                    if (send_len >= 24 && send_len <= VWIFI_ATH9K_BCN_MAX &&
                         (frame_buf[0] & 0xFC) == 0x80) {
-                        memcpy(s->cached_beacon, frame_buf, send_len);
-                        s->cached_beacon_len = send_len;
-                        s->last_beacon_tx_ms =
-                            qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
+                        vwifi_ath9k_beacon_store(s, frame_buf, send_len);
                     }
                 }
             }
@@ -1184,8 +1542,9 @@ static void vwifi_ath9k_process_tx_queue(VwifiAth9kState *s, int qnum)
              * words are never consulted, so they keep the plain
              * AR_TxDone/AR_FrmXmitOK written above/below.
              */
-            if ((ds_ctl1 & AR_IsAggr) && !(ds_ctl1 & AR_MoreAggr) &&
-                agg_n > 0) {
+            bool agg_end = (ds_ctl1 & AR_IsAggr) && !(ds_ctl1 & AR_MoreAggr);
+            bool agg_lost = agg_end && agg_seen > 0 && agg_n == 0;
+            if (agg_end && agg_n > 0) {
                 uint16_t seq_st;
                 uint32_t ba_low, ba_high;
 
@@ -1204,19 +1563,39 @@ static void vwifi_ath9k_process_tx_queue(VwifiAth9kState *s, int qnum)
                               desc_addr + DESC_OFF_TX_STATUS4,
                               &txs4, 4);
 
-                vwifi_ath9k_trace("TX A-MPDU complete: %d subframes, "
-                            "seq_st=%u ba=%08x%08x", agg_n, seq_st,
+                vwifi_ath9k_trace("TX A-MPDU complete: %d of %d subframes, "
+                            "seq_st=%u ba=%08x%08x", agg_n, agg_seen, seq_st,
                             ba_high, ba_low);
+            }
+            if (agg_end) {
                 agg_n = 0;  /* aggregate finished; ready for the next one */
+                agg_seen = 0;
             }
 
             uint32_t txs0 = cpu_to_le32(s0);
 
-            /* status1: frame status + rate info
-             *   AR_FrmXmitOK (bit 0) = 1 (ACK received)
-             *   AR_DataFailCnt[11:8] = 0 (no retries)
-             *   AR_FinalTxIdx[22:21] = 0 (used rate series 0) */
-            uint32_t txs1 = cpu_to_le32(AR_FrmXmitOK);
+            /* status1: frame status
+             *   AR_FrmXmitOK (bit 0): ACKed. Without retry modelling,
+             *   always, on the first try at series 0.
+             *   AR_DataFailCnt[11:8]: failed tries at the final series.
+             *   AR_ExcessiveRetries: every try failed.
+             * status9: AR_FinalTxIdx[22:21], the series it ended on.
+             * An aggregate's outcome is its BlockAck (above); if not one
+             * subframe got through there is none, and the aggregate is
+             * reported failed - "ok" without a BlockAck makes ath9k
+             * reset the station. */
+            uint32_t st1;
+            if (agg_lost || (!tx_delivered && !(ds_ctl1 & AR_IsAggr))) {
+                st1 = AR_ExcessiveRetries;
+            } else {
+                st1 = AR_FrmXmitOK;
+            }
+            if (!(ds_ctl1 & AR_IsAggr)) {
+                st1 |= ((uint32_t)MIN(tx_final_fails, 15u) << AR_DataFailCnt_S) &
+                       AR_DataFailCnt;
+                s9 |= ((uint32_t)tx_final_idx << AR_FinalTxIdx_S) & AR_FinalTxIdx;
+            }
+            uint32_t txs1 = cpu_to_le32(st1);
 
             /* status5: combined TX RSSI for rate control
              *   AR_TxRSSIAnt10[7:0] = chain 1 RSSI (same for single-chain)
@@ -1239,6 +1618,19 @@ static void vwifi_ath9k_process_tx_queue(VwifiAth9kState *s, int qnum)
             pci_dma_write(&s->parent_obj,
                           desc_addr + DESC_OFF_TX_STATUS9,
                           &txs9, 4);
+
+            if (ds_ctl1 & AR_IsAggr) {
+                vwifi_ath9k_air_book(s, vwifi_ath9k_ppdu_ns(air_rate,
+                                                            frame_len + 8, false));
+                if (agg_end) {
+                    vwifi_ath9k_air_book(s, (AIR_ACCESS_US + 40 + 16 + 32) * 1000);
+                }
+            } else {
+                bool ack = !(ds_ctl1 & AR_NoAck);
+                vwifi_ath9k_air_book(s, (int64_t)MAX(tx_attempts, 1u) *
+                    ((AIR_ACCESS_US + (ack ? 16 + 28 : 0)) * 1000 +
+                     vwifi_ath9k_ppdu_ns(air_rate, frame_len, true)));
+            }
         }
 
         s->tx_frames_processed++;
@@ -1249,6 +1641,20 @@ static void vwifi_ath9k_process_tx_queue(VwifiAth9kState *s, int qnum)
     if (count > 0) {
         s->isr_s0 |= (1 << qnum);
         vwifi_ath9k_raise_irq(s, AR_ISR_TXOK);
+    }
+
+    if (air_stop) {             /* parked on the next frame; TXE stays set */
+        s->tx_queues[qnum].txdp = desc_addr;
+        return;
+    }
+
+    /* Park the queue pointer like the hardware does: on the next
+     * unprocessed descriptor if the walk stopped early, else on the
+     * last one (its link is followed on the next TXE). */
+    if (desc_addr != 0) {
+        s->tx_queues[qnum].txdp = desc_addr;
+    } else if (last_desc != 0) {
+        s->tx_queues[qnum].txdp = last_desc;
     }
 
     s->tx_queues[qnum].enabled = false;
@@ -1393,7 +1799,7 @@ static void vwifi_ath9k_beacon_timer_stop(VwifiAth9kState *s)
     if (!s->beacon_timer_active) return;
     s->beacon_timer_active = false;
     s->swba_pending = false;
-    s->cached_beacon_len = 0;
+    vwifi_ath9k_beacon_clear(s);
     s->last_beacon_tx_ms = 0;
     timer_del(s->beacon_timer);
 }
@@ -1407,6 +1813,92 @@ static void vwifi_ath9k_beacon_timer_stop(VwifiAth9kState *s)
  *  We emulate this by firing SWBA periodically so the driver sends
  *  real beacons through our TX DMA path → medium.
  * ------------------------------------------------------------------- */
+/* The free-running TSF the driver reads (AR_TSF_L32/U32). */
+static uint64_t vwifi_ath9k_tsf_now(VwifiAth9kState *s)
+{
+    return (uint64_t)(qemu_clock_get_us(QEMU_CLOCK_VIRTUAL) +
+                      s->tsf_offset_us);
+}
+
+static void vwifi_ath9k_tsf_set(VwifiAth9kState *s, uint64_t tsf)
+{
+    s->tsf_offset_us = (int64_t)tsf - qemu_clock_get_us(QEMU_CLOCK_VIRTUAL);
+}
+
+static void vwifi_ath9k_beacon_clear(VwifiAth9kState *s)
+{
+    for (unsigned i = 0; i < VWIFI_ATH9K_BCN_SLOTS; i++) {
+        s->bcn[i].len = 0;
+    }
+}
+
+/* Remember the beacon the driver just sent, keyed by its BSSID (Addr3). */
+static void vwifi_ath9k_beacon_store(VwifiAth9kState *s,
+                                     const uint8_t *frame, uint16_t len)
+{
+    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
+    int slot = -1;
+
+    for (unsigned i = 0; i < VWIFI_ATH9K_BCN_SLOTS && slot < 0; i++) {
+        if (s->bcn[i].len && !memcmp(s->bcn[i].frame + 16, frame + 16, 6)) {
+            slot = i;                               /* same BSS: refresh */
+        }
+    }
+    for (unsigned i = 0; i < VWIFI_ATH9K_BCN_SLOTS && slot < 0; i++) {
+        if (!s->bcn[i].len) {
+            slot = i;                               /* new BSS: free slot */
+        }
+    }
+    if (slot < 0) {                                 /* full: evict oldest */
+        slot = 0;
+        for (unsigned i = 1; i < VWIFI_ATH9K_BCN_SLOTS; i++) {
+            if (s->bcn[i].driver_ms < s->bcn[slot].driver_ms) {
+                slot = i;
+            }
+        }
+    }
+    memcpy(s->bcn[slot].frame, frame, len);
+    s->bcn[slot].len = len;
+    s->bcn[slot].driver_ms = now;
+    s->bcn[slot].sent_ms = now;
+    s->last_beacon_tx_ms = now;
+}
+
+/*
+ * Each beacon interval, put every BSS's beacon on the medium that the driver
+ * hasn't itself sent this interval. A multi-BSS ath9k staggers its vifs over
+ * ATH_BCBUF slots and SWBA is paced well below the per-slot rate here, so
+ * without this each BSS would beacon only now and then.
+ */
+static void vwifi_ath9k_beacon_replay(VwifiAth9kState *s)
+{
+    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
+    uint64_t tsf = vwifi_ath9k_tsf_now(s);
+
+    if (!s->medium_connected) {
+        return;
+    }
+    for (unsigned i = 0; i < VWIFI_ATH9K_BCN_SLOTS; i++) {
+        if (!s->bcn[i].len) {
+            continue;
+        }
+        if (now - s->bcn[i].driver_ms > VWIFI_ATH9K_BCN_EXPIRE_MS) {
+            s->bcn[i].len = 0;          /* vif gone: stop beaconing it */
+            continue;
+        }
+        if (now - s->bcn[i].sent_ms < ATH9K_BEACON_INTERVAL_MS - 10) {
+            continue;
+        }
+        if (s->bcn[i].len >= 32) {
+            for (int b = 0; b < 8; b++) {
+                s->bcn[i].frame[24 + b] = (uint8_t)(tsf >> (8 * b));
+            }
+        }
+        vwifi_ath9k_send(s, s->bcn[i].frame, s->bcn[i].len);
+        s->bcn[i].sent_ms = now;
+    }
+}
+
 static void vwifi_ath9k_swba_timer_cb(void *opaque)
 {
     VwifiAth9kState *s = VWIFI_ATH9K(opaque);
@@ -1447,34 +1939,13 @@ static void vwifi_ath9k_swba_timer_cb(void *opaque)
     }
 
     /*
-     * Fallback beacon: if we have a cached beacon and the driver hasn't
-     * sent one in over 500ms (5 beacon intervals), re-send the cached
-     * beacon on the medium ourselves.  This mimics real hardware where
-     * the beacon buffer is preloaded and the MAC auto-transmits it at
-     * each TBTT regardless of driver involvement.
-     *
-     * This keeps the link alive during TCP stalls where the driver's
-     * beacon tasklet can't produce new beacons because the TX descriptor
-     * chain is stale.
+     * Beacon buffers: like real hardware, whose preloaded beacon buffer the
+     * MAC transmits at each TBTT regardless of driver involvement, re-send
+     * each BSS's latest beacon every interval the driver didn't. This also
+     * keeps the link alive during TCP stalls where the driver's beacon
+     * tasklet can't produce new beacons because the TX chain is stale.
      */
-    if (s->cached_beacon_len > 0 && s->medium_connected) {
-        int64_t now_ms = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
-        if (now_ms - s->last_beacon_tx_ms > 500) {
-            /* Update TSF timestamp in cached beacon (bytes 24-31) */
-            if (s->cached_beacon_len >= 32) {
-                s->cached_beacon[24] = (uint8_t)(s->tsf_lo);
-                s->cached_beacon[25] = (uint8_t)(s->tsf_lo >> 8);
-                s->cached_beacon[26] = (uint8_t)(s->tsf_lo >> 16);
-                s->cached_beacon[27] = (uint8_t)(s->tsf_lo >> 24);
-                s->cached_beacon[28] = (uint8_t)(s->tsf_hi);
-                s->cached_beacon[29] = (uint8_t)(s->tsf_hi >> 8);
-                s->cached_beacon[30] = (uint8_t)(s->tsf_hi >> 16);
-                s->cached_beacon[31] = (uint8_t)(s->tsf_hi >> 24);
-            }
-            vwifi_ath9k_send(s, s->cached_beacon, s->cached_beacon_len);
-            s->last_beacon_tx_ms = now_ms;
-        }
-    }
+    vwifi_ath9k_beacon_replay(s);
 
     timer_mod(s->swba_timer,
               qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) +
@@ -1554,11 +2025,19 @@ static bool vwifi_ath9k_inject_rx_frame(VwifiAth9kState *s,
             s->rxdp_ring_empty = false;
             desc_addr = ds_link;
         } else {
-            /* Still empty — NOW raise RXEOL for real */
+            /*
+             * Still empty: the frame is lost (overrun) and RXEOL is
+             * raised. The DMA engine stays parked on this descriptor and
+             * resumes once the driver links a new one onto it -- the
+             * driver's RX tasklet does that and nothing more (it never
+             * writes AR_CR_RXE again), so RX must stay enabled here.
+             * Turning it off left the radio deaf until the next full
+             * reset after any burst that outran the driver: beacon loss
+             * and a dead link under load.
+             */
             vwifi_ath9k_trace("RX ring still empty at 0x%08x — RXEOL", desc_addr);
             vwifi_ath9k_raise_irq(s, AR_ISR_RXEOL);
-            s->rx_enabled = false;
-            s->rxdp_ring_empty = false;
+            s->rx_overruns++;
             return false;
         }
     }
@@ -1613,7 +2092,11 @@ static bool vwifi_ath9k_inject_rx_frame(VwifiAth9kState *s,
         bool ext_iv = vwifi_wep_is_extiv(frame, frame_len, rx_hdrlen);
         bool ok = false;
 
-        if (frame_len > (int)sizeof(rx_decbuf)) {
+        bool keymiss = !vwifi_ath9k_keycache_has(s, ext_iv);
+
+        if (keymiss) {
+            ok = false;
+        } else if (frame_len > (int)sizeof(rx_decbuf)) {
             ok = false;
         } else if (ext_iv) {
             if (vwifi_ath9k_rx_decrypt(s, frame, rx_decbuf, frame_len,
@@ -1629,8 +2112,16 @@ static bool vwifi_ath9k_inject_rx_frame(VwifiAth9kState *s,
             ok = vwifi_ath9k_rx_decrypt_wep(s, frame, rx_decbuf, frame_len,
                                             &rx_keyix);
         }
+        if (!ok && !keymiss && ext_iv && frame_len >= 16 &&
+            !(frame[4] & 0x01) && !vwifi_ath9k_keycache_has_ta(s, frame + 10)) {
+            keymiss = true;
+        }
 
-        if (ok) {
+        if (keymiss) {
+            /* Pass up as received; software crypto (or nobody) takes it. */
+            vwifi_ath9k_trace("RX protected frame, key miss: passing up "
+                        "undecrypted (len=%u)", frame_len);
+        } else if (ok) {
             frame = rx_decbuf;
             rx_decrypted = true;
             vwifi_ath9k_trace("RX %s decrypt ok keyix=%u len=%u",
@@ -1730,6 +2221,15 @@ static bool vwifi_ath9k_inject_rx_frame(VwifiAth9kState *s,
      */
     {
         uint32_t s8 = AR_RxDone | AR_RxFrameOK;
+        /* A-MPDU subframe: AR_RxAggr, plus AR_RxMoreAggr on all but the
+         * last. The driver then reports A-MPDU details (and takes the
+         * signal from the last subframe only, as on the chip). */
+        if (hdr->flags & VWIFI_FRAME_F_AMPDU) {
+            s8 |= AR_RxAggr;
+            if (!(hdr->flags & VWIFI_FRAME_F_AMPDU_LAST)) {
+                s8 |= AR_RxMoreAggr;
+            }
+        }
         if (rx_decrypted) {
             s8 |= AR_RxKeyIdxValid |
                   (((uint32_t)rx_keyix << AR_KeyIdx_S) & AR_KeyIdx);
@@ -1775,6 +2275,66 @@ static bool vwifi_ath9k_inject_rx_frame(VwifiAth9kState *s,
 }
 
 /*
+ * Block Ack responder. The MAC answers an A-MPDU addressed to it (and a
+ * BlockAckReq) with an immediate BlockAck, which goes on the medium for
+ * captures and monitors to see; the sender's own TX status does not
+ * depend on it. "Addressed to it" is the MAC's own-address match:
+ * AR_STA_ID0/1 under the BSSID mask AR_BSSMSKL/U, the same match that
+ * decides which frames it ACKs (multi-BSS APs set the mask to cover all
+ * their BSSIDs). The AR9285 keeps no per-session state, so every TID
+ * counts as having a receive session.
+ */
+#define AR_BSSMSKL  0x80e0
+#define AR_BSSMSKU  0x80e4
+
+static bool vwifi_ath9k_addr_is_mine(VwifiAth9kState *s, const uint8_t *a)
+{
+    uint32_t id0 = vwifi_ath9k_reg_read_raw(s, AR_STA_ID0);
+    uint32_t id1 = vwifi_ath9k_reg_read_raw(s, AR_STA_ID1);
+    uint32_t ml = vwifi_ath9k_reg_read_raw(s, AR_BSSMSKL);
+    uint32_t mu = vwifi_ath9k_reg_read_raw(s, AR_BSSMSKU) & 0xffff;
+    uint8_t own[6], mask[6];
+    int i;
+
+    if (id0 == 0 && (id1 & 0xffff) == 0) {
+        memcpy(own, s->our_mac, 6);
+    } else {
+        own[0] = id0; own[1] = id0 >> 8; own[2] = id0 >> 16; own[3] = id0 >> 24;
+        own[4] = id1; own[5] = id1 >> 8;
+    }
+    if (ml == 0 && mu == 0) {
+        ml = 0xffffffff;                    /* never programmed: exact match */
+        mu = 0xffff;
+    }
+    mask[0] = ml; mask[1] = ml >> 8; mask[2] = ml >> 16; mask[3] = ml >> 24;
+    mask[4] = mu; mask[5] = mu >> 8;
+    for (i = 0; i < 6; i++) {
+        if ((a[i] ^ own[i]) & mask[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void vwifi_ath9k_block_ack(VwifiAth9kState *s,
+                                  const struct vwifi_frame_hdr *hdr,
+                                  const uint8_t *frame, uint16_t len)
+{
+    uint8_t out[2 * VWIFI_BA_LEN];
+    int i, n;
+
+    if (len < 24 || (frame[4] & 1) ||
+        !vwifi_ath9k_addr_is_mine(s, frame + 4)) {
+        return;
+    }
+    n = vwifi_ba_rx_frame(&s->ba_rx, hdr->flags, frame, len, 0xff, out);
+    for (i = 0; i < n; i++) {
+        vwifi_ath9k_send_rate(s, out + i * VWIFI_BA_LEN, VWIFI_BA_LEN,
+                              VWIFI_BA_RATE_CODE);
+    }
+}
+
+/*
  * Process a complete medium message (after length prefix has been stripped).
  * Validates the header and injects the frame into the RX path.
  */
@@ -1786,6 +2346,31 @@ static bool vwifi_ath9k_process_msg(VwifiAth9kState *s,
     struct vwifi_frame_hdr hdr;
     const uint8_t *frame;
     uint32_t hdr_size;
+
+    /* A link report from the hub (abi/vwifi_link.h): shorter than any
+     * frame header, so it is recognised first. */
+    if (msg_len >= 4) {
+        uint32_t magic;
+        memcpy(&magic, msg, 4);
+        if (magic == VWIFI_AIR_MAGIC) {     /* shared airtime */
+            struct vwifi_air_report r;
+            if (vwifi_air_parse(&r, msg, msg_len) == 0 && s->airtime &&
+                r.freq == s->current_channel_freq) {
+                int64_t until = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                                (int64_t)r.backlog_us * 1000;
+                s->air_free = MAX(s->air_free, until);
+                s->air_reports++;
+            }
+            return false;
+        }
+        if (magic == VWIFI_LINKS_MAGIC) {
+            if (vwifi_links_parse(&s->links, msg, msg_len) < 0) {
+                vwifi_ath9k_warn("MEDIUM RX: malformed link report (%u bytes)",
+                                 msg_len);
+            }
+            return false;
+        }
+    }
 
     /* Accept v1 (28 bytes) or v2 (40 bytes) headers */
     if (msg_len < VWIFI_HDR_SIZE_MIN) {
@@ -1814,7 +2399,10 @@ static bool vwifi_ath9k_process_msg(VwifiAth9kState *s,
         vwifi_ath9k_warn("MEDIUM RX: unknown version %u", hdr.version);
         return false;
     }
-    if (hdr.frame_len == 0 || hdr.frame_len > VWIFI_MAX_FRAME_SIZE) {
+    if (hdr.frame_len == 0) {
+        return false;           /* a channel announcement an old hub forwarded */
+    }
+    if (hdr.frame_len > VWIFI_MAX_FRAME_SIZE) {
         vwifi_ath9k_warn("MEDIUM RX: bad frame_len %u", hdr.frame_len);
         return false;
     }
@@ -1855,6 +2443,7 @@ static bool vwifi_ath9k_process_msg(VwifiAth9kState *s,
         return false;
     }
 
+    vwifi_ath9k_block_ack(s, &hdr, frame, hdr.frame_len);
     return vwifi_ath9k_inject_rx_frame(s, &hdr, frame, hdr.frame_len);
 }
 
@@ -1948,17 +2537,33 @@ static uint64_t vwifi_ath9k_mmio_read(void *opaque, hwaddr addr, unsigned size)
         val = s->rxdp;
         break;
 
-    /* Interrupts – ISR is read-to-clear */
+    /* Free-running TSF. ath9k reads it to choose which vif's beacon slot an
+     * SWBA is for; a constant TSF pins every SWBA to one slot, so a
+     * multi-BSS AP only ever beacons one of its BSSes. */
+    case AR_TSF_L32:
+        return (uint32_t)vwifi_ath9k_tsf_now(s);
+    case AR_TSF_U32:
+        return (uint32_t)(vwifi_ath9k_tsf_now(s) >> 32);
+
+    /*
+     * Interrupt status. On AR5416..AR9287 (no AR_ISR_RAC, which the
+     * driver uses only from AR9300 on) reading has no side effect: the
+     * driver reads AR_ISR and the secondary registers, writes the bits
+     * it saw back to clear them, then reads AR_ISR once more to flush the
+     * write (ar9002_hw_get_isr). Clearing on read made that flush read
+     * drop any interrupt raised since the first one - a TX completion
+     * from the air timer, between two of the driver's accesses, lost its
+     * TXOK while the queue bit stayed in AR_ISR_S0, so the driver never
+     * reaped those frames: the aggregation window stalled until ath9k's
+     * tx-hang watchdog reset the chip, ~2 s later.
+     */
     case AR_ISR:
-        val = s->isr;
-        s->isr = 0;
-        vwifi_ath9k_update_irq(s);
-        return val;
+        return s->isr;
     case AR_ISR_S0:
-        val = s->isr_s0; s->isr_s0 = 0;
+        val = s->isr_s0;
         break;
     case AR_ISR_S1:
-        val = s->isr_s1; s->isr_s1 = 0;
+        val = s->isr_s1;
         break;
     case AR_ISR_S2:
     case AR_ISR_S3:
@@ -2279,6 +2884,17 @@ static void vwifi_ath9k_mmio_write(void *opaque, hwaddr addr, uint64_t val64,
                         val, s->isr, s->isr & ~val);
         }
         s->isr &= ~val;
+        vwifi_ath9k_isr_summary(s);
+        vwifi_ath9k_update_irq(s);
+        break;
+    case AR_ISR_S0:                     /* write-to-clear, per queue */
+        s->isr_s0 &= ~val;
+        vwifi_ath9k_isr_summary(s);
+        vwifi_ath9k_update_irq(s);
+        break;
+    case AR_ISR_S1:
+        s->isr_s1 &= ~val;
+        vwifi_ath9k_isr_summary(s);
         vwifi_ath9k_update_irq(s);
         break;
 
@@ -2368,6 +2984,14 @@ static void vwifi_ath9k_mmio_write(void *opaque, hwaddr addr, uint64_t val64,
         vwifi_ath9k_reg_write_raw(s, addr, val);
         break;
 
+    /* --- TSF (free-running; see vwifi_ath9k_tsf_now) --- */
+    case AR_TSF_L32:
+        s->tsf_l32_written = val;            /* takes effect with U32 */
+        break;
+    case AR_TSF_U32:
+        vwifi_ath9k_tsf_set(s, ((uint64_t)val << 32) | s->tsf_l32_written);
+        break;
+
     /* --- Beacon / Timer --- */
     case AR_TIME_OUT:
     case AR_RSSI_THR:
@@ -2380,6 +3004,10 @@ static void vwifi_ath9k_mmio_write(void *opaque, hwaddr addr, uint64_t val64,
     case AR_NEXT_TIM:
     case AR_NEXT_DTIM:
         vwifi_ath9k_reg_write_raw(s, addr, val);
+        /* AR_BEACON doubles as AR_RESET_TSF (ath9k_hw_reset_tsf). */
+        if (addr == AR_BEACON_PERIOD && (val & AR_BEACON_RESET_TSF)) {
+            vwifi_ath9k_tsf_set(s, 0);
+        }
         break;
     case AR_TIMER_MODE:
         vwifi_ath9k_reg_write_raw(s, addr, val);
@@ -2542,14 +3170,18 @@ static void vwifi_ath9k_init_registers(VwifiAth9kState *s)
     s->swba_timer_active = false;
 
     s->read_count = 0;
-    s->cached_beacon_len = 0;
+    vwifi_ath9k_beacon_clear(s);
     s->last_beacon_tx_ms = 0;
+    s->tsf_offset_us = -qemu_clock_get_us(QEMU_CLOCK_VIRTUAL);
+    s->tsf_l32_written = 0;
     s->write_count = 0;
     s->unhandled_read_count = 0;
     s->unhandled_write_count = 0;
     s->tx_frames_processed = 0;
     s->rx_frames_injected = 0;
     s->tx_frames_to_medium = 0;
+    s->air_free = 0;
+    s->air_paused = 0;
     s->rx_frames_from_medium = 0;
 
     /* Medium state. medium_connected is owned by the chardev event
@@ -2653,6 +3285,28 @@ static void vwifi_ath9k_realize(PCIDevice *pci_dev, Error **errp)
     }
 
     /* Create beacon timer (Phase 2 standalone self-injection) */
+    s->air_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, vwifi_ath9k_air_timer, s);
+
+    /* Counters, readable live with qom-get (as vwifi-mt76's stat-*). */
+    {
+        static const struct { const char *name; size_t off; } stats[] = {
+            { "stat-tx-frames",     offsetof(VwifiAth9kState, tx_frames_to_medium) },
+            { "stat-rx-medium",     offsetof(VwifiAth9kState, rx_frames_from_medium) },
+            { "stat-rx-frames",     offsetof(VwifiAth9kState, rx_frames_injected) },
+            { "stat-rx-overruns",   offsetof(VwifiAth9kState, rx_overruns) },
+            { "stat-tx-modelled",   offsetof(VwifiAth9kState, tx_modelled) },
+            { "stat-tx-retries",    offsetof(VwifiAth9kState, tx_retries) },
+            { "stat-tx-failed",     offsetof(VwifiAth9kState, tx_failed) },
+            { "stat-air-ns",        offsetof(VwifiAth9kState, air_ns) },
+            { "stat-air-waits",     offsetof(VwifiAth9kState, air_waits) },
+            { "stat-air-reports",   offsetof(VwifiAth9kState, air_reports) },
+        };
+        for (size_t i = 0; i < ARRAY_SIZE(stats); i++) {
+            object_property_add_uint64_ptr(OBJECT(s), stats[i].name,
+                                           (uint64_t *)((char *)s + stats[i].off),
+                                           OBJ_PROP_FLAG_READ);
+        }
+    }
     s->beacon_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL,
                                    vwifi_ath9k_beacon_timer_cb, s);
 
@@ -2694,6 +3348,7 @@ static void vwifi_ath9k_exit(PCIDevice *pci_dev)
 
     vwifi_ath9k_beacon_timer_stop(s);
     timer_free(s->beacon_timer);
+    timer_free(s->air_timer);
     vwifi_ath9k_swba_timer_stop(s);
     timer_free(s->swba_timer);
 
@@ -2711,10 +3366,19 @@ static void vwifi_ath9k_exit(PCIDevice *pci_dev)
                   "vwifi-ath9k: device destroyed – "
                   "reads: %" PRIu64 " writes: %" PRIu64 " "
                   "TX: %" PRIu64 " RX: %" PRIu64 " "
-                  "medium-TX: %" PRIu64 " medium-RX: %" PRIu64 "\n",
+                  "medium-TX: %" PRIu64 " medium-RX: %" PRIu64 " "
+                  "modelled: %" PRIu64 " retries: %" PRIu64 " failed: %" PRIu64 " "
+                  "ccmp-accel: %" PRIu64 " ccmp-soft: %" PRIu64 " "
+                  "chan-announces: %" PRIu64 " air-ms: %" PRIu64 " air-waits: %" PRIu64
+                  " air-reports: %" PRIu64 " rx-overruns: %" PRIu64 "\n",
                   s->read_count, s->write_count,
                   s->tx_frames_processed, s->rx_frames_injected,
-                  s->tx_frames_to_medium, s->rx_frames_from_medium);
+                  s->tx_frames_to_medium, s->rx_frames_from_medium,
+                  s->tx_modelled, s->tx_retries, s->tx_failed,
+                  s->ccm.hw_frames, s->ccm.sw_frames, s->chan_announces,
+                  s->air_ns / 1000000, s->air_waits, s->air_reports,
+                  s->rx_overruns);
+    vwifi_ccm_cache_free(&s->ccm);
 }
 
 /* -------------------------------------------------------------------
@@ -2766,6 +3430,10 @@ static const Property vwifi_ath9k_properties[] = {
     DEFINE_PROP_CHR("chardev", VwifiAth9kState, chr),
     DEFINE_PROP_STRING("macaddr", VwifiAth9kState, macaddr),
     DEFINE_PROP_STRING("node_id", VwifiAth9kState, node_id),
+    /* Draw retries against the hub's link reports (abi/vwifi_link.h);
+     * off = every frame is ACKed on the first try, as before. */
+    DEFINE_PROP_BOOL("retries", VwifiAth9kState, model_retries, true),
+    DEFINE_PROP_BOOL("airtime", VwifiAth9kState, airtime, true),
 };
 
 static void vwifi_ath9k_class_init(ObjectClass *klass, const void *data)
