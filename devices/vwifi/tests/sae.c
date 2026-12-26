@@ -449,6 +449,67 @@ static void test_mfp(void)
     printf("  our deauth is protected: PASS\n");
 }
 
+/* Connect as 802.1X to an AP whose beacon offers `akms`; returns the AKM
+ * suite and RSN capability byte of our association request. */
+static uint8_t assoc_akm(const uint8_t *akms, uint8_t n, uint8_t cap,
+                         uint8_t *cap_out)
+{
+    uint8_t f[256], b[6], body[128];
+    struct vwifi_connect_req cr;
+    struct vwifi_disconnect_req dr = { .reason_code = 3 };
+    uint16_t len = 12;
+    const uint8_t *t;
+
+    memset(body, 0, sizeof(body));
+    put16(body + 8, 100); put16(body + 10, 0x0431);
+    body[len++] = 0; body[len++] = 3; memcpy(body + len, "ent", 3); len += 3;
+    body[len++] = 48; body[len++] = (uint8_t)(16 + 4 * n);
+    put16(body + len, 1); len += 2;
+    memcpy(body + len, "\x00\x0F\xAC\x04\x01\x00\x00\x0F\xAC\x04", 10); len += 10;
+    put16(body + len, n); len += 2;
+    for (int i = 0; i < n; i++) {
+        memcpy(body + len, "\x00\x0F\xAC", 3); body[len + 3] = akms[i]; len += 4;
+    }
+    put16(body + len, cap); len += 2;
+    medium_rx(f, ap_mgmt(f, 8, BCAST, body, len));
+
+    fresh();
+    memset(&cr, 0, sizeof(cr));
+    memcpy(cr.bssid, AP_MAC, 6);
+    cr.ssid_len = 3; memcpy(cr.ssid, "ent", 3);
+    cr.channel_freq = 2437;
+    cr.akm_suite = VWIFI_AKM_8021X;
+    cr.flags = VWIFI_CONNECT_F_MFP;
+    cr.cipher_pairwise = cr.cipher_group = VWIFI_CIPHER_CCMP128;
+    assert(ctrl_send(VWIFI_OP_CONNECT, &cr, sizeof(cr)) == 0);
+    put16(b, 0); put16(b + 2, 2); put16(b + 4, 0);
+    medium_rx(f, ap_mgmt(f, 11, STA_MAC, b, 6));
+    t = last_tx_frame(&len);
+    assert(t && t[0] == 0x00);
+    for (uint16_t o = 28; o + 2 <= len; o = (uint16_t)(o + 2 + t[o + 1])) {
+        if (t[o] == 48) {
+            uint8_t akm = t[o + 19];
+            *cap_out = t[o + 20];
+            assert(ctrl_send(VWIFI_OP_DISCONNECT, &dr, sizeof(dr)) == 0);
+            fresh();
+            return akm;
+        }
+    }
+    assert(!"no RSN element");
+    return 0;
+}
+
+static void test_akm_choice(void)
+{
+    static const uint8_t old[] = { 1 }, both[] = { 1, 5 }, new[] = { 5 };
+    uint8_t cap;
+
+    assert(assoc_akm(old, 1, 0, &cap) == 1 && cap == 0);
+    assert(assoc_akm(both, 2, 0x80, &cap) == 1 && cap == 0x80);
+    assert(assoc_akm(new, 1, 0xC0, &cap) == 5 && cap == 0x80);
+    printf("  802.1X suite and MFP follow the AP's offer: PASS\n");
+}
+
 int main(void)
 {
     g_mock = mock_backend_new(4 * 1024 * 1024, 512);
@@ -495,6 +556,7 @@ int main(void)
     test_exchange();
     test_retries();
     test_mfp();
+    test_akm_choice();
     printf("sae: PASS\n");
     return 0;
 }

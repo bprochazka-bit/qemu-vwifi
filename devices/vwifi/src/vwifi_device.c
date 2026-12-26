@@ -368,6 +368,7 @@ struct vwifi_conn {
     uint16_t cipher_pairwise;
     uint16_t cipher_group;
     uint16_t akm_suite;
+    uint8_t  akm_sel;          /* the 00-0F-AC suite chosen for it */
     uint16_t aid;
 
     /* IEs the driver asked us to include in the Assoc Request. */
@@ -2000,10 +2001,9 @@ static uint8_t rsn_akm_selector(uint16_t akm)
 }
 
 static uint16_t ie_put_rsn(uint8_t *buf, uint16_t len,
-                           uint16_t akm, uint16_t pairwise, uint16_t group,
-                           bool mfp)
+                           uint8_t akm_sel, uint16_t pairwise,
+                           uint16_t group, bool mfp)
 {
-    uint8_t akm_sel      = rsn_akm_selector(akm);
     uint8_t pairwise_sel = rsn_cipher_selector(pairwise);
     uint8_t group_sel    = rsn_cipher_selector(group);
 
@@ -2096,7 +2096,7 @@ static void conn_send_assoc_req(struct vwifi_dev *d)
     if (!req_has_ie(d, IEEE80211_EID_RSN)) {
         uint16_t before = len;
 
-        len = ie_put_rsn(frame, len, d->conn.akm_suite,
+        len = ie_put_rsn(frame, len, d->conn.akm_sel,
                          d->conn.cipher_pairwise, d->conn.cipher_group,
                          d->conn.mfp);
         rsn_bytes = (uint16_t)(len - before);
@@ -2158,8 +2158,8 @@ static void conn_send_assoc_req(struct vwifi_dev *d)
     }
 
     VWIFI_TRACE(d, "conn: -> Assoc Request (ssid='%s', %u RSN bytes "
-                   "[akm %u cipher %u/%u], %u extra IE bytes)",
-                d->conn.ssid, rsn_bytes, d->conn.akm_suite,
+                   "[akm suite %u cipher %u/%u], %u extra IE bytes)",
+                d->conn.ssid, rsn_bytes, d->conn.akm_sel,
                 d->conn.cipher_pairwise, d->conn.cipher_group,
                 d->conn.req_ie_len);
     medium_send_frame(d, frame, len, 0, d->conn.channel_freq,
@@ -2540,14 +2540,20 @@ static void conn_rx_deauth(struct vwifi_dev *d,
     vwifi_post_event(d, VWIFI_EV_DISCONNECTED, &ev, sizeof(ev));
 }
 
-/* Does this BSS offer management-frame protection? Reads MFPC out of the
- * RSN element of whichever frame we have heard from it. */
-static bool bss_offers_mfp(struct vwifi_dev *d, const uint8_t bssid[6])
+/* What a BSS's RSN element offers, from whichever frame we have heard. */
+struct bss_rsn {
+    uint32_t akms;             /* bit n = AKM suite 00-0F-AC:n */
+    bool     mfp_capable;
+};
+
+static bool bss_get_rsn(struct vwifi_dev *d, const uint8_t bssid[6],
+                        struct bss_rsn *out)
 {
     const struct vwifi_bss *b = bss_find(d, bssid);
     const uint8_t *f, *r;
-    uint16_t len, off, n;
+    uint16_t len, off, n, count;
 
+    memset(out, 0, sizeof(*out));
     if (!b || !b->valid) return false;
     f   = b->beacon_len ? b->beacon : b->probe;
     len = b->beacon_len ? b->beacon_len : b->probe_len;
@@ -2561,17 +2567,42 @@ static bool bss_offers_mfp(struct vwifi_dev *d, const uint8_t bssid[6])
         /* version, group suite, pairwise list, AKM list, capabilities */
         n = 6;
         for (unsigned list = 0; list < 2; list++) {
-            if (n + 2 > len) return false;
-            n = (uint16_t)(n + 2 + 4 * (r[n] | r[n + 1] << 8));
+            if (n + 2 > len) return list > 0;
+            count = get_le16(r + n);
+            n = (uint16_t)(n + 2);
+            if (count > (len - n) / 4) return false;
+            for (; count; count--, n = (uint16_t)(n + 4)) {
+                if (list == 1 && memcmp(r + n, rsn_oui, 3) == 0 &&
+                    r[n + 3] < 32) {
+                    out->akms |= 1u << r[n + 3];
+                }
+            }
         }
-        return n + 2 <= len && (r[n] & 0x80) != 0;
+        out->mfp_capable = n + 2 <= len && (r[n] & 0x80) != 0;
+        return true;
     }
     return false;
+}
+
+/* The AKM suite to ask for. WDI and the ABI name a family -- 802.1X, PSK
+ * -- and the network decides the member: a WPA3-Enterprise-only AP offers
+ * just the SHA-256 one. The original suite wins where both are offered. */
+static uint8_t conn_pick_akm(uint16_t akm, const struct bss_rsn *rsn)
+{
+    uint8_t base = rsn_akm_selector(akm);
+    uint8_t sha256 = base == 1 ? 5 : base == 2 ? 6 : 0;
+
+    if (sha256 && !(rsn->akms & (1u << base)) &&
+        (rsn->akms & (1u << sha256))) {
+        return sha256;
+    }
+    return base;
 }
 
 static int32_t op_connect(struct vwifi_dev *d, const void *in_buf, uint32_t in_len)
 {
     const struct vwifi_connect_req *req = in_buf;
+    struct bss_rsn rsn;
 
     if (in_len < sizeof(*req)) return -22;                  /* -EINVAL */
     if (d->op_mode == VWIFI_MODE_MONITOR) return -1;
@@ -2587,9 +2618,11 @@ static int32_t op_connect(struct vwifi_dev *d, const void *in_buf, uint32_t in_l
     d->conn.cipher_pairwise = req->cipher_pairwise;
     d->conn.cipher_group    = req->cipher_group;
     d->conn.akm_suite       = req->akm_suite;
+    (void)bss_get_rsn(d, req->bssid, &rsn);
     d->conn.mfp = req->auth_algo == VWIFI_AUTH_SAE ||
                   ((req->flags & VWIFI_CONNECT_F_MFP) != 0 &&
-                   bss_offers_mfp(d, req->bssid));
+                   rsn.mfp_capable);
+    d->conn.akm_sel = conn_pick_akm(req->akm_suite, &rsn);
     timer_clear(d, &d->timers.saq_us);
 
     /* Copy the driver's association IEs (RSN element etc). */
