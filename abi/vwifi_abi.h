@@ -154,6 +154,12 @@ typedef signed   __int64 int64_t;
 #define VWIFI_CAP_SOFTAP        (1u << 3)  /* SoftAP op mode */
 #define VWIFI_CAP_WPA2          (1u << 4)  /* CCMP-128 offload */
 #define VWIFI_CAP_WPA3          (1u << 5)  /* GCMP-256 + SAE offload */
+/* The device relays SAE authentication frames between the AP and the
+ * OS supplicant (VWIFI_OP_SAE_AUTH / VWIFI_EV_SAE_AUTH) and implements
+ * management-frame protection: CCMP on unicast robust frames,
+ * BIP-CMAC-128 on group ones, and SA Query. Separate from CAP_WPA3,
+ * which also promises GCMP-256. */
+#define VWIFI_CAP_SAE_MFP       (1u << 6)
 #define VWIFI_CAP_HT            (1u << 8)  /* 802.11n */
 #define VWIFI_CAP_VHT           (1u << 9)  /* 802.11ac */
 
@@ -330,6 +336,7 @@ enum vwifi_opcode {
     VWIFI_OP_SCAN_ABORT      = 0x0021,
     VWIFI_OP_CONNECT         = 0x0030,  /* <- struct vwifi_connect_req */
     VWIFI_OP_DISCONNECT      = 0x0031,  /* <- struct vwifi_disconnect_req */
+    VWIFI_OP_SAE_AUTH        = 0x0032,  /* <- struct vwifi_sae_auth */
     VWIFI_OP_SET_KEY         = 0x0040,  /* <- struct vwifi_key */
     VWIFI_OP_DEL_KEY         = 0x0041,  /* <- struct vwifi_key_id */
     VWIFI_OP_START_AP        = 0x0050,  /* <- struct vwifi_ap_config */
@@ -345,6 +352,7 @@ enum vwifi_event {
     VWIFI_EV_MGMT_RX         = 0x8005,  /* -> struct vwifi_mgmt_rx (mgmt frames in STA mode) */
     VWIFI_EV_KEY_INSTALLED   = 0x8006,  /* -> struct vwifi_key_id */
     VWIFI_EV_LINK_STATE      = 0x8007,  /* -> uint32 link_up */
+    VWIFI_EV_SAE_AUTH        = 0x8008,  /* -> struct vwifi_sae_ev */
 };
 
 /* ================================================================
@@ -480,8 +488,52 @@ struct vwifi_connect_req {
     uint16_t cipher_group;
     uint16_t akm_suite;             /* VWIFI_AKM_* */
     uint16_t assoc_ie_len;
-    uint16_t _reserved1;
+    uint16_t flags;                 /* VWIFI_CONNECT_F_*; was reserved, zero */
     /* followed by assoc_ie_len bytes of IEs to include in assoc request */
+} VWIFI_PACKED;
+
+/* Negotiate management-frame protection (802.11w): advertise MFPC in
+ * the RSN element. Implied by VWIFI_AUTH_SAE. */
+#define VWIFI_CONNECT_F_MFP      (1u << 0)
+
+/*
+ * SAE (WPA3-Personal). The SAE mathematics belong to the OS supplicant;
+ * the device carries the frames and owns the retransmissions.
+ *
+ *   OP_CONNECT with VWIFI_AUTH_SAE
+ *     -> EV_SAE_AUTH COMMIT_NEEDED
+ *   OP_SAE_AUTH transaction 1      sends our Commit
+ *     -> EV_SAE_AUTH COMMIT_RX     the AP's Commit (or token request)
+ *   OP_SAE_AUTH transaction 2      sends our Confirm
+ *     -> EV_SAE_AUTH CONFIRM_RX    the AP's Confirm
+ *   OP_SAE_AUTH transaction 0      the supplicant's verdict: status 0
+ *                                  goes on to association, anything
+ *                                  else fails the connect
+ */
+struct vwifi_sae_auth {
+    uint8_t  bssid[6];
+    uint16_t transaction;           /* 1 commit, 2 confirm, 0 verdict */
+    uint16_t status;                /* status field to send, or verdict */
+    uint16_t body_len;
+    /* followed by body_len bytes: the authentication frame from the
+     * field after the status code on */
+} VWIFI_PACKED;
+
+enum {
+    VWIFI_SAE_EV_COMMIT_NEEDED   = 0,
+    VWIFI_SAE_EV_COMMIT_RX       = 1,
+    VWIFI_SAE_EV_CONFIRM_RX      = 2,
+    VWIFI_SAE_EV_ERROR           = 3,   /* gave up; ASSOC_RESULT follows */
+    VWIFI_SAE_EV_CONFIRM_RESEND  = 4,   /* AP silent: need a new Confirm */
+};
+
+struct vwifi_sae_ev {
+    uint8_t  bssid[6];
+    uint16_t kind;                  /* VWIFI_SAE_EV_* */
+    uint16_t frame_len;
+    uint16_t _reserved;
+    /* followed by frame_len bytes: the AP's authentication frame, whole,
+     * 802.11 header included */
 } VWIFI_PACKED;
 
 enum {
@@ -497,6 +549,7 @@ enum {
     VWIFI_CIPHER_TKIP        = 3,
     VWIFI_CIPHER_CCMP128     = 4,
     VWIFI_CIPHER_GCMP256     = 5,
+    VWIFI_CIPHER_BIP_CMAC128 = 6,   /* IGTK only: group key index 4 or 5 */
 };
 
 enum {
@@ -513,7 +566,7 @@ struct vwifi_disconnect_req {
 
 struct vwifi_assoc_result {
     uint8_t  bssid[6];
-    uint8_t  _reserved0[2];
+    uint16_t flags;                 /* VWIFI_ASSOC_F_*; was reserved, zero */
     uint16_t status_code;           /* 0 = success, 802.11 status code otherwise */
     uint16_t aid;
     uint16_t ie_len;                /* assoc response FRAME, whole */
@@ -541,6 +594,9 @@ struct vwifi_assoc_result {
      * then req_ie_len bytes of our own assoc request frame */
 } VWIFI_PACKED;
 
+/* Management-frame protection was negotiated: we asked, the AP has it. */
+#define VWIFI_ASSOC_F_MFP        (1u << 0)
+
 struct vwifi_disconnect_ev {
     uint16_t reason_code;
     uint8_t  local;                 /* 1 = locally initiated */
@@ -558,7 +614,7 @@ struct vwifi_mgmt_rx {
 
 struct vwifi_key_id {
     uint8_t  mac[6];                /* peer MAC; all-zero = group key */
-    uint8_t  key_idx;               /* 0..3 */
+    uint8_t  key_idx;               /* 0..3; 4..5 for an IGTK */
     uint8_t  pairwise;              /* 1 = pairwise, 0 = group */
 } VWIFI_PACKED;
 

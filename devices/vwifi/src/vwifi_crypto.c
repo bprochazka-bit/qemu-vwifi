@@ -493,3 +493,123 @@ void vwifi_pn_increment(uint8_t pn[6])
         if (++pn[i] != 0) break;
     }
 }
+
+/* ============================================================
+ * AES-128-CMAC (RFC 4493)
+ * ============================================================ */
+
+static void cmac_double(uint8_t b[16])
+{
+    uint8_t carry = b[0] & 0x80;
+
+    for (unsigned i = 0; i < 15; i++) {
+        b[i] = (uint8_t)((b[i] << 1) | (b[i + 1] >> 7));
+    }
+    b[15] = (uint8_t)(b[15] << 1);
+    if (carry) b[15] ^= 0x87;
+}
+
+void vwifi_aes128_cmac(const struct vwifi_aes128 *aes,
+                       const uint8_t *msg, size_t len, uint8_t mac[16])
+{
+    uint8_t k[16] = { 0 }, x[16] = { 0 };
+    size_t left = len;
+
+    vwifi_aes128_encrypt(aes, k, k);
+    cmac_double(k);                             /* K1 */
+
+    while (left > 16) {
+        for (unsigned i = 0; i < 16; i++) x[i] ^= msg[i];
+        vwifi_aes128_encrypt(aes, x, x);
+        msg  += 16;
+        left -= 16;
+    }
+
+    if (left < 16) cmac_double(k);              /* K2 for a partial block */
+    for (size_t i = 0; i < left; i++) x[i] ^= msg[i];
+    if (left < 16) x[left] ^= 0x80;
+    for (unsigned i = 0; i < 16; i++) x[i] ^= k[i];
+    vwifi_aes128_encrypt(aes, x, mac);
+}
+
+/* ============================================================
+ * BIP-CMAC-128 (IEEE 802.11-2016 12.5.4)
+ *
+ * The MMIE is the last element of the frame:
+ *   76, 16, KeyID (2, LE), IPN (6, LE), MIC (8)
+ * and the MIC covers AAD (masked FC, A1, A2, A3) then the body with the
+ * MIC field zeroed.
+ * ============================================================ */
+
+#define MMIE_EID            76
+#define BIP_HDR_LEN         24
+#define BIP_BODY_MAX        2304
+
+static bool bip_mic(const struct vwifi_aes128 *aes, const uint8_t *frame,
+                    size_t frame_len, uint8_t mic[8])
+{
+    uint8_t buf[20 + BIP_BODY_MAX], mac[16];
+    size_t  body = frame_len - BIP_HDR_LEN;
+    uint16_t fc = rd_le16(frame);
+
+    if (body > BIP_BODY_MAX) return false;
+
+    fc &= (uint16_t)~(IEEE80211_FCTL_RETRY | IEEE80211_FCTL_PM |
+                      IEEE80211_FCTL_MOREDATA);
+    buf[0] = (uint8_t)(fc & 0xFF);
+    buf[1] = (uint8_t)(fc >> 8);
+    memcpy(buf + 2, frame + 4, 18);
+    memcpy(buf + 20, frame + BIP_HDR_LEN, body);
+    memset(buf + 20 + body - 8, 0, 8);
+
+    vwifi_aes128_cmac(aes, buf, 20 + body, mac);
+    memcpy(mic, mac, 8);
+    return true;
+}
+
+bool vwifi_bip_parse(const uint8_t *frame, size_t frame_len,
+                     uint8_t ipn[6], uint8_t *key_id)
+{
+    const uint8_t *m;
+
+    if (frame_len < BIP_HDR_LEN + VWIFI_MMIE_LEN) return false;
+    m = frame + frame_len - VWIFI_MMIE_LEN;
+    if (m[0] != MMIE_EID || m[1] != VWIFI_MMIE_LEN - 2) return false;
+
+    if (key_id) *key_id = m[2];
+    if (ipn) {
+        for (unsigned i = 0; i < 6; i++) ipn[i] = m[9 - i];
+    }
+    return true;
+}
+
+int vwifi_bip_protect(const struct vwifi_aes128 *aes, uint8_t *frame,
+                      size_t frame_len, const uint8_t ipn[6],
+                      uint8_t key_id, size_t frame_cap)
+{
+    uint8_t *m = frame + frame_len;
+
+    if (frame_len < BIP_HDR_LEN || frame_len + VWIFI_MMIE_LEN > frame_cap) {
+        return -1;
+    }
+    memset(m, 0, VWIFI_MMIE_LEN);
+    m[0] = MMIE_EID;
+    m[1] = VWIFI_MMIE_LEN - 2;
+    m[2] = key_id;
+    for (unsigned i = 0; i < 6; i++) m[4 + i] = ipn[5 - i];
+    if (!bip_mic(aes, frame, frame_len + VWIFI_MMIE_LEN, m + 10)) return -1;
+    return (int)(frame_len + VWIFI_MMIE_LEN);
+}
+
+int vwifi_bip_verify(const struct vwifi_aes128 *aes, const uint8_t *frame,
+                     size_t frame_len)
+{
+    uint8_t mic[8], diff = 0;
+
+    if (!vwifi_bip_parse(frame, frame_len, NULL, NULL)) return -1;
+    if (!bip_mic(aes, frame, frame_len, mic)) return -1;
+    for (unsigned i = 0; i < 8; i++) {
+        diff |= (uint8_t)(mic[i] ^ frame[frame_len - 8 + i]);
+    }
+    return diff ? -2 : (int)(frame_len - VWIFI_MMIE_LEN);
+}

@@ -63,6 +63,24 @@ int vwifi_ccmp_decrypt(const struct vwifi_aes128 *aes,
                        uint8_t *frame, size_t frame_len,
                        uint8_t pn_out[6], uint8_t *key_id_out);
 
+/* AES-128-CMAC (RFC 4493), full 16-byte tag. */
+void vwifi_aes128_cmac(const struct vwifi_aes128 *aes,
+                       const uint8_t *msg, size_t len, uint8_t mac[16]);
+
+/* BIP-CMAC-128 (802.11w): append the MMIE to / verify the MMIE of a
+ * group-addressed robust management frame. `ipn` is big-endian, like a
+ * PN. vwifi_bip_protect returns the new length or -1;
+ * vwifi_bip_verify returns the length without the MMIE, -1 if there is
+ * none, -2 if the MIC is wrong. */
+#define VWIFI_MMIE_LEN      18
+int  vwifi_bip_protect(const struct vwifi_aes128 *aes, uint8_t *frame,
+                       size_t frame_len, const uint8_t ipn[6],
+                       uint8_t key_id, size_t frame_cap);
+bool vwifi_bip_parse(const uint8_t *frame, size_t frame_len,
+                     uint8_t ipn[6], uint8_t *key_id);
+int  vwifi_bip_verify(const struct vwifi_aes128 *aes, const uint8_t *frame,
+                      size_t frame_len);
+
 int  vwifi_pn_cmp(const uint8_t a[6], const uint8_t b[6]);
 void vwifi_pn_increment(uint8_t pn[6]);
 
