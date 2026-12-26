@@ -1,8 +1,21 @@
 <# Windows client trials against the wpa-lab AP. See README.md.
-   trials.ps1 -Setup | -Cleanup | -Set personal|enterprise [-N 5] #>
+   trials.ps1 -Setup | -Cleanup | -Set personal|enterprise [-N 5]
+   Uses the vwifi adapter; other Wi-Fi cards in the machine are left alone. #>
 param([switch]$Setup, [switch]$Cleanup, [ValidateSet('personal','enterprise')][string]$Set, [int]$N = 5)
 $ProgressPreference = 'SilentlyContinue'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
+
+$card = Get-NetAdapter | Where-Object InterfaceDescription -match 'vwifi' | Select-Object -First 1
+if (-not $card) { 'no vwifi adapter found'; exit 1 }
+$on = "interface=$($card.Name)"
+# This adapter's part of `netsh wlan show interfaces`.
+function Status {
+    $mine = $false
+    netsh wlan show interfaces | ForEach-Object {
+        if ($_ -match '^\s+Name\s+: (.*?)\s*$') { $mine = $matches[1] -eq $card.Name }
+        if ($mine) { $_ }
+    }
+}
 
 if ($Setup) {
     Import-Certificate "$here\ca.cer" -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
@@ -13,7 +26,7 @@ if ($Setup) {
 if ($Cleanup) {
     certutil -delstore Root 'Vwifi Lab Test CA' | Out-Null
     certutil -delstore My 'labuser@lab.test' | Out-Null
-    Get-ChildItem "$here\wpalab-*.xml" | ForEach-Object { netsh wlan delete profile name="$($_.BaseName)" | Out-Null }
+    Get-ChildItem "$here\wpalab-*.xml" | ForEach-Object { netsh wlan delete profile name="$($_.BaseName)" $on | Out-Null }
     'lab certificates and profiles removed'; exit
 }
 if (-not $Set) { 'give -Setup, -Cleanup or -Set'; exit 1 }
@@ -29,7 +42,7 @@ function Field($lines, $name) {
     $l = $lines | Select-String "^\s+$name\s" | Select-Object -First 1
     if ($l) { ("$l" -split ':', 2)[1].Trim() } else { '' }
 }
-$guid = [Guid](Field (netsh wlan show interfaces) 'GUID')
+$guid = [Guid]$card.InterfaceGuid
 $v = 0; $h = [IntPtr]::Zero; [void][WpaLab]::WlanOpenHandle(2, [IntPtr]::Zero, [ref]$v, [ref]$h)
 
 function Set-Login($prof, $password) {
@@ -46,13 +59,13 @@ $fails = 0
 function Trial($prof, $ssid, [bool]$expect = $true) {
     $count = if ($expect) { $N } else { 1 }
     $ok = 0; $shown = ''
-    netsh wlan add profile filename="$here\$prof.xml" user=all | Out-Null
+    netsh wlan add profile filename="$here\$prof.xml" user=all $on | Out-Null
     if ($prof -like '*BadPassword') { Set-Login $prof 'wrong' }
     elseif ($prof -match 'PEAP|BadCA') { Set-Login $prof 'Lab-Password-1' }
     for ($k = 0; $k -lt $count; $k++) {
-        netsh wlan disconnect | Out-Null; Start-Sleep 3
-        netsh wlan connect name=$prof ssid=$ssid | Out-Null
-        for ($t = 0; $t -lt 25; $t++) { Start-Sleep 1; $i = netsh wlan show interfaces; if ((Field $i 'State') -eq 'connected') { break } }
+        netsh wlan disconnect $on | Out-Null; Start-Sleep 3
+        netsh wlan connect name=$prof ssid=$ssid $on | Out-Null
+        for ($t = 0; $t -lt 25; $t++) { Start-Sleep 1; $i = Status; if ((Field $i 'State') -eq 'connected') { break } }
         if ((Field $i 'State') -ne 'connected') { continue }
         $shown = "$(Field $i 'Authentication') $(Field $i 'Cipher')"
         # DHCP can take a few seconds on a network just joined, and until
@@ -73,5 +86,5 @@ if ($Set -eq 'personal') {
     Trial wpalab-ENT-192-TLS Lab-ENT-192
     Trial wpalab-ENT-BadPassword Lab-ENT-WPA2 $false; Trial wpalab-ENT-BadCA Lab-ENT-WPA2 $false
 }
-netsh wlan disconnect | Out-Null
+netsh wlan disconnect $on | Out-Null
 if ($fails) { "$fails failed"; exit 1 } else { 'all passed' }
