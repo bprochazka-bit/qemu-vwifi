@@ -43,9 +43,9 @@
  * _Out_ NDIS_STATUS *and* a matching callback,
  * TalTxRxPeerDeleteConfirmHandler, which is how the component says it
  * has finished tearing down its own per-peer state. The slot is not
- * reusable until that confirmation arrives, so a peer being deleted
- * stays in the table with DeletePending set rather than being freed on
- * the spot.
+ * reusable until the delete has finished. NDIS_STATUS_SUCCESS says it
+ * already has, and no confirmation follows; otherwise the peer stays in
+ * the table with DeletePending set until the confirmation arrives.
  *
  * Nothing here talks to the device. The vwifi device tracks its own
  * association and has no concept of a WDI peer id; this table exists
@@ -214,6 +214,10 @@ VwifiPeerDelete(_Inout_ PVWIFI_ADAPTER Adapter, _In_ WDI_PEER_ID PeerId)
     Adapter->DataPathApi->PeerDeleteIndication(Adapter->DataPathHandle,
                                                p->WdiPortId, PeerId,
                                                &status);
+    if (status == NDIS_STATUS_PENDING) {
+        /* VwifiPeerOnDeleteConfirm releases the slot. */
+        return;
+    }
     if (status != NDIS_STATUS_SUCCESS) {
         /* The component refused or failed the delete. The slot cannot
          * be reused -- the component still believes the peer exists --
@@ -223,8 +227,13 @@ VwifiPeerDelete(_Inout_ PVWIFI_ADAPTER Adapter, _In_ WDI_PEER_ID PeerId)
         return;
     }
 
-    /* Success here means "accepted", not "finished". The slot is
-     * released by VwifiPeerOnDeleteConfirm. */
+    /* Success means finished: the documented contract is that
+     * TalTxRxPeerDeleteConfirm follows only a delete that did NOT return
+     * success. Waiting for it here leaked one slot per disconnect, and
+     * from the ninth connect on no peer could be created, so no secure
+     * association could complete until the adapter was reset. */
+    VWIFI_INFO("peer delete: id %u completed -- slot released", PeerId);
+    RtlZeroMemory(p, sizeof(*p));
 }
 
 VOID
@@ -257,6 +266,19 @@ VwifiPeerForgetAll(_Inout_ PVWIFI_ADAPTER Adapter)
 /* ============================================================
  * Callbacks from the TAL
  * ============================================================ */
+
+BOOLEAN
+VwifiPeerAnyConfigured(_In_ PVWIFI_ADAPTER Adapter)
+{
+    ULONG i;
+
+    for (i = 0; i < VWIFI_MAX_PEERS; i++) {
+        if (Adapter->Peers[i].InUse && Adapter->Peers[i].Configured) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
 
 VOID
 VwifiPeerOnConfig(_Inout_ PVWIFI_ADAPTER Adapter,
@@ -323,8 +345,15 @@ VwifiPeerOnConfig(_Inout_ PVWIFI_ADAPTER Adapter,
      * On a secure BSS this is what unblocks OID_WDI_SET_ADD_CIPHER_KEYS
      * promptly -- a held scan is an outstanding OID and NDIS serialises
      * the key OID behind it -- so the four-way's key install is not made
-     * to wait the full grace. A no-op when no scan is held. */
-    VwifiScanReleaseDeferred(Adapter, TRUE);
+     * to wait the full grace. A no-op when no scan is held.
+     *
+     * Usually this runs from inside our own ASSOCIATION_RESULT, with
+     * the connect task still open, and answering a scan during a connect
+     * task makes wdiwifi start a second one. CONNECT_COMPLETE follows
+     * immediately and does the releasing then. */
+    if (!(VwifiConnectTaskState(Adapter) & VWIFI_TASK_CONNECT_PENDING)) {
+        VwifiScanReleaseDeferred(Adapter, TRUE);
+    }
 }
 
 VOID

@@ -84,6 +84,7 @@ typedef struct _VWIFI_CONNECT_TASK
     WDI_PORT_ID   WdiPortId;
     ULONG   PortId;
     UINT32  TransactionId;     /* echoed by CONNECT_COMPLETE */
+    NDIS_HANDLE   SaeStart;    /* timer: see VWIFI_SAE_START_MS */
     UCHAR   TargetBssid[6];
     UCHAR   TargetSsid[33];
     USHORT  TargetSsidLen;
@@ -310,10 +311,9 @@ VwifiIndicateConnectComplete(_Inout_ PVWIFI_ADAPTER Adapter,
      * the scan job cannot start a second connect task on top of this
      * one. No-op if nothing was held.
      *
-     * Not in this same millisecond, though: see
-     * VWIFI_SCAN_POST_CONNECT_GRACE_MS. Finishing the scan job on top
-     * of CONNECT_COMPLETE costs the peer-config step that follows it. */
-    VwifiScanReleaseDeferred(Adapter, FALSE);
+     * At once if the peer is configured, which it is by now on any
+     * successful connect. The grace is for the case where it is not. */
+    VwifiScanReleaseDeferred(Adapter, VwifiPeerAnyConfigured(Adapter));
 }
 
 /* The disconnect task's completion -- and it has to be this message.
@@ -352,14 +352,16 @@ VwifiIndicateDisconnectComplete(_Inout_ PVWIFI_ADAPTER Adapter,
 }
 
 static VOID
-VwifiIndicateDisassociation(_Inout_ PVWIFI_ADAPTER Adapter, _In_ BOOLEAN Local)
+VwifiIndicateDisassociation(_Inout_ PVWIFI_ADAPTER Adapter,
+                            _In_reads_bytes_(6) const UCHAR *Bssid,
+                            _In_ BOOLEAN Local)
 {
     PVWIFI_CONNECT_TASK task = Adapter->ConnectTask;
     PVOID tlv = NULL;
     ULONG tlvLen = 0;
 
     if (VwifiTlvGenerateDisassociation(Adapter->WdiPeerVersion,
-                                       Adapter->Bssid, Local,
+                                       Bssid, Local,
                                        &tlv, &tlvLen)
             != NDIS_STATUS_SUCCESS) {
         VWIFI_ERR("DISASSOCIATION TLV generate failed");
@@ -522,10 +524,7 @@ VwifiConnectOnAssocResult(_Inout_ PVWIFI_ADAPTER Adapter,
         ((struct vwifi_assoc_result *)res)->req_ie_len = 0;
     }
     ies = (const UCHAR *)Payload + sizeof(*res);
-
-    VwifiIndicateAssociationResult(Adapter, res, &task->AssocParams, ies,
-                                   (res->req_ie_len > 0)
-                                       ? (ies + res->ie_len) : NULL);
+    task->AssocParams.Mfp = (res->flags & VWIFI_ASSOC_F_MFP) ? TRUE : FALSE;
 
     if (res->status_code == 0) {
         WDI_PEER_ID peerId = WDI_PEER_ANY;
@@ -546,28 +545,155 @@ VwifiConnectOnAssocResult(_Inout_ PVWIFI_ADAPTER Adapter,
                        task->AssocParams.AkmSuite);
         }
 
-        /* The AP is now a peer, and this is the moment to say so.
+        /* The peer first, the association result second. Always.
          *
-         * Before CONNECT_COMPLETE, deliberately. The WDI data path is
-         * addressed by (port, peer, TID) and the component keeps its TX
-         * queues paused on WDI_TX_PAUSE_REASON_PEER_CREATE until a peer
-         * exists -- so a connect completed with no peer is a link the
-         * OS believes is up and cannot send a byte over. Creating the
-         * peer first means the component has somewhere to send to
-         * before it is told it may. */
+         * wdiwifi configures the peer while it processes the association
+         * result, and only then (CConnectJob::
+         * OnAssociationNotificationArrived, 19041.5794):
+         *
+         *   id = CPeerTable::GetPeerId(bssid, port);
+         *   if (id != 0xFFFF) TalTxRxPeerConfigHandler(port, id, &cfg);
+         *
+         * There is no second chance. A result that arrives before its
+         * peer leaves the peer unconfigured for the life of the
+         * association: link up, TX paused, RX refused, and on a secure
+         * BSS an AP that gives up on the four-way handshake after 4 s. */
         (VOID)VwifiPeerCreate(Adapter, task->WdiPortId, res->bssid,
                               &peerId);
+        VwifiIndicateAssociationResult(Adapter, res, &task->AssocParams, ies,
+                                       (res->req_ie_len > 0)
+                                           ? (ies + res->ie_len) : NULL);
 
         /* ORDERING: complete the task now, before any EAPOL. See the
          * comment block at the top of this file. */
         VwifiIndicateConnectComplete(Adapter, NDIS_STATUS_SUCCESS);
         VwifiIndicateLinkState(Adapter, TRUE);
     } else {
+        VwifiIndicateAssociationResult(Adapter, res, &task->AssocParams, ies,
+                                       (res->req_ie_len > 0)
+                                           ? (ies + res->ie_len) : NULL);
         task->Associated = FALSE;
         Adapter->Associated = FALSE;
         Adapter->HandshakePending = FALSE;
         VwifiIndicateConnectComplete(Adapter, NDIS_STATUS_FAILURE);
     }
+}
+
+/* ============================================================
+ * SAE (WPA3-Personal)
+ *
+ * The OS computes; the device talks to the AP and retransmits; this
+ * only translates. See struct vwifi_sae_auth in the ABI header for the
+ * whole exchange.
+ * ============================================================ */
+
+/* The device asks for a commit the moment it accepts the connect, which
+ * is while OID_WDI_TASK_CONNECT is still inside our handler. WDI has not
+ * started the task at that point and drops the indication without a
+ * word -- measured: no OID_WDI_SET_SAE_AUTH_PARAMS, and the connect dies
+ * on the device's timeout. So the request waits until the OID is well
+ * and truly back. */
+#define VWIFI_SAE_START_MS  20
+
+static VOID
+VwifiIndicateSaeParamsNeeded(_Inout_ PVWIFI_ADAPTER Adapter,
+                             _In_ const struct vwifi_sae_ev *Ev)
+{
+    PVWIFI_CONNECT_TASK task = Adapter->ConnectTask;
+    PVOID tlv = NULL;
+    ULONG tlvLen = 0;
+    NDIS_STATUS st;
+
+    st = VwifiTlvGenerateSaeParamsNeeded(Adapter->WdiPeerVersion, Ev,
+                                         (const UCHAR *)(Ev + 1),
+                                         &tlv, &tlvLen);
+    if (st != NDIS_STATUS_SUCCESS) {
+        VWIFI_ERR("SAE_AUTH_PARAMS_NEEDED TLV generate failed 0x%x", st);
+        return;
+    }
+    VwifiSendWdiIndication(Adapter, task->WdiPortId, task->PortId,
+                           NDIS_STATUS_WDI_INDICATION_SAE_AUTH_PARAMS_NEEDED,
+                           NDIS_STATUS_SUCCESS,
+                           WDI_TRANSACTION_ID_UNSOLICIT, tlv, tlvLen);
+    VwifiTlvFreeGenerated(tlv);
+}
+
+static VOID
+VwifiSaeStartTimer(_In_ PVOID SystemSpecific1,
+                   _In_ PVOID FunctionContext,
+                   _In_ PVOID SystemSpecific2,
+                   _In_ PVOID SystemSpecific3)
+{
+    PVWIFI_ADAPTER adapter = (PVWIFI_ADAPTER)FunctionContext;
+    PVWIFI_CONNECT_TASK task = adapter ? adapter->ConnectTask : NULL;
+    struct vwifi_sae_ev ev = { 0 };
+
+    UNREFERENCED_PARAMETER(SystemSpecific1);
+    UNREFERENCED_PARAMETER(SystemSpecific2);
+    UNREFERENCED_PARAMETER(SystemSpecific3);
+
+    if (!task || !task->ConnectPending) return;
+    RtlCopyMemory(ev.bssid, task->TargetBssid, 6);
+    ev.kind = VWIFI_SAE_EV_COMMIT_NEEDED;
+    VwifiIndicateSaeParamsNeeded(adapter, &ev);
+}
+
+VOID
+VwifiConnectOnSaeEvent(_Inout_ PVWIFI_ADAPTER Adapter,
+                       _In_reads_bytes_(PayloadLen) const VOID *Payload,
+                       _In_ ULONG PayloadLen)
+{
+    static const PCSTR kNames[] = {
+        "commit parameters needed", "commit from the AP",
+        "confirm from the AP", "exchange failed", "new confirm needed",
+    };
+    const struct vwifi_sae_ev *ev = Payload;
+    PVWIFI_CONNECT_TASK task = Adapter->ConnectTask;
+
+    if (!task || !task->ConnectPending) return;
+    if (PayloadLen < sizeof(*ev) ||
+        PayloadLen < sizeof(*ev) + ev->frame_len ||
+        ev->kind >= RTL_NUMBER_OF(kNames)) {
+        VWIFI_WARN("malformed SAE event, %u bytes", PayloadLen);
+        return;
+    }
+
+    VWIFI_INFO("sae: %s (%u-byte frame)", kNames[ev->kind], ev->frame_len);
+
+    if (ev->kind == VWIFI_SAE_EV_COMMIT_NEEDED && task->SaeStart) {
+        LARGE_INTEGER due;
+
+        due.QuadPart = -((LONGLONG)VWIFI_SAE_START_MS * 10000LL);
+        NdisSetTimerObject(task->SaeStart, due, 0, NULL);
+        return;
+    }
+    VwifiIndicateSaeParamsNeeded(Adapter, ev);
+}
+
+NDIS_STATUS
+VwifiHandleSetSaeAuthParams(_Inout_ PVWIFI_ADAPTER Adapter,
+                            _In_ PNDIS_OID_REQUEST Req)
+{
+    UCHAR buf[sizeof(struct vwifi_sae_auth) + VWIFI_SAE_BODY_MAX];
+    struct vwifi_sae_auth *a = (struct vwifi_sae_auth *)buf;
+    PVOID tlv;
+    ULONG tlvLen, len = 0, saeStatus = 0;
+    NDIS_STATUS st;
+
+    st = VwifiGetTlvPayload(Req, &tlv, &tlvLen);
+    if (st != NDIS_STATUS_SUCCESS) return st;
+
+    st = VwifiTlvParseSaeAuthParams(Adapter->WdiPeerVersion, tlv, tlvLen,
+                                    a, sizeof(buf), &len, &saeStatus);
+    if (st != NDIS_STATUS_SUCCESS) {
+        VWIFI_ERR("SAE parameters: parse failed 0x%x", st);
+        return st;
+    }
+
+    VWIFI_INFO("sae: from the OS: transaction %u status %u, %u body bytes "
+               "(WDI SAE status %u)",
+               a->transaction, a->status, a->body_len, saeStatus);
+    return VwifiCtrlPost(Adapter, VWIFI_OP_SAE_AUTH, a, len);
 }
 
 VOID
@@ -582,9 +708,16 @@ VwifiConnectOnDisconnected(_Inout_ PVWIFI_ADAPTER Adapter,
      * that was already idle, and there is nothing to announce the end
      * of in that case. See the indications at the bottom. */
     BOOLEAN wasAssociated = Adapter->Associated;
+    UCHAR bssid[6];
 
     if (PayloadLen >= sizeof(*ev)) local = ev->local ? TRUE : FALSE;
 
+    /* Which AP we lost, for the indication at the bottom. It used to be
+     * read from the adapter after the line that clears it, and so named
+     * 00:00:00:00:00:00: wdiwifi found no such peer, kept the real one,
+     * and "reconnected" with "Skipping connect job since we are already
+     * connected" -- a dead link shown as up until the user acted. */
+    RtlCopyMemory(bssid, Adapter->Bssid, 6);
     Adapter->Associated = FALSE;
     RtlZeroMemory(Adapter->Bssid, 6);
 
@@ -639,7 +772,7 @@ VwifiConnectOnDisconnected(_Inout_ PVWIFI_ADAPTER Adapter,
         return;
     }
 
-    VwifiIndicateDisassociation(Adapter, local);
+    VwifiIndicateDisassociation(Adapter, bssid, local);
     VwifiIndicateLinkState(Adapter, FALSE);
 }
 
@@ -657,6 +790,8 @@ VwifiHandleTaskConnect(_Inout_ PVWIFI_ADAPTER Adapter,
     ULONG reqLen = 0;
     NDIS_STATUS status;
     ULONG outLen = 0;
+    PVOID tlvBuf;
+    ULONG tlvLen;
 
     if (!task) return NDIS_STATUS_RESOURCES;
     if (task->ConnectPending) {
@@ -664,11 +799,16 @@ VwifiHandleTaskConnect(_Inout_ PVWIFI_ADAPTER Adapter,
         return NDIS_STATUS_REQUEST_ABORTED;
     }
 
-    status = VwifiParseConnectParameters(
-        Adapter,
-        Req->DATA.METHOD_INFORMATION.InformationBuffer,
-        Req->DATA.METHOD_INFORMATION.InputBufferLength,
-        creq, sizeof(reqbuf), &reqLen);
+    /* The payload, not the whole buffer. The parser used to be given the
+     * WDI_MESSAGE_HEADER too and mostly got away with it: read as TLVs
+     * the header is four empty ones of unknown type. But one of the
+     * types is the transaction id, and 51 (0x33) and 52 (0x34) are the
+     * connect-parameters and BSS-list containers -- so those two
+     * transactions, and only those, failed to parse. */
+    status = VwifiGetTlvPayload(Req, &tlvBuf, &tlvLen);
+    if (status != NDIS_STATUS_SUCCESS) return status;
+    status = VwifiParseConnectParameters(Adapter, tlvBuf, tlvLen,
+                                         creq, sizeof(reqbuf), &reqLen);
     if (status != NDIS_STATUS_SUCCESS) return status;
 
     task->Associated = FALSE;
@@ -680,6 +820,8 @@ VwifiHandleTaskConnect(_Inout_ PVWIFI_ADAPTER Adapter,
     RtlCopyMemory(task->TargetBssid, creq->bssid, 6);
     task->TargetSsidLen = creq->ssid_len;
     RtlCopyMemory(task->TargetSsid, creq->ssid, sizeof(task->TargetSsid));
+
+    task->AssocParams.Mfp = FALSE;      /* the device says; see OnAssocResult */
 
     /* And what the association is being made on, for the result. */
     task->AssocParams.FreqMhz        = creq->channel_freq;
@@ -782,6 +924,9 @@ VwifiConnectTaskState(_In_ PVWIFI_ADAPTER Adapter)
 
     if (!task) return 0;
     if (task->ConnectPending)    state |= VWIFI_TASK_CONNECT_PENDING;
+    if (task->ConnectPending && task->AssocParams.AuthAlgo == VWIFI_AUTH_SAE) {
+        state |= VWIFI_TASK_SAE_PENDING;
+    }
     if (task->DisconnectPending) state |= VWIFI_TASK_DISCONNECT_PENDING;
     return state;
 }
@@ -818,6 +963,14 @@ VwifiConnectTaskCreate(_Inout_ PVWIFI_ADAPTER Adapter)
         task->Watchdog = NULL;
     }
 
+    timerChars.TimerFunction = VwifiSaeStartTimer;
+    status = NdisAllocateTimerObject(Adapter->MiniportAdapterHandle,
+                                     &timerChars, &task->SaeStart);
+    if (status != NDIS_STATUS_SUCCESS) {
+        VWIFI_WARN("SAE start timer unavailable (0x%x)", status);
+        task->SaeStart = NULL;
+    }
+
     Adapter->ConnectTask = task;
     return NDIS_STATUS_SUCCESS;
 }
@@ -836,6 +989,11 @@ VwifiConnectTaskDestroy(_Inout_ PVWIFI_ADAPTER Adapter)
         (VOID)NdisCancelTimerObject(task->Watchdog);
         NdisFreeTimerObject(task->Watchdog);
         task->Watchdog = NULL;
+    }
+    if (task->SaeStart) {
+        (VOID)NdisCancelTimerObject(task->SaeStart);
+        NdisFreeTimerObject(task->SaeStart);
+        task->SaeStart = NULL;
     }
 
     NdisFreeMemoryWithTagPriority(Adapter->MiniportAdapterHandle,

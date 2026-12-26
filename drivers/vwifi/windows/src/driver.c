@@ -879,6 +879,11 @@ DriverEntry(
     m.PauseHandler                 = VwifiMiniportPause;
     m.RestartHandler               = VwifiMiniportRestart;
     m.OidRequestHandler            = VwifiOidRequest;
+    /* OID_WDI_SET_SAE_AUTH_PARAMS arrives this way and no other: it has
+     * to get past the connect it belongs to, and ordinary OIDs are
+     * serialised. */
+    m.DirectOidRequestHandler       = VwifiDirectOidRequest;
+    m.CancelDirectOidRequestHandler = VwifiCancelDirectOidRequest;
     m.SendNetBufferListsHandler    = VwifiMiniportSendNetBufferLists;
     m.ReturnNetBufferListsHandler  = VwifiMiniportReturnNetBufferLists;
     m.CancelSendHandler            = VwifiMiniportCancelSend;

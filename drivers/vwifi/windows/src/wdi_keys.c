@@ -62,6 +62,7 @@ VwifiCipherKeyLength(_In_ USHORT Cipher)
     switch (Cipher) {
     case VWIFI_CIPHER_CCMP128: return 16;
     case VWIFI_CIPHER_GCMP256: return 32;
+    case VWIFI_CIPHER_BIP_CMAC128: return 16;   /* IGTK */
     default:                   return 0;
     }
 }
@@ -114,7 +115,9 @@ VwifiInstallOneKey(_Inout_ PVWIFI_ADAPTER Adapter,
     }
 
     VWIFI_INFO("installed %s key idx=%u cipher %u len %u",
-               Pairwise ? "pairwise (PTK)" : "group (GTK)",
+               Pairwise ? "pairwise (PTK)"
+                        : (Cipher == VWIFI_CIPHER_BIP_CMAC128)
+                              ? "group management (IGTK)" : "group (GTK)",
                KeyIndex, Cipher, KeyLen);
     return NDIS_STATUS_SUCCESS;
 }

@@ -218,7 +218,14 @@ typedef struct _VWIFI_SCAN_TASK
 #define VWIFI_SCAN_HANDSHAKE_HOLD_MS 200
 
 /* How long after CONNECT_COMPLETE a scan held behind the connect waits
- * before it is answered.
+ * before it is answered -- if the peer is still unconfigured then.
+ *
+ * The observations below are real; the cause they suggest is not. The
+ * peer went unconfigured because the connect job had already been
+ * abandoned, over the status this driver returned for the connect task
+ * (see VwifiWdiTaskAccepted), and scan timing only shifted the odds.
+ * The peer is now configured before CONNECT_COMPLETE and this grace
+ * should never run.
  *
  * Zero was the old value -- the release was inline, in the same
  * millisecond -- and it is what breaks the connect when an association
@@ -1018,6 +1025,13 @@ VwifiHandleTaskScan(_Inout_ PVWIFI_ADAPTER Adapter,
             return VwifiWdiTaskAnsweredInline(Req);
         }
 
+        /* Not during SAE: see the refusal path below. Only its completion
+         * indication is still owed. */
+        if ((VwifiConnectTaskState(Adapter) & VWIFI_TASK_SAE_PENDING) &&
+            VwifiScanClaimRequest(task, slot) != NULL) {
+            return VwifiWdiTaskAccepted(Req);
+        }
+
         /* Outstanding until the running sweep finishes, like the request
          * that started it. */
         return VwifiWdiTaskPending(Req);
@@ -1105,6 +1119,9 @@ VwifiHandleTaskScan(_Inout_ PVWIFI_ADAPTER Adapter,
         BOOLEAN connectTask = ((VwifiConnectTaskState(Adapter) &
                                 VWIFI_TASK_CONNECT_PENDING) != 0)
                                   ? TRUE : FALSE;
+        BOOLEAN sae         = ((VwifiConnectTaskState(Adapter) &
+                                VWIFI_TASK_SAE_PENDING) != 0)
+                                  ? TRUE : FALSE;
         BOOLEAN handshake   = Adapter->HandshakePending;
         BOOLEAN connecting  = (connectTask || handshake) ? TRUE : FALSE;
 
@@ -1175,6 +1192,25 @@ VwifiHandleTaskScan(_Inout_ PVWIFI_ADAPTER Adapter,
          * VwifiIndicateConnectComplete drains it; the watchdog is the
          * backstop if the connect never completes at all.
          */
+        /* WPA3: this scan must not be left outstanding.
+         *
+         * The connect cannot finish without the OS -- it has the SAE
+         * commit and confirm to compute -- and wdiwifi does not send
+         * OID_WDI_SET_SAE_AUTH_PARAMS while its scan command is waiting
+         * for a reply, direct OID or not. Holding it is a deadlock,
+         * measured: the confirm sat behind the held scan for the whole
+         * connect timeout and arrived in the millisecond it was let go.
+         *
+         * So accept the task now and send only its completion later,
+         * after the connect, from the same drain as a held one. */
+        if (sae) {
+            InterlockedExchange(&task->DeferredForConnect, 1);
+            VWIFI_INFO("scan txn %u during SAE: accepted now, completed "
+                       "after the connect",
+                       task->Requesters[0].TransactionId);
+            return VwifiWdiTaskAccepted(Req);
+        }
+
         InterlockedExchange(&task->DeferredForConnect, 1);
 
         /* How long the hold may last, and why the two reasons differ.

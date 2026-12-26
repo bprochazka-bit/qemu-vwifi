@@ -403,6 +403,7 @@ static USHORT WdiCipherToVwifi(ULONG algo)
     case WDI_CIPHER_ALGO_TKIP:      return VWIFI_CIPHER_TKIP;
     case WDI_CIPHER_ALGO_WEP40:     return VWIFI_CIPHER_WEP40;
     case WDI_CIPHER_ALGO_WEP104:    return VWIFI_CIPHER_WEP104;
+    case WDI_CIPHER_ALGO_BIP:       return VWIFI_CIPHER_BIP_CMAC128;
     case WDI_CIPHER_ALGO_NONE:      return VWIFI_CIPHER_NONE;
     default:                        return VWIFI_CIPHER_NONE;
     }
@@ -542,6 +543,11 @@ VwifiTlvParseConnectRequest(
                       cp->AssociationRequestVendorIE.pElements, ieLen);
     }
     ReqBuf->assoc_ie_len = static_cast<USHORT>(ieLen);
+
+    /* "802.11w capabilities must be advertised only if this is TRUE" */
+    if (cp->ConnectionSettings.MFPEnabled) {
+        ReqBuf->flags |= VWIFI_CONNECT_F_MFP;
+    }
     *ReqLen = sizeof(*ReqBuf) + ieLen;
 
     CleanupParsedWdiTaskConnect(&parsed);
@@ -689,11 +695,8 @@ VwifiTlvGenerateAssociationResult(
         VwifiCipherToWdi(Params->CipherPairwise);
     entry.AssociationResultParameters.MulticastDataCipherAlgorithm =
         VwifiCipherToWdi(Params->CipherGroup);
-    /* No management-frame protection, consistently with MFPCapable 0
-     * and with MulticastManagementAlgorithms being left out of the
-     * advertised capabilities. */
     entry.AssociationResultParameters.MulticastMgmtCipherAlgorithm =
-        WDI_CIPHER_ALGO_NONE;
+        Params->Mfp ? WDI_CIPHER_ALGO_BIP : WDI_CIPHER_ALGO_NONE;
     entry.AssociationResultParameters.BandID = band;
     entry.AssociationResultParameters.DSInfo = WDI_DS_UNKNOWN;
 
@@ -803,6 +806,192 @@ VwifiTlvGenerateAssociationResult(
     return NDIS_STATUS_SUCCESS;
 }
 
+/* ============================================================
+ * SAE
+ * ============================================================ */
+
+/* Bounded append to an authentication-frame body. */
+struct SaeBody
+{
+    UCHAR *p;
+    ULONG  len;
+    ULONG  cap;
+    bool   ok;
+
+    void Put(const VOID *data, ULONG n)
+    {
+        if (!ok || (n != 0 && data == nullptr) || n > cap - len) {
+            ok = false;
+            return;
+        }
+        RtlCopyMemory(p + len, data, n);
+        len += n;
+    }
+    void Put16(USHORT v)
+    {
+        UCHAR b[2] = { (UCHAR)(v & 0xFF), (UCHAR)(v >> 8) };
+        Put(b, 2);
+    }
+    /* An extension element: 255, length, extension id, contents. */
+    void PutExt(UCHAR extId, const VOID *data, ULONG n)
+    {
+        if (n > 254) { ok = false; return; }
+        UCHAR h[3] = { 255, (UCHAR)(n + 1), extId };
+        Put(h, 3);
+        Put(data, n);
+    }
+};
+
+extern "C"
+NDIS_STATUS
+VwifiTlvParseSaeAuthParams(
+    ULONG PeerVersion,
+    const VOID *Buffer,
+    ULONG BufferLen,
+    struct vwifi_sae_auth *Buf,
+    ULONG Cap,
+    PULONG Len,
+    PULONG SaeStatus)
+{
+    TLV_CONTEXT ctx = MakeCtx(PeerVersion);
+    WDI_SET_SAE_AUTH_PARAMS_COMMAND parsed = {};
+    NDIS_STATUS st;
+
+    *Len = 0;
+    *SaeStatus = 0;
+    if (Cap < sizeof(*Buf)) return NDIS_STATUS_BUFFER_TOO_SHORT;
+
+    st = ParseWdiSetSaeAuthParamsToIhv(
+        BufferLen, static_cast<const UINT8 *>(Buffer), &ctx, &parsed);
+    if (st != NDIS_STATUS_SUCCESS) return st;
+
+    RtlZeroMemory(Buf, sizeof(*Buf));
+    RtlCopyMemory(Buf->bssid, parsed.BssId.Address, 6);
+    if (parsed.Optional.SAEStatus_IsPresent) {
+        *SaeStatus = static_cast<ULONG>(parsed.SAEStatus);
+    }
+
+    SaeBody body = { reinterpret_cast<UCHAR *>(Buf) + sizeof(*Buf), 0,
+                     Cap - (ULONG)sizeof(*Buf), true };
+
+    switch (parsed.SAERequestType) {
+    case WDI_SAE_REQUEST_TYPE_COMMIT_REQUEST:
+    case WDI_SAE_REQUEST_TYPE_COMMIT_REQUEST_H2E: {
+        /* 802.11-2020 table 9-41 and 12.4.7.4. The token sits between
+         * group and scalar in a hunting-and-pecking commit, and in a
+         * container element at the end of a hash-to-element one. */
+        const WDI_SAE_COMMIT_REQUEST *c = &parsed.SAECommitRequest;
+        bool h2e = parsed.SAERequestType ==
+                       WDI_SAE_REQUEST_TYPE_COMMIT_REQUEST_H2E;
+
+        if (!parsed.Optional.SAECommitRequest_IsPresent) {
+            st = NDIS_STATUS_INVALID_DATA;
+            break;
+        }
+        Buf->transaction = 1;
+        Buf->status      = h2e ? 126 : 0;
+        body.Put16(c->FiniteCyclicGroup);
+        if (!h2e && c->Optional.AntiCloggingToken_IsPresent) {
+            body.Put(c->AntiCloggingToken.pElements,
+                     c->AntiCloggingToken.ElementCount);
+        }
+        body.Put(c->Scalar.pElements, c->Scalar.ElementCount);
+        body.Put(c->Element.pElements, c->Element.ElementCount);
+        if (h2e && c->Optional.RejectedGroups_IsPresent) {
+            body.PutExt(92, c->RejectedGroups.pElements,
+                        c->RejectedGroups.ElementCount);
+        }
+        if (h2e && c->Optional.AntiCloggingToken_IsPresent) {
+            body.PutExt(93, c->AntiCloggingToken.pElements,
+                        c->AntiCloggingToken.ElementCount);
+        }
+        break;
+    }
+    case WDI_SAE_REQUEST_TYPE_CONFIRM_REQUEST:
+        if (!parsed.Optional.SAEConfirmRequest_IsPresent) {
+            st = NDIS_STATUS_INVALID_DATA;
+            break;
+        }
+        Buf->transaction = 2;
+        body.Put16(parsed.SAEConfirmRequest.SendConfirm);
+        body.Put(parsed.SAEConfirmRequest.Confirm.pElements,
+                 parsed.SAEConfirmRequest.Confirm.ElementCount);
+        break;
+    case WDI_SAE_REQUEST_TYPE_SUCCESS:
+        break;                          /* transaction 0, status 0 */
+    default:
+        /* FAILURE, and anything newer than this driver: 15, "challenge
+         * failure", is what 802.11 uses for a failed SAE confirm. */
+        Buf->status = 15;
+        break;
+    }
+
+    if (st == NDIS_STATUS_SUCCESS && !body.ok) st = NDIS_STATUS_INVALID_LENGTH;
+    Buf->body_len = static_cast<USHORT>(body.len);
+    *Len = (ULONG)sizeof(*Buf) + body.len;
+
+    CleanupParsedWdiSetSaeAuthParamsToIhv(&parsed);
+    return st;
+}
+
+extern "C"
+NDIS_STATUS
+VwifiTlvGenerateSaeParamsNeeded(
+    ULONG PeerVersion,
+    const struct vwifi_sae_ev *Ev,
+    const UCHAR *Frame,
+    VOID **Buffer,
+    PULONG BufferLen)
+{
+    TLV_CONTEXT ctx = MakeCtx(PeerVersion);
+    WDI_INDICATION_SAE_AUTH_PARAMS_NEEDED_PARAMETERS params = {};
+    UINT8 *pOut = nullptr;
+    ULONG outLen = 0;
+    /* "Frame" in WDI has meant the management frame body everywhere else
+     * it was measured (see the association result); so here too. */
+    const ULONG skip = VWIFI_80211_MGMT_HDR_LEN;
+
+    RtlCopyMemory(params.BssId.Address, Ev->bssid, 6);
+
+    switch (Ev->kind) {
+    case VWIFI_SAE_EV_COMMIT_NEEDED:
+        params.SAEIndicationType =
+            WDI_SAE_INDICATION_TYPE_COMMIT_REQUEST_PARAMS_NEEDED;
+        break;
+    case VWIFI_SAE_EV_COMMIT_RX:
+        if (Ev->frame_len <= skip) return NDIS_STATUS_INVALID_LENGTH;
+        params.SAEIndicationType = WDI_SAE_INDICATION_TYPE_COMMIT_RESPONSE;
+        params.SAECommitResponse.ElementCount = Ev->frame_len - skip;
+        params.SAECommitResponse.pElements = const_cast<UINT8 *>(Frame + skip);
+        params.Optional.SAECommitResponse_IsPresent = TRUE;
+        break;
+    case VWIFI_SAE_EV_CONFIRM_RX:
+        if (Ev->frame_len <= skip) return NDIS_STATUS_INVALID_LENGTH;
+        params.SAEIndicationType = WDI_SAE_INDICATION_TYPE_CONFIRM_RESPONSE;
+        params.SAEConfirmResponse.ElementCount = Ev->frame_len - skip;
+        params.SAEConfirmResponse.pElements = const_cast<UINT8 *>(Frame + skip);
+        params.Optional.SAEConfirmResponse_IsPresent = TRUE;
+        break;
+    case VWIFI_SAE_EV_CONFIRM_RESEND:
+        params.SAEIndicationType =
+            WDI_SAE_INDICATION_TYPE_CONFIRM_REQUEST_RESEND_REQUEST;
+        break;
+    default:
+        params.SAEIndicationType = WDI_SAE_INDICATION_TYPE_ERROR;
+        params.SAEStatus = WDI_SAE_STATUS_FAILURE;
+        params.Optional.SAEStatus_IsPresent = TRUE;
+        break;
+    }
+
+    NDIS_STATUS st = GenerateWdiIndicationSaeAuthParamsNeededFromIhv(
+        &params, kHeaderReserve, &ctx, &outLen, &pOut);
+    if (st != NDIS_STATUS_SUCCESS) return st;
+
+    *Buffer    = pOut;
+    *BufferLen = outLen;
+    return NDIS_STATUS_SUCCESS;
+}
+
 extern "C"
 NDIS_STATUS
 VwifiTlvGenerateDisassociation(
@@ -891,6 +1080,7 @@ VwifiTlvParseAddCipherKeys(
         else if (ck->Optional.GCMPKey_IsPresent)     blob = &ck->GCMPKey;
         else if (ck->Optional.GCMP_256Key_IsPresent) blob = &ck->GCMP_256Key;
         else if (ck->Optional.WEPKey_IsPresent)      blob = &ck->WEPKey;
+        else if (ck->Optional.BIPKey_IsPresent)      blob = &ck->BIPKey;
 
         if (blob != nullptr && blob->pElements != nullptr) {
             ULONG klen = blob->ElementCount;
@@ -1009,6 +1199,7 @@ struct VwifiCapsScratch {
     UINT32                    TxPower[VWIFI_CAPS_MAX_PHYS];
     WDI_DATA_RATE_LIST        Rates[VWIFI_CAPS_MAX_PHYS][VWIFI_CAPS_MAX_RATES];
     WDI_ALGO_PAIRS            Algos[VWIFI_CAPS_MAX_ALGOS];
+    WDI_ALGO_PAIRS            MgmtAlgos[3];
 };
 
 static ULONG
@@ -1082,6 +1273,10 @@ VwifiTlvGenerateAdapterCapabilities(
     TLV_CONTEXT ctx = MakeCtx(PeerVersion);
     UINT8 *pOut = nullptr;
     ULONG outLen = 0;
+
+    /* SAE and 802.11w come together or not at all: Windows will not use
+     * the first without the second. */
+    const bool saeMfp = (Caps->caps & VWIFI_CAP_SAE_MFP) != 0;
 
     /* Heap, not the stack.
      *
@@ -1202,6 +1397,7 @@ VwifiTlvGenerateAdapterCapabilities(
         ic->NumTxStreams         = 1;
         ic->NumChannels          = 1;
         ic->ActionFramesSupported = FALSE;
+        ic->SAEAuthenticationSupported = saeMfp;
     }
 
     /* FirmwareVersion is NOT optional.
@@ -1256,7 +1452,7 @@ VwifiTlvGenerateAdapterCapabilities(
         sc->KeyMappingTableSize    = 1;   /* one PTK */
         sc->DefaultKeyTableSize    = 4;   /* four GTK slots */
         sc->MaxNumPerSTA           = 1;
-        sc->MFPCapable             = 0;
+        sc->MFPCapable             = saeMfp ? 1 : 0;
 
         /* The host sends OID_WDI_SET_PRIVACY_EXEMPTION_LIST as part of
          * every connect -- it is one of the two OIDs
@@ -1461,30 +1657,49 @@ VwifiTlvGenerateAdapterCapabilities(
              * list exists to get accepted. */
             { WDI_AUTH_ALGO_RSNA,             WDI_CIPHER_ALGO_CCMP    },
             { WDI_AUTH_ALGO_RSNA_PSK,         WDI_CIPHER_ALGO_CCMP    },
-        };
 
-        for (ULONG i = 0; i < RTL_NUMBER_OF(kAlgoPairs); i++) {
+            /* WPA3-Personal. Last, so a device without SAE support can
+             * leave it off by shortening the list. */
+            { WDI_AUTH_ALGO_WPA3_SAE,         WDI_CIPHER_ALGO_CCMP    },
+        };
+        const ULONG nAlgos = RTL_NUMBER_OF(kAlgoPairs) - (saeMfp ? 0 : 1);
+
+        for (ULONG i = 0; i < nAlgos; i++) {
             scratch->Algos[i].AuthAlgorithm   = kAlgoPairs[i].Auth;
             scratch->Algos[i].CipherAlgorithm = kAlgoPairs[i].Cipher;
         }
 
-        params.StationAttributes.UnicastAlgorithms.ElementCount =
-            RTL_NUMBER_OF(kAlgoPairs);
+        params.StationAttributes.UnicastAlgorithms.ElementCount = nAlgos;
         params.StationAttributes.UnicastAlgorithms.pElements = scratch->Algos;
         params.StationAttributes.Optional.UnicastAlgorithms_IsPresent = TRUE;
 
         /* The group cipher list. Same pairs: a station accepts the same
          * ciphers for group traffic as for its own. */
-        params.StationAttributes.MulticastDataAlgorithms.ElementCount =
-            RTL_NUMBER_OF(kAlgoPairs);
+        params.StationAttributes.MulticastDataAlgorithms.ElementCount = nAlgos;
         params.StationAttributes.MulticastDataAlgorithms.pElements =
             scratch->Algos;
         params.StationAttributes.Optional.MulticastDataAlgorithms_IsPresent =
             TRUE;
 
-        /* MulticastManagementAlgorithms stays absent, consistently with
-         * MFPCapable being 0: with no management-frame protection there
-         * is no management cipher to name. WPA2 does not require it. */
+        /* The group management cipher, for every AKM that can have
+         * protection. Absent when the device has none. */
+        if (saeMfp) {
+            static const WDI_AUTH_ALGORITHM kMfpAuths[] = {
+                WDI_AUTH_ALGO_RSNA, WDI_AUTH_ALGO_RSNA_PSK,
+                WDI_AUTH_ALGO_WPA3_SAE,
+            };
+
+            for (ULONG i = 0; i < RTL_NUMBER_OF(kMfpAuths); i++) {
+                scratch->MgmtAlgos[i].AuthAlgorithm   = kMfpAuths[i];
+                scratch->MgmtAlgos[i].CipherAlgorithm = WDI_CIPHER_ALGO_BIP;
+            }
+            params.StationAttributes.MulticastManagementAlgorithms
+                .ElementCount = RTL_NUMBER_OF(kMfpAuths);
+            params.StationAttributes.MulticastManagementAlgorithms
+                .pElements = scratch->MgmtAlgos;
+            params.StationAttributes.Optional
+                .MulticastManagementAlgorithms_IsPresent = TRUE;
+        }
     }
 
     /* Datapath attributes. Marked optional="true" in WABIModel.xml and

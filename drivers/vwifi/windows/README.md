@@ -2377,3 +2377,27 @@ the device where both drivers benefit:
   Nothing has asked for it yet.
 - The scan request ignores WDI's `BandChannelList`; it scans everything
   the device supports and lets the OS filter. Legal, just slower.
+
+## WPA3-Personal
+
+Supported, with PMF, when the device reports `VWIFI_CAP_SAE_MFP`. Windows
+computes SAE; the driver translates between
+`NDIS_STATUS_WDI_INDICATION_SAE_AUTH_PARAMS_NEEDED` /
+`OID_WDI_SET_SAE_AUTH_PARAMS` (a **direct** OID) and the device's
+`EV_SAE_AUTH` / `OP_SAE_AUTH`. The frame handed up is the authentication
+frame body, without the 802.11 header.
+
+Two rules this cost some time to learn, both read out of `wdiwifi.sys`
+19041.5794 and its own WPP trace (`trace-wdi.ps1`):
+
+- **A task OID returns `NDIS_STATUS_SUCCESS` for "started".**
+  `NDIS_STATUS_INDICATION_REQUIRED` is taken as failure, and the job is
+  abandoned while the device carries on. Every earlier observation in
+  this file about a connect that "succeeds" with no peer configuration,
+  and about scans disturbing it, has this underneath.
+- **The peer is created before `ASSOCIATION_RESULT` is indicated**, since
+  processing that indication is the only time the peer is configured.
+
+If `tracepdb`/`trace-wdi.ps1` reports no PDB, point `tracepdb -f` at the
+`WdiWiFi.pdb` that `cdb -y srv*C:\sym*https://msdl.microsoft.com/download/symbols`
+leaves in `C:\sym`; the public PDB decodes the whole trace.
