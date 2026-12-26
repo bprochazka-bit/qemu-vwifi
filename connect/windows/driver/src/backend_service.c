@@ -641,7 +641,7 @@ static VOID VwcSeedDefaultCaps(_Inout_ PVWIFI_ADAPTER Adapter)
     RtlZeroMemory(&Adapter->Caps, sizeof(Adapter->Caps));
     Adapter->Caps.abi_version = VWIFI_ABI_VERSION;
     Adapter->Caps.caps = VWIFI_CAP_MONITOR | VWIFI_CAP_INJECT | VWIFI_CAP_STA |
-                         VWIFI_CAP_SAE_MFP |
+                         VWIFI_CAP_SAE_MFP | VWIFI_CAP_WPA3 |
                          VWIFI_CAP_WPA2 | VWIFI_CAP_SOFTAP;
     Adapter->Caps.supported_channels_24 = 0x3FFE;          /* channels 1..13 */
     Adapter->Caps.supported_channels_5  = 0x1FFFFFFULL;    /* 25 UNII channels */

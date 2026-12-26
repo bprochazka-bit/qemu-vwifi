@@ -2401,3 +2401,7 @@ Two rules this cost some time to learn, both read out of `wdiwifi.sys`
 If `tracepdb`/`trace-wdi.ps1` reports no PDB, point `tracepdb -f` at the
 `WdiWiFi.pdb` that `cdb -y srv*C:\sym*https://msdl.microsoft.com/download/symbols`
 leaves in `C:\sym`; the public PDB decodes the whole trace.
+
+WPA2- and WPA3-Enterprise work as well, and with `VWIFI_CAP_WPA3` so does
+the 192-bit mode (GCMP-256, BIP-GMAC-256). `scripts/wpa-lab` has an
+access point for testing all of them.

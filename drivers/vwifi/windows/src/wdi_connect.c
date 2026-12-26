@@ -156,7 +156,9 @@ VwifiParseConnectParameters(
     /* Reject ciphers the device can't do, rather than associating and
      * then failing every data frame. */
     if (Req->cipher_pairwise != VWIFI_CIPHER_NONE &&
-        Req->cipher_pairwise != VWIFI_CIPHER_CCMP128) {
+        Req->cipher_pairwise != VWIFI_CIPHER_CCMP128 &&
+        !(Req->cipher_pairwise == VWIFI_CIPHER_GCMP256 &&
+          (Adapter->Caps.caps & VWIFI_CAP_WPA3))) {
         VWIFI_ERR("unsupported pairwise cipher %u", Req->cipher_pairwise);
         return NDIS_STATUS_NOT_SUPPORTED;
     }

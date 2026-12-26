@@ -153,12 +153,12 @@ typedef signed   __int64 int64_t;
 #define VWIFI_CAP_STA           (1u << 2)  /* station (infra) op mode */
 #define VWIFI_CAP_SOFTAP        (1u << 3)  /* SoftAP op mode */
 #define VWIFI_CAP_WPA2          (1u << 4)  /* CCMP-128 offload */
-#define VWIFI_CAP_WPA3          (1u << 5)  /* GCMP-256 + SAE offload */
+#define VWIFI_CAP_WPA3          (1u << 5)  /* GCMP-256 and BIP-GMAC-256 */
 /* The device relays SAE authentication frames between the AP and the
  * OS supplicant (VWIFI_OP_SAE_AUTH / VWIFI_EV_SAE_AUTH) and implements
  * management-frame protection: CCMP on unicast robust frames,
  * BIP-CMAC-128 on group ones, and SA Query. Separate from CAP_WPA3,
- * which also promises GCMP-256. */
+ * which is the 256-bit ciphers WPA3-Enterprise's 192-bit mode needs. */
 #define VWIFI_CAP_SAE_MFP       (1u << 6)
 #define VWIFI_CAP_HT            (1u << 8)  /* 802.11n */
 #define VWIFI_CAP_VHT           (1u << 9)  /* 802.11ac */
@@ -550,6 +550,7 @@ enum {
     VWIFI_CIPHER_CCMP128     = 4,
     VWIFI_CIPHER_GCMP256     = 5,
     VWIFI_CIPHER_BIP_CMAC128 = 6,   /* IGTK only: group key index 4 or 5 */
+    VWIFI_CIPHER_BIP_GMAC256 = 7,   /* likewise */
 };
 
 enum {
@@ -557,6 +558,7 @@ enum {
     VWIFI_AKM_PSK            = 1,   /* WPA2-PSK */
     VWIFI_AKM_SAE            = 2,   /* WPA3-SAE */
     VWIFI_AKM_8021X          = 3,
+    VWIFI_AKM_8021X_192      = 4,   /* WPA3-Enterprise 192-bit; implies MFP */
 };
 
 struct vwifi_disconnect_req {

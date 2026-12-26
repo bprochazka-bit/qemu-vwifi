@@ -184,7 +184,10 @@ struct vwifi_key_slot {
     bool     valid;
     uint16_t cipher;                       /* VWIFI_CIPHER_* */
     uint8_t  key_idx;
-    struct vwifi_aes128 aes;               /* expanded key schedule */
+    union {                                /* expanded key, by cipher */
+        struct vwifi_aes128 aes;           /* CCMP-128, BIP-CMAC-128 */
+        struct vwifi_gcm256 gcm;           /* GCMP-256, BIP-GMAC-256 */
+    };
     uint8_t  tx_pn[VWIFI_PN_LEN];          /* next PN to transmit */
     uint8_t  rx_pn[VWIFI_PN_LEN];          /* highest PN seen */
     bool     rx_pn_valid;
@@ -497,6 +500,10 @@ struct vwifi_key_slot;
 static struct vwifi_key_slot *key_slot_for_rx(struct vwifi_dev *d,
                                               const uint8_t *frame,
                                               uint8_t key_id);
+static int slot_encrypt(struct vwifi_key_slot *ks, uint8_t *frame,
+                        size_t len, size_t cap);
+static int slot_decrypt(const struct vwifi_key_slot *ks, uint8_t *frame,
+                        size_t len);
 static void timers_rearm(struct vwifi_dev *d);
 static void timer_set_rel(struct vwifi_dev *d, uint64_t *slot, uint32_t ms);
 static void timer_clear(struct vwifi_dev *d, uint64_t *slot);
@@ -915,10 +922,10 @@ static void medium_deliver_rx(struct vwifi_dev *d,
                     return;
                 }
 
-                dlen = vwifi_ccmp_decrypt(&ks->aes, work, frame_len, NULL, NULL);
+                dlen = slot_decrypt(ks, work, frame_len);
                 if (dlen < 0) {
                     VWIFI_TRACE(d, "rx dropped: %s",
-                                dlen == -2 ? "MIC failure" : "malformed CCMP");
+                                dlen == -2 ? "MIC failure" : "malformed");
                     d->drops++;
                     d->regs[VWIFI_REG_DIAG_DROPS / 4] = d->drops;
                     return;
@@ -1996,6 +2003,7 @@ static uint8_t rsn_akm_selector(uint16_t akm)
     case VWIFI_AKM_8021X: return 1;
     case VWIFI_AKM_PSK:   return 2;
     case VWIFI_AKM_SAE:   return 8;
+    case VWIFI_AKM_8021X_192: return 12;
     default:              return 0;
     }
 }
@@ -2013,7 +2021,7 @@ static uint16_t ie_put_rsn(uint8_t *buf, uint16_t len,
     if (group_sel == 0) group_sel = pairwise_sel;
 
     buf[len++] = IEEE80211_EID_RSN;
-    buf[len++] = 20;
+    buf[len++] = akm_sel == 12 ? 26 : 20;
 
     put_le16(buf + len, 1);                 /* version */
     len += 2;
@@ -2032,9 +2040,15 @@ static uint16_t ie_put_rsn(uint8_t *buf, uint16_t len,
     /* RSN capabilities: MFPC alone. Not MFPR -- a station that requires
      * protection refuses transition-mode networks, and the AP enforces
      * its own requirement. The group management cipher is left out,
-     * which means BIP-CMAC-128, the one this device has. */
+     * which means BIP-CMAC-128, except in the 192-bit mode, which has
+     * to say BIP-GMAC-256 (after an empty PMKID list). */
     put_le16(buf + len, mfp ? 0x0080 : 0);
     len += 2;
+    if (akm_sel == 12) {
+        put_le16(buf + len, 0); len += 2;
+        memcpy(buf + len, rsn_oui, 3); len += 3;
+        buf[len++] = 12;
+    }
 
     return len;
 }
@@ -2060,7 +2074,7 @@ static void conn_send_assoc_req(struct vwifi_dev *d)
 {
     /* mgmt header + fixed body + SSID + rates + whatever the driver adds */
     uint8_t frame[IEEE80211_MGMT_HDR_LEN + 4 + (2 + 33) +
-                  (2 + 8) + (2 + 4) + (2 + 20) + (2 + 1) +
+                  (2 + 8) + (2 + 4) + (2 + 26) + (2 + 1) +
                   VWIFI_ASSOC_IE_MAX];
     uint16_t len = mgmt_hdr(d, frame, IEEE80211_SUBTYPE_ASSOC_REQ,
                             d->conn.bssid, d->conn.bssid);
@@ -2175,11 +2189,9 @@ static void mgmt_send_robust(struct vwifi_dev *d, uint8_t *frame,
 {
     if (conn_mfp_active(d)) {
         struct vwifi_key_slot *ks = &d->keys.pairwise;
-        int elen = vwifi_ccmp_encrypt(&ks->aes, frame, len, ks->tx_pn,
-                                      ks->key_idx, cap);
+        int elen = slot_encrypt(ks, frame, len, cap);
 
         if (elen < 0) return;
-        vwifi_pn_increment(ks->tx_pn);
         len = (uint16_t)elen;
     }
     medium_send_frame(d, frame, len, 0, d->conn.channel_freq,
@@ -2188,7 +2200,7 @@ static void mgmt_send_robust(struct vwifi_dev *d, uint8_t *frame,
 
 static void conn_send_deauth(struct vwifi_dev *d, uint16_t reason)
 {
-    uint8_t frame[IEEE80211_MGMT_HDR_LEN + 2 + 16];
+    uint8_t frame[IEEE80211_MGMT_HDR_LEN + 2 + 24];
     uint16_t len = mgmt_hdr(d, frame, IEEE80211_SUBTYPE_DEAUTH,
                             d->conn.bssid, d->conn.bssid);
     put_le16(frame + len, reason);
@@ -2205,7 +2217,7 @@ static void conn_send_deauth(struct vwifi_dev *d, uint16_t reason)
 
 static void saq_send(struct vwifi_dev *d, uint8_t action, const uint8_t tid[2])
 {
-    uint8_t frame[IEEE80211_MGMT_HDR_LEN + 4 + 16];
+    uint8_t frame[IEEE80211_MGMT_HDR_LEN + 4 + 24];
     uint16_t len = mgmt_hdr(d, frame, IEEE80211_SUBTYPE_ACTION,
                             d->conn.bssid, d->conn.bssid);
 
@@ -2620,6 +2632,7 @@ static int32_t op_connect(struct vwifi_dev *d, const void *in_buf, uint32_t in_l
     d->conn.akm_suite       = req->akm_suite;
     (void)bss_get_rsn(d, req->bssid, &rsn);
     d->conn.mfp = req->auth_algo == VWIFI_AUTH_SAE ||
+                  req->akm_suite == VWIFI_AKM_8021X_192 ||
                   ((req->flags & VWIFI_CONNECT_F_MFP) != 0 &&
                    rsn.mfp_capable);
     d->conn.akm_sel = conn_pick_akm(req->akm_suite, &rsn);
@@ -2746,6 +2759,7 @@ static void conn_rx_group_mgmt(struct vwifi_dev *d,
     uint8_t subtype = (frame[0] >> 4) & 0xF;
     uint8_t ipn[VWIFI_PN_LEN], kid = 0;
     struct vwifi_key_slot *ks;
+    size_t mmie;
     int plen;
 
     if (!conn_mfp_active(d)) return;
@@ -2753,7 +2767,8 @@ static void conn_rx_group_mgmt(struct vwifi_dev *d,
         subtype != IEEE80211_SUBTYPE_DISASSOC) return;
     if (memcmp(frame + 10, d->conn.bssid, 6) != 0) return;
 
-    if (!vwifi_bip_parse(frame, frame_len, ipn, &kid) ||
+    mmie = d->conn.akm_sel == 12 ? VWIFI_MMIE_GMAC_LEN : VWIFI_MMIE_LEN;
+    if (!vwifi_bip_parse(frame, frame_len, mmie, ipn, &kid) ||
         kid < 4 || kid > 5 || !d->keys.igtk[kid - 4].valid) {
         VWIFI_TRACE(d, "conn: unprotected broadcast deauth ignored (MFP)");
         return;
@@ -2763,7 +2778,9 @@ static void conn_rx_group_mgmt(struct vwifi_dev *d,
         VWIFI_TRACE(d, "conn: replayed broadcast deauth ignored");
         return;
     }
-    plen = vwifi_bip_verify(&ks->aes, frame, frame_len);
+    plen = ks->cipher == VWIFI_CIPHER_BIP_GMAC256
+               ? vwifi_bip_gmac_verify(&ks->gcm, frame, frame_len)
+               : vwifi_bip_verify(&ks->aes, frame, frame_len);
     if (plen < 0) {
         VWIFI_TRACE(d, "conn: forged broadcast deauth ignored (bad MIC)");
         return;
@@ -2794,7 +2811,7 @@ static uint16_t mgmt_decrypt(struct vwifi_dev *d, const uint8_t *frame,
         VWIFI_TRACE(d, "conn: replayed management frame dropped");
         return 0;
     }
-    len = vwifi_ccmp_decrypt(&ks->aes, out, frame_len, NULL, NULL);
+    len = slot_decrypt(ks, out, frame_len);
     if (len < 0) {
         VWIFI_TRACE(d, "conn: management frame failed to decrypt (%d)", len);
         return 0;
@@ -3434,26 +3451,49 @@ static struct vwifi_key_slot *key_slot_for_rx(struct vwifi_dev *d,
     return d->keys.pairwise.valid ? &d->keys.pairwise : NULL;
 }
 
+/* Encrypt under a slot's own cipher and next PN, advancing it. */
+static int slot_encrypt(struct vwifi_key_slot *ks, uint8_t *frame,
+                        size_t len, size_t cap)
+{
+    int n = ks->cipher == VWIFI_CIPHER_GCMP256
+        ? vwifi_gcmp_encrypt(&ks->gcm, frame, len, ks->tx_pn, ks->key_idx, cap)
+        : vwifi_ccmp_encrypt(&ks->aes, frame, len, ks->tx_pn, ks->key_idx, cap);
+
+    if (n >= 0) vwifi_pn_increment(ks->tx_pn);
+    return n;
+}
+
+static int slot_decrypt(const struct vwifi_key_slot *ks, uint8_t *frame,
+                        size_t len)
+{
+    return ks->cipher == VWIFI_CIPHER_GCMP256
+        ? vwifi_gcmp_decrypt(&ks->gcm, frame, len, NULL, NULL)
+        : vwifi_ccmp_decrypt(&ks->aes, frame, len, NULL, NULL);
+}
+
 static int32_t op_set_key(struct vwifi_dev *d, const void *in_buf, uint32_t in_len)
 {
     const struct vwifi_key *k = in_buf;
     struct vwifi_key_slot *slot;
     struct vwifi_key_id ev;
+    bool wide, bip;
 
     if (in_len < sizeof(*k)) return -22;
-    if (k->cipher != VWIFI_CIPHER_CCMP128 &&
-        k->cipher != VWIFI_CIPHER_BIP_CMAC128) {
-        VWIFI_ERR(d, "unsupported cipher %u (only CCMP-128 and "
-                     "BIP-CMAC-128)", k->cipher);
+    bip  = k->cipher == VWIFI_CIPHER_BIP_CMAC128 ||
+           k->cipher == VWIFI_CIPHER_BIP_GMAC256;
+    wide = k->cipher == VWIFI_CIPHER_GCMP256 ||
+           k->cipher == VWIFI_CIPHER_BIP_GMAC256;
+    if (!bip && !wide && k->cipher != VWIFI_CIPHER_CCMP128) {
+        VWIFI_ERR(d, "unsupported cipher %u", k->cipher);
         return -95;   /* -EOPNOTSUPP */
     }
-    if (k->key_len != VWIFI_CCMP_KEY_LEN) {
+    if (k->key_len != (wide ? VWIFI_GCMP_KEY_LEN : VWIFI_CCMP_KEY_LEN)) {
         VWIFI_ERR(d, "bad key length %u for cipher %u", k->key_len,
                   k->cipher);
         return -22;
     }
 
-    if (k->cipher == VWIFI_CIPHER_BIP_CMAC128) {
+    if (bip) {
         if (k->id.pairwise || k->id.key_idx < 4 || k->id.key_idx > 5) {
             return -22;
         }
@@ -3466,7 +3506,11 @@ static int32_t op_set_key(struct vwifi_dev *d, const void *in_buf, uint32_t in_l
     }
 
     memset(slot, 0, sizeof(*slot));
-    vwifi_aes128_key_expand(k->key, &slot->aes);
+    if (wide) {
+        vwifi_gcm256_init(k->key, &slot->gcm);
+    } else {
+        vwifi_aes128_key_expand(k->key, &slot->aes);
+    }
     slot->cipher      = k->cipher;
     slot->key_idx     = k->id.key_idx;
     slot->valid       = true;
@@ -3567,7 +3611,8 @@ static int32_t op_get_caps(struct vwifi_dev *d, void *out_buf, uint32_t *out_len
     memset(c, 0, sizeof(*c));
     c->abi_version = VWIFI_ABI_VERSION;
     c->caps = VWIFI_CAP_MONITOR | VWIFI_CAP_INJECT | VWIFI_CAP_STA |
-              VWIFI_CAP_WPA2 | VWIFI_CAP_SOFTAP | VWIFI_CAP_SAE_MFP;
+              VWIFI_CAP_WPA2 | VWIFI_CAP_SOFTAP | VWIFI_CAP_SAE_MFP |
+              VWIFI_CAP_WPA3;
     memcpy(c->default_mac, d->sta_mac, 6);
     c->supported_channels_24 = 0x3FFE;       /* channels 1..13 */
     /* 25 UNII channels, indexed as in op_scan's table. */
@@ -3788,17 +3833,15 @@ static void process_tx_ring(struct vwifi_dev *d)
                                         : eth_is_eapol(frame, desc.frame_len);
 
                                 if (ks && !eapol) {
-                                    int elen = vwifi_ccmp_encrypt(
-                                        &ks->aes, frame80211, len,
-                                        ks->tx_pn, ks->key_idx,
+                                    int elen = slot_encrypt(
+                                        ks, frame80211, len,
                                         sizeof(frame80211));
                                     if (elen < 0) {
-                                        VWIFI_TRACE(d, "tx dropped: ccmp encrypt failed");
+                                        VWIFI_TRACE(d, "tx dropped: encrypt failed");
                                         d->drops++;
                                         goto tx_done;
                                     }
                                     len = (uint16_t)elen;
-                                    vwifi_pn_increment(ks->tx_pn);
                                 } else if (eapol) {
                                     VWIFI_TRACE(d, "tx: EAPOL frame, sending unencrypted");
                                 }
@@ -3931,7 +3974,7 @@ void vwifi_device_reset(struct vwifi_dev *d, bool link_up)
     d->regs[VWIFI_REG_ABI_VERSION / 4] = VWIFI_ABI_VERSION;
     d->regs[VWIFI_REG_CAPS / 4]        = VWIFI_CAP_MONITOR | VWIFI_CAP_INJECT |
                                          VWIFI_CAP_STA | VWIFI_CAP_WPA2 |
-                                         VWIFI_CAP_SAE_MFP;
+                                         VWIFI_CAP_SAE_MFP | VWIFI_CAP_WPA3;
     d->regs[VWIFI_REG_NUM_VECTORS / 4] = VWIFI_NUM_VECTORS;
     d->status = link_up ? VWIFI_STATUS_LINK_UP : 0;
     d->regs[VWIFI_REG_STATUS / 4] = d->status;

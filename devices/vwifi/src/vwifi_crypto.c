@@ -1,5 +1,5 @@
 /*
- * vwifi-virt — AES-128 + CCMP-128
+ * vwifi-virt — CCMP-128, GCMP-256 and BIP
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
@@ -82,18 +82,17 @@ void vwifi_aes128_key_expand(const uint8_t key[16], struct vwifi_aes128 *ctx)
     }
 }
 
-void vwifi_aes128_encrypt(const struct vwifi_aes128 *ctx,
-                          const uint8_t in[16], uint8_t out[16])
+static void aes_encrypt_rounds(const uint8_t *rk, unsigned rounds,
+                               const uint8_t in[16], uint8_t out[16])
 {
     uint8_t s[16];
-    const uint8_t *rk = ctx->rk;
 
     memcpy(s, in, 16);
 
     /* Initial AddRoundKey. */
     for (unsigned i = 0; i < 16; i++) s[i] ^= rk[i];
 
-    for (unsigned round = 1; round <= 10; round++) {
+    for (unsigned round = 1; round <= rounds; round++) {
         uint8_t t[16];
 
         /* SubBytes. */
@@ -107,7 +106,7 @@ void vwifi_aes128_encrypt(const struct vwifi_aes128 *ctx,
         memcpy(s, t, 16);
 
         /* MixColumns — skipped in the final round. */
-        if (round != 10) {
+        if (round != rounds) {
             for (unsigned c = 0; c < 4; c++) {
                 uint8_t *col = s + c * 4;
                 uint8_t a0 = col[0], a1 = col[1], a2 = col[2], a3 = col[3];
@@ -124,6 +123,12 @@ void vwifi_aes128_encrypt(const struct vwifi_aes128 *ctx,
     }
 
     memcpy(out, s, 16);
+}
+
+void vwifi_aes128_encrypt(const struct vwifi_aes128 *ctx,
+                          const uint8_t in[16], uint8_t out[16])
+{
+    aes_encrypt_rounds(ctx->rk, 10, in, out);
 }
 
 /* ============================================================
@@ -545,14 +550,15 @@ void vwifi_aes128_cmac(const struct vwifi_aes128 *aes,
 #define BIP_HDR_LEN         24
 #define BIP_BODY_MAX        2304
 
-static bool bip_mic(const struct vwifi_aes128 *aes, const uint8_t *frame,
-                    size_t frame_len, uint8_t mic[8])
+/* AAD then body, MIC field zeroed: what both BIPs authenticate. Returns
+ * the length, or 0 if the frame does not fit. */
+static size_t bip_input(const uint8_t *frame, size_t frame_len,
+                        size_t mic_len, uint8_t buf[20 + BIP_BODY_MAX])
 {
-    uint8_t buf[20 + BIP_BODY_MAX], mac[16];
     size_t  body = frame_len - BIP_HDR_LEN;
     uint16_t fc = rd_le16(frame);
 
-    if (body > BIP_BODY_MAX) return false;
+    if (body > BIP_BODY_MAX) return 0;
 
     fc &= (uint16_t)~(IEEE80211_FCTL_RETRY | IEEE80211_FCTL_PM |
                       IEEE80211_FCTL_MOREDATA);
@@ -560,21 +566,30 @@ static bool bip_mic(const struct vwifi_aes128 *aes, const uint8_t *frame,
     buf[1] = (uint8_t)(fc >> 8);
     memcpy(buf + 2, frame + 4, 18);
     memcpy(buf + 20, frame + BIP_HDR_LEN, body);
-    memset(buf + 20 + body - 8, 0, 8);
+    memset(buf + 20 + body - mic_len, 0, mic_len);
+    return 20 + body;
+}
 
-    vwifi_aes128_cmac(aes, buf, 20 + body, mac);
+static bool bip_mic(const struct vwifi_aes128 *aes, const uint8_t *frame,
+                    size_t frame_len, uint8_t mic[8])
+{
+    uint8_t buf[20 + BIP_BODY_MAX], mac[16];
+    size_t len = bip_input(frame, frame_len, 8, buf);
+
+    if (len == 0) return false;
+    vwifi_aes128_cmac(aes, buf, len, mac);
     memcpy(mic, mac, 8);
     return true;
 }
 
-bool vwifi_bip_parse(const uint8_t *frame, size_t frame_len,
+bool vwifi_bip_parse(const uint8_t *frame, size_t frame_len, size_t mmie_len,
                      uint8_t ipn[6], uint8_t *key_id)
 {
     const uint8_t *m;
 
-    if (frame_len < BIP_HDR_LEN + VWIFI_MMIE_LEN) return false;
-    m = frame + frame_len - VWIFI_MMIE_LEN;
-    if (m[0] != MMIE_EID || m[1] != VWIFI_MMIE_LEN - 2) return false;
+    if (frame_len < BIP_HDR_LEN + mmie_len) return false;
+    m = frame + frame_len - mmie_len;
+    if (m[0] != MMIE_EID || m[1] != mmie_len - 2) return false;
 
     if (key_id) *key_id = m[2];
     if (ipn) {
@@ -606,10 +621,294 @@ int vwifi_bip_verify(const struct vwifi_aes128 *aes, const uint8_t *frame,
 {
     uint8_t mic[8], diff = 0;
 
-    if (!vwifi_bip_parse(frame, frame_len, NULL, NULL)) return -1;
+    if (!vwifi_bip_parse(frame, frame_len, VWIFI_MMIE_LEN, NULL, NULL)) return -1;
     if (!bip_mic(aes, frame, frame_len, mic)) return -1;
     for (unsigned i = 0; i < 8; i++) {
         diff |= (uint8_t)(mic[i] ^ frame[frame_len - 8 + i]);
     }
     return diff ? -2 : (int)(frame_len - VWIFI_MMIE_LEN);
+}
+
+/* ============================================================
+ * AES-256-GCM (NIST SP 800-38D)
+ * ============================================================ */
+
+static void put_be64(uint8_t *p, uint64_t v)
+{
+    for (int i = 7; i >= 0; i--, v >>= 8) p[i] = (uint8_t)v;
+}
+
+static uint64_t get_be64(const uint8_t *p)
+{
+    uint64_t v = 0;
+
+    for (int i = 0; i < 8; i++) v = (v << 8) | p[i];
+    return v;
+}
+
+void vwifi_gcm256_init(const uint8_t key[32], struct vwifi_gcm256 *g)
+{
+    uint8_t *rk = g->rk;
+    uint8_t h[16] = { 0 };
+    uint64_t vh, vl;
+
+    memcpy(rk, key, 32);
+    for (unsigned i = 8; i < 60; i++) {
+        uint8_t t[4];
+
+        memcpy(t, rk + (i - 1) * 4, 4);
+        if (i % 8 == 0) {
+            uint8_t tmp = t[0];
+
+            t[0] = (uint8_t)(aes_sbox[t[1]] ^ aes_rcon[i / 8]);
+            t[1] = aes_sbox[t[2]];
+            t[2] = aes_sbox[t[3]];
+            t[3] = aes_sbox[tmp];
+        } else if (i % 8 == 4) {
+            for (unsigned j = 0; j < 4; j++) t[j] = aes_sbox[t[j]];
+        }
+        for (unsigned j = 0; j < 4; j++) {
+            rk[i * 4 + j] = rk[(i - 8) * 4 + j] ^ t[j];
+        }
+    }
+
+    /* Multiples of the hash key by every 4-bit value (Shoup's tables). */
+    aes_encrypt_rounds(rk, 14, h, h);
+    vh = get_be64(h);
+    vl = get_be64(h + 8);
+    g->hh[0] = g->hl[0] = 0;
+    g->hh[8] = vh;
+    g->hl[8] = vl;
+    for (unsigned i = 4; i > 0; i >>= 1) {
+        uint64_t carry = (vl & 1) ? 0xe100000000000000ULL : 0;
+
+        vl = (vh << 63) | (vl >> 1);
+        vh = (vh >> 1) ^ carry;
+        g->hh[i] = vh;
+        g->hl[i] = vl;
+    }
+    for (unsigned i = 2; i <= 8; i *= 2) {
+        for (unsigned j = 1; j < i; j++) {
+            g->hh[i + j] = g->hh[i] ^ g->hh[j];
+            g->hl[i + j] = g->hl[i] ^ g->hl[j];
+        }
+    }
+}
+
+static void ghash_mul(const struct vwifi_gcm256 *g, uint8_t x[16])
+{
+    static const uint16_t reduce[16] = {
+        0x0000, 0x1c20, 0x3840, 0x2460, 0x7080, 0x6ca0, 0x48c0, 0x54e0,
+        0xe100, 0xfd20, 0xd940, 0xc560, 0x9180, 0x8da0, 0xa9c0, 0xb5e0,
+    };
+    uint64_t zh = 0, zl = 0;
+
+    for (int i = 31; i >= 0; i--) {
+        unsigned nib = (i & 1) ? (x[i / 2] & 0xF) : (x[i / 2] >> 4);
+
+        if (i != 31) {
+            unsigned rem = (unsigned)(zl & 0xF);
+
+            zl = (zh << 60) | (zl >> 4);
+            zh = (zh >> 4) ^ ((uint64_t)reduce[rem] << 48);
+        }
+        zh ^= g->hh[nib];
+        zl ^= g->hl[nib];
+    }
+    put_be64(x, zh);
+    put_be64(x + 8, zl);
+}
+
+static void ghash_update(const struct vwifi_gcm256 *g, uint8_t x[16],
+                         const uint8_t *data, size_t len)
+{
+    while (len) {
+        size_t n = len < 16 ? len : 16;
+
+        for (size_t i = 0; i < n; i++) x[i] ^= data[i];
+        ghash_mul(g, x);
+        data += n;
+        len  -= n;
+    }
+}
+
+/* CTR from counter block 2; counter 1 masks the tag. */
+static void gcm_ctr(const struct vwifi_gcm256 *g, const uint8_t iv[12],
+                    uint8_t *msg, size_t len)
+{
+    uint8_t ctr[16], ks[16];
+    uint32_t n = 2;
+
+    memcpy(ctr, iv, 12);
+    for (size_t off = 0; off < len; off += 16, n++) {
+        size_t left = len - off < 16 ? len - off : 16;
+
+        ctr[12] = (uint8_t)(n >> 24);
+        ctr[13] = (uint8_t)(n >> 16);
+        ctr[14] = (uint8_t)(n >> 8);
+        ctr[15] = (uint8_t)n;
+        aes_encrypt_rounds(g->rk, 14, ctr, ks);
+        for (size_t i = 0; i < left; i++) msg[off + i] ^= ks[i];
+    }
+}
+
+static void gcm_tag(const struct vwifi_gcm256 *g, const uint8_t iv[12],
+                    const uint8_t *aad, size_t aad_len,
+                    const uint8_t *ct, size_t ct_len, uint8_t tag[16])
+{
+    uint8_t x[16] = { 0 }, j0[16] = { 0 }, lens[16];
+
+    ghash_update(g, x, aad, aad_len);
+    ghash_update(g, x, ct, ct_len);
+    put_be64(lens, (uint64_t)aad_len * 8);
+    put_be64(lens + 8, (uint64_t)ct_len * 8);
+    ghash_update(g, x, lens, 16);
+
+    memcpy(j0, iv, 12);
+    j0[15] = 1;
+    aes_encrypt_rounds(g->rk, 14, j0, tag);
+    for (unsigned i = 0; i < 16; i++) tag[i] ^= x[i];
+}
+
+void vwifi_gcm256_encrypt(const struct vwifi_gcm256 *g, const uint8_t iv[12],
+                          const uint8_t *aad, size_t aad_len,
+                          uint8_t *msg, size_t msg_len, uint8_t tag[16])
+{
+    gcm_ctr(g, iv, msg, msg_len);
+    gcm_tag(g, iv, aad, aad_len, msg, msg_len, tag);
+}
+
+bool vwifi_gcm256_decrypt(const struct vwifi_gcm256 *g, const uint8_t iv[12],
+                          const uint8_t *aad, size_t aad_len,
+                          uint8_t *msg, size_t msg_len,
+                          const uint8_t tag[16])
+{
+    uint8_t want[16], diff = 0;
+
+    gcm_tag(g, iv, aad, aad_len, msg, msg_len, want);
+    for (unsigned i = 0; i < 16; i++) diff |= (uint8_t)(want[i] ^ tag[i]);
+    if (diff) return false;                 /* msg is still ciphertext */
+    gcm_ctr(g, iv, msg, msg_len);
+    return true;
+}
+
+/* ============================================================
+ * GCMP-256 (IEEE 802.11-2016 12.5.5)
+ *
+ * CCMP's header and AAD; the nonce is just A2 || PN.
+ * ============================================================ */
+
+int vwifi_gcmp_encrypt(const struct vwifi_gcm256 *g,
+                       uint8_t *frame, size_t frame_len,
+                       const uint8_t pn[6], uint8_t key_id,
+                       size_t frame_cap)
+{
+    uint8_t aad[32], iv[12];
+    size_t  hdr_len = vwifi_ccmp_hdr_len(frame);
+    size_t  data_len, aad_len;
+    uint8_t *data;
+
+    if (frame_len < hdr_len ||
+        frame_len + VWIFI_CCMP_HDR_LEN + VWIFI_GCMP_MIC_LEN > frame_cap) {
+        return -1;
+    }
+    data_len = frame_len - hdr_len;
+    data     = frame + hdr_len + VWIFI_CCMP_HDR_LEN;
+
+    frame[1] |= 0x40;
+    aad_len = ccmp_aad(frame, aad);
+    memcpy(iv, frame + 10, 6);
+    memcpy(iv + 6, pn, 6);
+
+    memmove(data, frame + hdr_len, data_len);
+    vwifi_ccmp_build_header(frame + hdr_len, pn, key_id);
+    vwifi_gcm256_encrypt(g, iv, aad, aad_len, data, data_len,
+                         data + data_len);
+    return (int)(frame_len + VWIFI_CCMP_HDR_LEN + VWIFI_GCMP_MIC_LEN);
+}
+
+int vwifi_gcmp_decrypt(const struct vwifi_gcm256 *g,
+                       uint8_t *frame, size_t frame_len,
+                       uint8_t pn_out[6], uint8_t *key_id_out)
+{
+    uint8_t aad[32], iv[12], pn[6];
+    size_t  hdr_len = vwifi_ccmp_hdr_len(frame);
+    size_t  data_len, aad_len;
+    uint8_t *data;
+
+    if (frame_len < hdr_len + VWIFI_CCMP_HDR_LEN + VWIFI_GCMP_MIC_LEN ||
+        !(frame[1] & 0x40)) {
+        return -1;
+    }
+    data     = frame + hdr_len + VWIFI_CCMP_HDR_LEN;
+    data_len = frame_len - hdr_len - VWIFI_CCMP_HDR_LEN - VWIFI_GCMP_MIC_LEN;
+
+    vwifi_ccmp_parse_header(frame + hdr_len, pn, key_id_out);
+    if (pn_out) memcpy(pn_out, pn, 6);
+    aad_len = ccmp_aad(frame, aad);
+    memcpy(iv, frame + 10, 6);
+    memcpy(iv + 6, pn, 6);
+
+    if (!vwifi_gcm256_decrypt(g, iv, aad, aad_len, data, data_len,
+                              data + data_len)) {
+        return -2;
+    }
+    memmove(frame + hdr_len, data, data_len);
+    frame[1] &= (uint8_t)~0x40;
+    return (int)(hdr_len + data_len);
+}
+
+/* ============================================================
+ * BIP-GMAC-256: GCM with nothing to encrypt; nonce A2 || IPN
+ * ============================================================ */
+
+static bool bip_gmac_mic(const struct vwifi_gcm256 *g, const uint8_t *frame,
+                         size_t frame_len, const uint8_t ipn[6],
+                         uint8_t mic[16])
+{
+    uint8_t buf[20 + BIP_BODY_MAX], iv[12];
+    size_t len = bip_input(frame, frame_len, 16, buf);
+
+    if (len == 0) return false;
+    memcpy(iv, frame + 10, 6);
+    memcpy(iv + 6, ipn, 6);
+    gcm_tag(g, iv, buf, len, buf, 0, mic);
+    return true;
+}
+
+int vwifi_bip_gmac_protect(const struct vwifi_gcm256 *g, uint8_t *frame,
+                           size_t frame_len, const uint8_t ipn[6],
+                           uint8_t key_id, size_t frame_cap)
+{
+    uint8_t *m = frame + frame_len;
+
+    if (frame_len < BIP_HDR_LEN ||
+        frame_len + VWIFI_MMIE_GMAC_LEN > frame_cap) {
+        return -1;
+    }
+    memset(m, 0, VWIFI_MMIE_GMAC_LEN);
+    m[0] = MMIE_EID;
+    m[1] = VWIFI_MMIE_GMAC_LEN - 2;
+    m[2] = key_id;
+    for (unsigned i = 0; i < 6; i++) m[4 + i] = ipn[5 - i];
+    if (!bip_gmac_mic(g, frame, frame_len + VWIFI_MMIE_GMAC_LEN, ipn,
+                      m + 10)) {
+        return -1;
+    }
+    return (int)(frame_len + VWIFI_MMIE_GMAC_LEN);
+}
+
+int vwifi_bip_gmac_verify(const struct vwifi_gcm256 *g,
+                          const uint8_t *frame, size_t frame_len)
+{
+    uint8_t mic[16], ipn[6], diff = 0;
+
+    if (!vwifi_bip_parse(frame, frame_len, VWIFI_MMIE_GMAC_LEN, ipn, NULL) ||
+        !bip_gmac_mic(g, frame, frame_len, ipn, mic)) {
+        return -1;
+    }
+    for (unsigned i = 0; i < 16; i++) {
+        diff |= (uint8_t)(mic[i] ^ frame[frame_len - 16 + i]);
+    }
+    return diff ? -2 : (int)(frame_len - VWIFI_MMIE_GMAC_LEN);
 }

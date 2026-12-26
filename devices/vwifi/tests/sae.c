@@ -451,6 +451,10 @@ static void test_mfp(void)
 
 /* Connect as 802.1X to an AP whose beacon offers `akms`; returns the AKM
  * suite and RSN capability byte of our association request. */
+static uint16_t g_akm = VWIFI_AKM_8021X;
+static uint16_t g_cipher = VWIFI_CIPHER_CCMP128;
+static bool     g_stay;             /* leave the association standing */
+
 static uint8_t assoc_akm(const uint8_t *akms, uint8_t n, uint8_t cap,
                          uint8_t *cap_out)
 {
@@ -478,9 +482,9 @@ static uint8_t assoc_akm(const uint8_t *akms, uint8_t n, uint8_t cap,
     memcpy(cr.bssid, AP_MAC, 6);
     cr.ssid_len = 3; memcpy(cr.ssid, "ent", 3);
     cr.channel_freq = 2437;
-    cr.akm_suite = VWIFI_AKM_8021X;
+    cr.akm_suite = g_akm;
     cr.flags = VWIFI_CONNECT_F_MFP;
-    cr.cipher_pairwise = cr.cipher_group = VWIFI_CIPHER_CCMP128;
+    cr.cipher_pairwise = cr.cipher_group = g_cipher;
     assert(ctrl_send(VWIFI_OP_CONNECT, &cr, sizeof(cr)) == 0);
     put16(b, 0); put16(b + 2, 2); put16(b + 4, 0);
     medium_rx(f, ap_mgmt(f, 11, STA_MAC, b, 6));
@@ -490,6 +494,13 @@ static uint8_t assoc_akm(const uint8_t *akms, uint8_t n, uint8_t cap,
         if (t[o] == 48) {
             uint8_t akm = t[o + 19];
             *cap_out = t[o + 20];
+            if (g_stay) {
+                assert(t[o + 1] == 26 && t[o + 7] == 9 && t[o + 13] == 9);
+                assert(t[o + 27] == 12);        /* BIP-GMAC-256 */
+                put16(b, 0x0431); put16(b + 2, 0); put16(b + 4, 0xC001);
+                medium_rx(f, ap_mgmt(f, 1, STA_MAC, b, 6));
+                return akm;
+            }
             assert(ctrl_send(VWIFI_OP_DISCONNECT, &dr, sizeof(dr)) == 0);
             fresh();
             return akm;
@@ -508,6 +519,69 @@ static void test_akm_choice(void)
     assert(assoc_akm(both, 2, 0x80, &cap) == 1 && cap == 0x80);
     assert(assoc_akm(new, 1, 0xC0, &cap) == 5 && cap == 0x80);
     printf("  802.1X suite and MFP follow the AP's offer: PASS\n");
+}
+
+/* WPA3-Enterprise 192-bit: suite 12, GCMP-256, BIP-GMAC-256. */
+static void test_192(void)
+{
+    static const uint8_t suite[] = { 12 };
+    struct vwifi_gcm256 ptk, igtk;
+    struct vwifi_key k;
+    uint8_t f[128], out[4096], why[2], cap;
+    uint8_t pn[6] = { 0,0,0,0,0,9 };
+    uint16_t len;
+    const uint8_t *t;
+    int n;
+
+    g_akm = VWIFI_AKM_8021X_192;
+    g_cipher = VWIFI_CIPHER_GCMP256;
+    g_stay = true;
+    put16(why, 3);
+
+    for (int round = 0; round < 3; round++) {
+        assert(assoc_akm(suite, 1, 0xC0, &cap) == 12 && cap == 0x80);
+        fresh();
+        memset(&k, 0, sizeof(k));
+        k.key_len = 32;
+        memset(k.key, 0x31, 32);
+        k.id.pairwise = 1; k.cipher = VWIFI_CIPHER_GCMP256;
+        assert(ctrl_send(VWIFI_OP_SET_KEY, &k, sizeof(k)) == 0);
+        vwifi_gcm256_init(k.key, &ptk);
+        memset(k.key, 0x32, 32);
+        k.id.pairwise = 0; k.id.key_idx = 4;
+        k.cipher = VWIFI_CIPHER_BIP_GMAC256;
+        assert(ctrl_send(VWIFI_OP_SET_KEY, &k, sizeof(k)) == 0);
+        vwifi_gcm256_init(k.key, &igtk);
+        fresh();
+
+        if (round == 0) {                       /* our deauth */
+            struct vwifi_disconnect_req dr = { .reason_code = 3 };
+
+            assert(ctrl_send(VWIFI_OP_DISCONNECT, &dr, sizeof(dr)) == 0);
+            t = last_tx_frame(&len);
+            assert(t && (t[1] & 0x40) && len == 24 + 8 + 2 + 16);
+            memcpy(out, t, len);
+            assert(vwifi_gcmp_decrypt(&ptk, out, len, NULL, NULL) == 26);
+            assert(out[24] == 3);
+        } else if (round == 1) {                /* the AP's, unicast */
+            n = vwifi_gcmp_encrypt(&ptk, f, ap_mgmt(f, 12, STA_MAC, why, 2),
+                                   pn, 0, sizeof(f));
+            f[n - 1] ^= 1; medium_rx(f, (uint16_t)n);
+            assert(!find_event(VWIFI_EV_DISCONNECTED));
+            f[n - 1] ^= 1; medium_rx(f, (uint16_t)n);
+            assert(find_event(VWIFI_EV_DISCONNECTED));
+        } else {                                /* and broadcast */
+            n = vwifi_bip_gmac_protect(&igtk, f,
+                                       ap_mgmt(f, 12, BCAST, why, 2), pn, 4,
+                                       sizeof(f));
+            f[n - 1] ^= 1; medium_rx(f, (uint16_t)n);
+            assert(!find_event(VWIFI_EV_DISCONNECTED));
+            f[n - 1] ^= 1; medium_rx(f, (uint16_t)n);
+            assert(find_event(VWIFI_EV_DISCONNECTED));
+        }
+        fresh();
+    }
+    printf("  192-bit mode: RSN element, GCMP-256, BIP-GMAC-256: PASS\n");
 }
 
 int main(void)
@@ -557,6 +631,7 @@ int main(void)
     test_retries();
     test_mfp();
     test_akm_choice();
+    test_192();
     printf("sae: PASS\n");
     return 0;
 }

@@ -404,6 +404,7 @@ static USHORT WdiCipherToVwifi(ULONG algo)
     case WDI_CIPHER_ALGO_WEP40:     return VWIFI_CIPHER_WEP40;
     case WDI_CIPHER_ALGO_WEP104:    return VWIFI_CIPHER_WEP104;
     case WDI_CIPHER_ALGO_BIP:       return VWIFI_CIPHER_BIP_CMAC128;
+    case WDI_CIPHER_ALGO_BIP_GMAC_256: return VWIFI_CIPHER_BIP_GMAC256;
     case WDI_CIPHER_ALGO_NONE:      return VWIFI_CIPHER_NONE;
     default:                        return VWIFI_CIPHER_NONE;
     }
@@ -436,6 +437,10 @@ static VOID WdiAuthToVwifi(ULONG algo, USHORT *authOut, USHORT *akmOut)
     case WDI_AUTH_ALGO_WPA:
         *authOut = VWIFI_AUTH_OPEN;
         *akmOut  = VWIFI_AKM_8021X;
+        break;
+    case WDI_AUTH_ALGO_WPA3_ENT_192:
+        *authOut = VWIFI_AUTH_OPEN;
+        *akmOut  = VWIFI_AKM_8021X_192;
         break;
     case WDI_AUTH_ALGO_WPA3_SAE:
         *authOut = VWIFI_AUTH_SAE;
@@ -590,6 +595,7 @@ static WDI_AUTH_ALGORITHM VwifiAuthToWdi(USHORT auth, USHORT akm)
     case VWIFI_AKM_PSK:   return WDI_AUTH_ALGO_RSNA_PSK;
     case VWIFI_AKM_8021X: return WDI_AUTH_ALGO_RSNA;
     case VWIFI_AKM_SAE:   return WDI_AUTH_ALGO_WPA3_SAE;
+    case VWIFI_AKM_8021X_192: return WDI_AUTH_ALGO_WPA3_ENT_192;
     default:              break;
     }
     switch (auth) {
@@ -696,7 +702,9 @@ VwifiTlvGenerateAssociationResult(
     entry.AssociationResultParameters.MulticastDataCipherAlgorithm =
         VwifiCipherToWdi(Params->CipherGroup);
     entry.AssociationResultParameters.MulticastMgmtCipherAlgorithm =
-        Params->Mfp ? WDI_CIPHER_ALGO_BIP : WDI_CIPHER_ALGO_NONE;
+        !Params->Mfp ? WDI_CIPHER_ALGO_NONE :
+        (Params->AkmSuite == VWIFI_AKM_8021X_192)
+            ? WDI_CIPHER_ALGO_BIP_GMAC_256 : WDI_CIPHER_ALGO_BIP;
     entry.AssociationResultParameters.BandID = band;
     entry.AssociationResultParameters.DSInfo = WDI_DS_UNKNOWN;
 
@@ -1081,6 +1089,7 @@ VwifiTlvParseAddCipherKeys(
         else if (ck->Optional.GCMP_256Key_IsPresent) blob = &ck->GCMP_256Key;
         else if (ck->Optional.WEPKey_IsPresent)      blob = &ck->WEPKey;
         else if (ck->Optional.BIPKey_IsPresent)      blob = &ck->BIPKey;
+        else if (ck->Optional.BIP_GMAC_256Key_IsPresent) blob = &ck->BIP_GMAC_256Key;
 
         if (blob != nullptr && blob->pElements != nullptr) {
             ULONG klen = blob->ElementCount;
@@ -1199,7 +1208,7 @@ struct VwifiCapsScratch {
     UINT32                    TxPower[VWIFI_CAPS_MAX_PHYS];
     WDI_DATA_RATE_LIST        Rates[VWIFI_CAPS_MAX_PHYS][VWIFI_CAPS_MAX_RATES];
     WDI_ALGO_PAIRS            Algos[VWIFI_CAPS_MAX_ALGOS];
-    WDI_ALGO_PAIRS            MgmtAlgos[3];
+    WDI_ALGO_PAIRS            MgmtAlgos[4];
 };
 
 static ULONG
@@ -1277,6 +1286,7 @@ VwifiTlvGenerateAdapterCapabilities(
     /* SAE and 802.11w come together or not at all: Windows will not use
      * the first without the second. */
     const bool saeMfp = (Caps->caps & VWIFI_CAP_SAE_MFP) != 0;
+    const bool ent192 = saeMfp && (Caps->caps & VWIFI_CAP_WPA3) != 0;
 
     /* Heap, not the stack.
      *
@@ -1658,11 +1668,14 @@ VwifiTlvGenerateAdapterCapabilities(
             { WDI_AUTH_ALGO_RSNA,             WDI_CIPHER_ALGO_CCMP    },
             { WDI_AUTH_ALGO_RSNA_PSK,         WDI_CIPHER_ALGO_CCMP    },
 
-            /* WPA3-Personal. Last, so a device without SAE support can
-             * leave it off by shortening the list. */
+            /* WPA3-Personal, then WPA3-Enterprise 192-bit. Last, so a
+             * device without them can leave them off by shortening the
+             * list. */
             { WDI_AUTH_ALGO_WPA3_SAE,         WDI_CIPHER_ALGO_CCMP    },
+            { WDI_AUTH_ALGO_WPA3_ENT_192,     WDI_CIPHER_ALGO_GCMP_256 },
         };
-        const ULONG nAlgos = RTL_NUMBER_OF(kAlgoPairs) - (saeMfp ? 0 : 1);
+        const ULONG nAlgos = RTL_NUMBER_OF(kAlgoPairs) -
+                             (ent192 ? 0 : saeMfp ? 1 : 2);
 
         for (ULONG i = 0; i < nAlgos; i++) {
             scratch->Algos[i].AuthAlgorithm   = kAlgoPairs[i].Auth;
@@ -1684,17 +1697,21 @@ VwifiTlvGenerateAdapterCapabilities(
         /* The group management cipher, for every AKM that can have
          * protection. Absent when the device has none. */
         if (saeMfp) {
-            static const WDI_AUTH_ALGORITHM kMfpAuths[] = {
-                WDI_AUTH_ALGO_RSNA, WDI_AUTH_ALGO_RSNA_PSK,
-                WDI_AUTH_ALGO_WPA3_SAE,
+            static const struct { WDI_AUTH_ALGORITHM Auth; WDI_CIPHER_ALGORITHM Cipher; }
+            kMgmt[] = {
+                { WDI_AUTH_ALGO_RSNA,         WDI_CIPHER_ALGO_BIP },
+                { WDI_AUTH_ALGO_RSNA_PSK,     WDI_CIPHER_ALGO_BIP },
+                { WDI_AUTH_ALGO_WPA3_SAE,     WDI_CIPHER_ALGO_BIP },
+                { WDI_AUTH_ALGO_WPA3_ENT_192, WDI_CIPHER_ALGO_BIP_GMAC_256 },
             };
+            const ULONG nMgmt = RTL_NUMBER_OF(kMgmt) - (ent192 ? 0 : 1);
 
-            for (ULONG i = 0; i < RTL_NUMBER_OF(kMfpAuths); i++) {
-                scratch->MgmtAlgos[i].AuthAlgorithm   = kMfpAuths[i];
-                scratch->MgmtAlgos[i].CipherAlgorithm = WDI_CIPHER_ALGO_BIP;
+            for (ULONG i = 0; i < nMgmt; i++) {
+                scratch->MgmtAlgos[i].AuthAlgorithm   = kMgmt[i].Auth;
+                scratch->MgmtAlgos[i].CipherAlgorithm = kMgmt[i].Cipher;
             }
             params.StationAttributes.MulticastManagementAlgorithms
-                .ElementCount = RTL_NUMBER_OF(kMfpAuths);
+                .ElementCount = nMgmt;
             params.StationAttributes.MulticastManagementAlgorithms
                 .pElements = scratch->MgmtAlgos;
             params.StationAttributes.Optional

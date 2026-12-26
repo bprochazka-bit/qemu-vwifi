@@ -256,6 +256,66 @@ static void test_ccmp_pn_varies_keystream(void)
     printf("  distinct PN yields distinct keystream: PASS\n");
 }
 
+static size_t unhex(const char *s, uint8_t *out)
+{
+    size_t n = 0;
+    unsigned v;
+
+    for (; *s; s += 2, n++) {
+        assert(sscanf(s, "%2x", &v) == 1);
+        out[n] = (uint8_t)v;
+    }
+    return n;
+}
+
+/* AES-256 cases 13-16 of the GCM specification (McGrew and Viega). */
+static void test_gcm256(void)
+{
+    static const struct { const char *k, *iv, *a, *p, *c, *t; } v[] = {
+        { "0000000000000000000000000000000000000000000000000000000000000000",
+          "000000000000000000000000", "", "", "",
+          "530f8afbc74536b9a963b4f1c4cb738b" },
+        { "0000000000000000000000000000000000000000000000000000000000000000",
+          "000000000000000000000000", "",
+          "00000000000000000000000000000000",
+          "cea7403d4d606b6e074ec5d3baf39d18",
+          "d0d1c8a799996bf0265b98b5d48ab919" },
+        { "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308",
+          "cafebabefacedbaddecaf888", "",
+          "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72"
+          "1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255",
+          "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa"
+          "8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662898015ad",
+          "b094dac5d93471bdec1a502270e3cc6c" },
+        { "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308",
+          "cafebabefacedbaddecaf888",
+          "feedfacedeadbeeffeedfacedeadbeefabaddad2",
+          "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72"
+          "1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39",
+          "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa"
+          "8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662",
+          "76fc6ece0f4e1768cddf8853bb2d551b" },
+    };
+
+    for (size_t i = 0; i < sizeof(v) / sizeof(v[0]); i++) {
+        struct vwifi_gcm256 g;
+        uint8_t k[32], iv[12], a[64], p[64], m[64], c[64], t[16], tag[16];
+        size_t an = unhex(v[i].a, a), n = unhex(v[i].p, p);
+
+        unhex(v[i].k, k); unhex(v[i].iv, iv);
+        unhex(v[i].c, c); unhex(v[i].t, t);
+        memcpy(m, p, n);
+        vwifi_gcm256_init(k, &g);
+        vwifi_gcm256_encrypt(&g, iv, a, an, m, n, tag);
+        assert(memcmp(m, c, n) == 0 && memcmp(tag, t, 16) == 0);
+        assert(vwifi_gcm256_decrypt(&g, iv, a, an, m, n, tag));
+        assert(memcmp(m, p, n) == 0);
+        tag[3] ^= 1;
+        assert(!vwifi_gcm256_decrypt(&g, iv, a, an, m, n, tag));
+    }
+    printf("  AES-256-GCM specification vectors: PASS\n");
+}
+
 int main(void)
 {
     test_aes_kat();
@@ -266,6 +326,7 @@ int main(void)
     test_ccmp_wrong_key();
     test_ccmp_pn_varies_keystream();
     test_pn();
+    test_gcm256();
     printf("crypto: PASS\n");
     return 0;
 }

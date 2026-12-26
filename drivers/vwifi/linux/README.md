@@ -392,7 +392,8 @@ transition networks. The driver asks userspace to run SAE (cfg80211
 external authentication); the device relays the frames, then associates,
 and handles protected management frames itself. It is offered only when
 the device reports `VWIFI_CAP_SAE_MFP`, so an older QEMU simply shows no
-WPA3 support. GCMP-256 (WPA3-Enterprise 192-bit) is not implemented.
+WPA3 support. WPA2- and WPA3-Enterprise work too, the 192-bit mode
+(GCMP-256) included when the device reports `VWIFI_CAP_WPA3`.
 
 ## Not done yet
 

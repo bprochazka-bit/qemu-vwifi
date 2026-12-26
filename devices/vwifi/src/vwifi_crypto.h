@@ -20,6 +20,22 @@ struct vwifi_aes128 {
     uint8_t rk[176];
 };
 
+/* AES-256 schedule plus the GHASH tables for its hash key. */
+struct vwifi_gcm256 {
+    uint8_t  rk[240];
+    uint64_t hl[16], hh[16];
+};
+
+void vwifi_gcm256_init(const uint8_t key[32], struct vwifi_gcm256 *g);
+/* GCM, 96-bit IV, full 16-byte tag, in place. msg may be empty (GMAC). */
+void vwifi_gcm256_encrypt(const struct vwifi_gcm256 *g, const uint8_t iv[12],
+                          const uint8_t *aad, size_t aad_len,
+                          uint8_t *msg, size_t msg_len, uint8_t tag[16]);
+bool vwifi_gcm256_decrypt(const struct vwifi_gcm256 *g, const uint8_t iv[12],
+                          const uint8_t *aad, size_t aad_len,
+                          uint8_t *msg, size_t msg_len,
+                          const uint8_t tag[16]);
+
 void vwifi_aes128_key_expand(const uint8_t key[16], struct vwifi_aes128 *ctx);
 void vwifi_aes128_encrypt(const struct vwifi_aes128 *ctx,
                           const uint8_t in[16], uint8_t out[16]);
@@ -63,6 +79,17 @@ int vwifi_ccmp_decrypt(const struct vwifi_aes128 *aes,
                        uint8_t *frame, size_t frame_len,
                        uint8_t pn_out[6], uint8_t *key_id_out);
 
+/* GCMP-256: as the CCMP pair, with the same header and a 16-byte MIC. */
+#define VWIFI_GCMP_MIC_LEN  16
+#define VWIFI_GCMP_KEY_LEN  32
+int vwifi_gcmp_encrypt(const struct vwifi_gcm256 *g,
+                       uint8_t *frame, size_t frame_len,
+                       const uint8_t pn[6], uint8_t key_id,
+                       size_t frame_cap);
+int vwifi_gcmp_decrypt(const struct vwifi_gcm256 *g,
+                       uint8_t *frame, size_t frame_len,
+                       uint8_t pn_out[6], uint8_t *key_id_out);
+
 /* AES-128-CMAC (RFC 4493), full 16-byte tag. */
 void vwifi_aes128_cmac(const struct vwifi_aes128 *aes,
                        const uint8_t *msg, size_t len, uint8_t mac[16]);
@@ -76,10 +103,19 @@ void vwifi_aes128_cmac(const struct vwifi_aes128 *aes,
 int  vwifi_bip_protect(const struct vwifi_aes128 *aes, uint8_t *frame,
                        size_t frame_len, const uint8_t ipn[6],
                        uint8_t key_id, size_t frame_cap);
-bool vwifi_bip_parse(const uint8_t *frame, size_t frame_len,
+/* `mmie_len` is VWIFI_MMIE_LEN or VWIFI_MMIE_GMAC_LEN. */
+bool vwifi_bip_parse(const uint8_t *frame, size_t frame_len, size_t mmie_len,
                      uint8_t ipn[6], uint8_t *key_id);
 int  vwifi_bip_verify(const struct vwifi_aes128 *aes, const uint8_t *frame,
                       size_t frame_len);
+
+/* BIP-GMAC-256: the same with a 16-byte MIC. */
+#define VWIFI_MMIE_GMAC_LEN 26
+int  vwifi_bip_gmac_protect(const struct vwifi_gcm256 *g, uint8_t *frame,
+                            size_t frame_len, const uint8_t ipn[6],
+                            uint8_t key_id, size_t frame_cap);
+int  vwifi_bip_gmac_verify(const struct vwifi_gcm256 *g,
+                           const uint8_t *frame, size_t frame_len);
 
 int  vwifi_pn_cmp(const uint8_t a[6], const uint8_t b[6]);
 void vwifi_pn_increment(uint8_t pn[6]);

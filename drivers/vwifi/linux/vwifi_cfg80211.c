@@ -168,6 +168,7 @@ static u16 vwifi_cipher_from_nl(u32 suite)
 	case WLAN_CIPHER_SUITE_CCMP:	return VWIFI_CIPHER_CCMP128;
 	case WLAN_CIPHER_SUITE_GCMP_256:return VWIFI_CIPHER_GCMP256;
 	case WLAN_CIPHER_SUITE_AES_CMAC:return VWIFI_CIPHER_BIP_CMAC128;
+	case WLAN_CIPHER_SUITE_BIP_GMAC_256:return VWIFI_CIPHER_BIP_GMAC256;
 	default:			return VWIFI_CIPHER_NONE;
 	}
 }
@@ -175,9 +176,14 @@ static u16 vwifi_cipher_from_nl(u32 suite)
 static u16 vwifi_akm_from_nl(u32 suite)
 {
 	switch (suite) {
+	/* The SHA-256 variants differ only in the RSN element, which
+	 * wpa_supplicant supplies. */
+	case WLAN_AKM_SUITE_PSK_SHA256:
 	case WLAN_AKM_SUITE_PSK:	return VWIFI_AKM_PSK;
 	case WLAN_AKM_SUITE_SAE:	return VWIFI_AKM_SAE;
+	case WLAN_AKM_SUITE_8021X_SHA256:
 	case WLAN_AKM_SUITE_8021X:	return VWIFI_AKM_8021X;
+	case WLAN_AKM_SUITE_8021X_SUITE_B_192:return VWIFI_AKM_8021X_192;
 	default:			return VWIFI_AKM_NONE;
 	}
 }
@@ -1208,6 +1214,8 @@ void vwifi_handle_event(struct vwifi_priv *p, u16 event,
 static const u32 vwifi_cipher_suites[] = {
 	WLAN_CIPHER_SUITE_CCMP,
 	WLAN_CIPHER_SUITE_AES_CMAC,	/* only with VWIFI_CAP_SAE_MFP */
+	WLAN_CIPHER_SUITE_GCMP_256,	/* these two: and VWIFI_CAP_WPA3 */
+	WLAN_CIPHER_SUITE_BIP_GMAC_256,
 };
 #define VWIFI_N_CIPHERS_BASE 1
 
@@ -1263,7 +1271,8 @@ int vwifi_cfg80211_init(struct vwifi_priv *p)
 	p->wiphy->cipher_suites = vwifi_cipher_suites;
 	p->wiphy->n_cipher_suites = VWIFI_N_CIPHERS_BASE;
 	if (p->caps.caps & VWIFI_CAP_SAE_MFP) {
-		p->wiphy->n_cipher_suites = ARRAY_SIZE(vwifi_cipher_suites);
+		p->wiphy->n_cipher_suites = (p->caps.caps & VWIFI_CAP_WPA3) ?
+			ARRAY_SIZE(vwifi_cipher_suites) : 2;
 		p->wiphy->features |= NL80211_FEATURE_SAE;
 		p->wiphy->mgmt_stypes = vwifi_mgmt_stypes;
 	}
