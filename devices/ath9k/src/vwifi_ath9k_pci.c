@@ -859,6 +859,35 @@ static bool vwifi_ath9k_keycache_has(VwifiAth9kState *s, bool ext_iv)
     return false;
 }
 
+/*
+ * Is there a hardware key for this transmitter? The key search matches the
+ * frame's A2 against each entry's MAC. When a frame fails under every key
+ * and none is this station's, that is a key miss too, not a decrypt error:
+ * the station uses a cipher the hardware lacks (GCMP-256, say) while other
+ * networks on the same radio have CCMP keys loaded.
+ */
+static bool vwifi_ath9k_keycache_has_ta(VwifiAth9kState *s,
+                                        const uint8_t *ta)
+{
+    uint32_t lo = ta[0] | ta[1] << 8 | ta[2] << 16 | (uint32_t)ta[3] << 24;
+    uint32_t hi = ta[4] | ta[5] << 8;
+
+    /* As ath_hw_keysetmac() stores it: 48 bits shifted right by one. */
+    lo = lo >> 1 | (hi & 1) << 31;
+    hi >>= 1;
+    for (unsigned slot = 0; slot < AR_KEY_CACHE_SIZE; slot++) {
+        uint32_t m1 = vwifi_ath9k_reg_read_raw(s, AR_KEYTABLE_MAC1(slot));
+
+        if ((vwifi_ath9k_reg_read_raw(s, AR_KEYTABLE_TYPE(slot)) &
+             AR_KEYTABLE_TYPE_MASK) != AR_KEYTABLE_TYPE_CLR &&
+            (m1 & 0x7fff) == hi && (m1 & AR_KEYTABLE_VALID) &&
+            vwifi_ath9k_reg_read_raw(s, AR_KEYTABLE_MAC0(slot)) == lo) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool vwifi_ath9k_rx_decrypt(VwifiAth9kState *s, const uint8_t *src,
                                    uint8_t *dst, int len, uint8_t *out_keyix)
 {
@@ -2082,6 +2111,10 @@ static bool vwifi_ath9k_inject_rx_frame(VwifiAth9kState *s,
         } else {
             ok = vwifi_ath9k_rx_decrypt_wep(s, frame, rx_decbuf, frame_len,
                                             &rx_keyix);
+        }
+        if (!ok && !keymiss && ext_iv && frame_len >= 16 &&
+            !(frame[4] & 0x01) && !vwifi_ath9k_keycache_has_ta(s, frame + 10)) {
+            keymiss = true;
         }
 
         if (keymiss) {
