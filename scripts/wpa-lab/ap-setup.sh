@@ -42,8 +42,7 @@ personal)
 enterprise)
 	ent e2 Lab-ENT-WPA2 wpa2+ccmp 0 11
 	ent em Lab-ENT-Mixed wpa3-mixed+ccmp 1 12
-	ent e3 Lab-ENT-WPA3 wpa3+ccmp 2 13 ;;
-ent192)
+	ent e3 Lab-ENT-WPA3 wpa3+ccmp 2 13
 	ent e192 Lab-ENT-192 wpa3-192 2 14 ;;
 *)	echo "unknown set $1"; exit 1 ;;
 esac

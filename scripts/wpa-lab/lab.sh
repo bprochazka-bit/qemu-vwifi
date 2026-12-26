@@ -30,8 +30,12 @@ client_down() {
 down() { client_down; stop ap "$QEMU"; stop medium "$MEDIUM"; sleep 1; }
 
 certs() {
-	[ -f "$ST/windows/client.p12" ] && return
 	mkdir -p "$ST/pki" "$ST/windows"; cd "$ST/pki" || exit 1
+	[ -f "$ST/windows/client.p12" ] || issue_all || return 1
+	python3 "$HERE/windows-profiles.py" ca.pem "$ST/windows" || return 1
+	cp "$HERE/trials.ps1" "$ST/windows/"
+}
+issue_all() {
 	openssl req -x509 -newkey rsa:3072 -sha384 -nodes -days 1825 -keyout ca.key -out ca.pem \
 		-subj "/O=Vwifi Lab/CN=Vwifi Lab Test CA" -addext "basicConstraints=critical,CA:TRUE" \
 		-addext "keyUsage=critical,keyCertSign,cRLSign" 2>/dev/null
@@ -43,17 +47,15 @@ certs() {
 	issue server radius.lab.test serverAuth DNS:radius.lab.test
 	issue client labuser@lab.test clientAuth "otherName:1.3.6.1.4.1.311.20.2.3;UTF8:labuser@lab.test"
 	openssl req -x509 -newkey rsa:2048 -nodes -days 1825 -keyout /dev/null -out badca.pem -subj "/CN=Not The Lab CA" 2>/dev/null
-	openssl verify -CAfile ca.pem server.pem client.pem || exit 1
+	openssl verify -CAfile ca.pem server.pem client.pem || return 1
 	openssl x509 -in ca.pem -outform der -out "$ST/windows/ca.cer"
-	python3 "$HERE/windows-profiles.py" ca.pem "$ST/windows" || exit 1
-	cp "$HERE/trials.ps1" "$ST/windows/"
 	openssl pkcs12 -export -inkey client.key -in client.pem -certfile ca.pem \
 		-out "$ST/windows/client.p12" -passout pass:labtest -name labuser
 }
 
 case ${1:-} in
 up)
-	SET=${2:?up personal, enterprise or ent192}
+	SET=${2:?up personal or enterprise}
 	down; (certs) || exit 1
 	setsid "$MEDIUM" $SOCK -c /run/vwifi/wpalab.ctl -t $PORT >"$ST/medium.log" 2>&1 </dev/null &
 	echo $! >"$ST/medium.pid"; sleep 1

@@ -55,8 +55,9 @@ function Trial($prof, $ssid, [bool]$expect = $true) {
         for ($t = 0; $t -lt 25; $t++) { Start-Sleep 1; $i = netsh wlan show interfaces; if ((Field $i 'State') -eq 'connected') { break } }
         if ((Field $i 'State') -ne 'connected') { continue }
         $shown = "$(Field $i 'Authentication') $(Field $i 'Cipher')"
-        # DHCP can take a few seconds on a network just joined.
-        for ($t = 0; $t -lt 10; $t++) { if (ping -n 1 -w 1000 192.168.7.1 | Select-String 'TTL=') { break } }
+        # DHCP can take a few seconds on a network just joined, and until
+        # it is done ping fails at once rather than timing out.
+        for ($t = 0; $t -lt 10; $t++) { if (ping -n 1 -w 1000 192.168.7.1 | Select-String 'TTL=') { break }; Start-Sleep 1 }
         if (@(ping -n 4 192.168.7.1 | Select-String 'TTL=').Count -ge 3) { $ok++ }
     }
     $good = if ($expect) { $ok -eq $count } else { $ok -eq 0 }
@@ -69,6 +70,7 @@ if ($Set -eq 'personal') {
     Trial wpalab-WPA3 Lab-WPA3; Trial wpalab-WPA3-H2E Lab-WPA3-H2E
 } else {
     foreach ($s in 'WPA2', 'Mixed', 'WPA3') { Trial "wpalab-ENT-$s-PEAP" "Lab-ENT-$s"; Trial "wpalab-ENT-$s-TLS" "Lab-ENT-$s" }
+    Trial wpalab-ENT-192-TLS Lab-ENT-192
     Trial wpalab-ENT-BadPassword Lab-ENT-WPA2 $false; Trial wpalab-ENT-BadCA Lab-ENT-WPA2 $false
 }
 netsh wlan disconnect | Out-Null

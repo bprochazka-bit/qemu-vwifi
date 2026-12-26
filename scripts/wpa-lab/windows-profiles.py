@@ -11,14 +11,14 @@ fp = subprocess.check_output(
 P = "http://www.microsoft.com/provisioning/"
 
 
-def write(name, ssid, auth, tail):
+def write(name, ssid, auth, tail, enc="AES"):
     onex = "true" if "<OneX" in tail else "false"
     with open(os.path.join(out, name + ".xml"), "w") as f:
         f.write(f"""<?xml version="1.0"?>
 <WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1"><name>{name}</name>
 <SSIDConfig><SSID><name>{ssid}</name></SSID></SSIDConfig>
 <connectionType>ESS</connectionType><connectionMode>manual</connectionMode>
-<MSM><security><authEncryption><authentication>{auth}</authentication><encryption>AES</encryption><useOneX>{onex}</useOneX></authEncryption>{tail}</security></MSM></WLANProfile>
+<MSM><security><authEncryption><authentication>{auth}</authentication><encryption>{enc}</encryption><useOneX>{onex}</useOneX></authEncryption>{tail}</security></MSM></WLANProfile>
 """)
 
 
@@ -62,12 +62,12 @@ tls = eap(13, f'<EapType xmlns="{P}EapTlsConnectionPropertiesV1"><CredentialsSou
           f"</CredentialsSource>{server(fp)}<DifferentUsername>false</DifferentUsername></EapType>")
 
 
-def ent(name, ssid, mode, cfg):
+def ent(name, ssid, mode, cfg, auth="WPA2", enc="AES"):
     # No PMK caching, so every connect is a full login.
-    write(name, ssid, "WPA2", "<PMKCacheMode>disabled</PMKCacheMode>"
+    write(name, ssid, auth, "<PMKCacheMode>disabled</PMKCacheMode>"
           '<OneX xmlns="http://www.microsoft.com/networking/OneX/v1">'
           f"<cacheUserData>true</cacheUserData><authMode>{mode}</authMode><EAPConfig>"
-          f'<EapHostConfig xmlns="{P}EapHostConfig">{cfg}</EapHostConfig></EAPConfig></OneX>')
+          f'<EapHostConfig xmlns="{P}EapHostConfig">{cfg}</EapHostConfig></EAPConfig></OneX>', enc)
 
 
 psk("wpalab-WPA2", "Lab-WPA2", "WPA2PSK")
@@ -78,5 +78,8 @@ psk("wpalab-WPA3-H2E", "Lab-WPA3-H2E", "WPA3SAE")
 for tag in ("WPA2", "Mixed", "WPA3"):
     ent(f"wpalab-ENT-{tag}-PEAP", f"Lab-ENT-{tag}", "user", peap(fp))
     ent(f"wpalab-ENT-{tag}-TLS", f"Lab-ENT-{tag}", "machine", tls)
+# "WPA3" is the 192-bit mode's original name, and the only one Windows 10
+# knows; Windows 11 takes it as WPA3ENT192.
+ent("wpalab-ENT-192-TLS", "Lab-ENT-192", "machine", tls, "WPA3", "GCMP256")
 ent("wpalab-ENT-BadPassword", "Lab-ENT-WPA2", "user", peap(fp))
 ent("wpalab-ENT-BadCA", "Lab-ENT-WPA2", "user", peap("00 " * 20))

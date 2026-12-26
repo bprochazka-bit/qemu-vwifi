@@ -56,12 +56,11 @@ enterprise)
 	t yes "WPA3-Ent PEAP, mixed network" Lab-ENT-Mixed WPA-EAP-SHA256 1 "$PEAP"
 	t yes "WPA3-Ent PEAP" Lab-ENT-WPA3 WPA-EAP-SHA256 2 "$PEAP"
 	t yes "WPA3-Ent TLS" Lab-ENT-WPA3 WPA-EAP-SHA256 2 "$TLS"
-	t no "wrong password" Lab-ENT-WPA2 WPA-EAP 0 "${PEAP/Lab-Password-1/wrong}"
-	t no "server from another CA" Lab-ENT-WPA2 WPA-EAP 0 "${PEAP/\/ca.pem//badca.pem}" ;;
-ent192)
 	t yes "WPA3-Ent 192-bit TLS" Lab-ENT-192 WPA-EAP-SUITE-B-192 2 "$TLS
 pairwise=GCMP-256
 group=GCMP-256
-group_mgmt=BIP-GMAC-256" ;;
+group_mgmt=BIP-GMAC-256"
+	t no "wrong password" Lab-ENT-WPA2 WPA-EAP 0 "${PEAP/Lab-Password-1/wrong}"
+	t no "server from another CA" Lab-ENT-WPA2 WPA-EAP 0 "${PEAP/\/ca.pem//badca.pem}" ;;
 esac
 [ $fails = 0 ] && echo "all passed" || { echo "$fails failed"; exit 1; }
