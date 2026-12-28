@@ -56,3 +56,22 @@ other) are passed to the fleet's web service in fakenet's namespace with
 `/connecttest.txt`, `/hotspot-detect.html` ...) are still answered here,
 and if the fleet is down the request falls back to fakeweb. The registry
 is re-read when it changes. Log lines for passed requests carry `[fleet]`.
+
+### Files from other sites
+
+Pages often load fonts, scripts and images from other hosts (Google Fonts,
+a CDN). With `"mirror": "/var/lib/fakenet/mirror"` fakenet serves real
+copies of those at their real addresses. Collect them on a machine with
+internet, then copy the directory over; the index is re-read when it
+changes:
+
+```bash
+fakenet-mirror -d mirror --scan /opt/projects/cf2      # fetch what pages use
+fakenet-mirror -d mirror --scan /opt/projects/cf2 --check   # offline: gaps
+```
+
+The scan reads files, so it can't see addresses a script builds at run
+time. Those show up in the log as `mirror: MISSING style|script|font ...`
+when a browser asks; pass them to `fakenet-mirror` as URLs. Until then the
+browser gets an empty stylesheet or script, or a 404 for a font, not a web
+page. Served copies are logged with `[mirror]`.

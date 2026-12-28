@@ -1,0 +1,150 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""fakenet-mirror - collect the outside files our pages need, for fakenet to
+serve at their real addresses (config key "mirror").
+
+    fakenet-mirror [-d DIR] [--scan PATH]... [URL]...     needs internet
+    fakenet-mirror [-d DIR] --scan PATH... --check        offline: list gaps
+
+--scan looks through HTML, templates, CSS and scripts under PATH for
+stylesheets, scripts, images and fonts on other hosts (not for links people
+click). Files that a mirrored stylesheet refers to are fetched too. DIR gets
+index.json ({"host/path?query": {"file", "type"}}) and files/.
+"""
+import argparse
+import hashlib
+import html
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+
+UA = "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0"
+EXT = (".html", ".htm", ".css", ".js", ".mjs", ".j2", ".jinja", ".tmpl",
+       ".py", ".yaml", ".svg")
+SKIP = {".git", "node_modules", "__pycache__", "uploads"}
+U = r"((?:https?:)?//[^\"'\s<>{}\\]+)"
+REFS = [re.compile(p, re.I) for p in (
+    r"<(?:script|img|source|video|audio|embed)\b[^>]*?\bsrc=[\"']" + U,
+    r"@import\s+[\"']" + U)]
+CSSURL = re.compile(r"url\(\s*([\"']?)((?:https?:)?//.+?)\1\s*\)", re.I)
+LINK = re.compile(r"<link\b[^>]*>", re.I)
+
+
+def refs(text):
+    out = {m for r in REFS for m in r.findall(text)}
+    out |= {m[1] for m in CSSURL.findall(text) if not re.search(r"[\s{}]", m[1])}
+    for tag in LINK.findall(text):
+        rel = re.search(r"\brel=[\"']?([^\"'>]+)", tag, re.I)
+        href = re.search(r"\bhref=[\"']" + U, tag, re.I)
+        if href and rel and re.search(r"stylesheet|icon|preload|manifest",
+                                      rel.group(1), re.I):
+            out.add(href.group(1))
+    return {clean(u) for u in out}
+
+
+def clean(u):
+    u = html.unescape(u).split("#")[0]
+    return "https:" + u if u.startswith("//") else u
+
+
+def key(u):
+    p = urllib.parse.urlsplit(u)
+    return urllib.parse.unquote(p.netloc.lower() + (p.path or "/") +
+                                ("?" + p.query if p.query else ""))
+
+
+def scan(root):
+    found = {}
+    for d, ds, fs in os.walk(root):
+        ds[:] = [x for x in ds if x not in SKIP]
+        for f in fs:
+            p = os.path.join(d, f)
+            if f.endswith(EXT) and os.path.getsize(p) < 8e6:
+                for u in refs(open(p, errors="replace").read()):
+                    found.setdefault(u, p)
+    return found
+
+
+def get(u):
+    q = urllib.request.Request(u, headers={"User-Agent": UA, "Accept": "*/*"})
+    with urllib.request.urlopen(q, timeout=40) as r:
+        return r.read(), r.headers.get("Content-Type", "application/octet-stream")
+
+
+def fetch(u):
+    try:
+        return get(u)
+    except urllib.error.HTTPError as e:
+        # Google Fonts refuses the whole request if it lacks one family.
+        p = urllib.parse.urlsplit(u)
+        fams = re.findall(r"family=[^&]+", p.query)
+        if e.code != 400 or p.netloc != "fonts.googleapis.com" or len(fams) < 2:
+            raise
+        css = b""
+        for f in fams:
+            try:
+                css += get("https://%s%s?%s&display=swap" % (p.netloc, p.path, f))[0]
+            except urllib.error.HTTPError:
+                print("  not on Google Fonts:", f)
+        return css, "text/css; charset=utf-8"
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("-d", "--dir", default="/var/lib/fakenet/mirror")
+    ap.add_argument("--scan", action="append", default=[], metavar="PATH")
+    ap.add_argument("--check", action="store_true")
+    ap.add_argument("url", nargs="*")
+    a = ap.parse_args()
+    want = {clean(u): "command line" for u in a.url}
+    for root in a.scan:
+        want.update(scan(root))
+    idx_path = os.path.join(a.dir, "index.json")
+    idx = json.load(open(idx_path)) if os.path.exists(idx_path) else {}
+    if a.check:
+        gaps = {u: p for u, p in want.items() if key(u) not in idx}
+        for u, p in sorted(gaps.items()):
+            print("MISSING", u, "<-", p)
+        print("%d needed, %d missing" % (len(want), len(gaps)))
+        return 1 if gaps else 0
+    os.makedirs(os.path.join(a.dir, "files"), exist_ok=True)
+    bad, todo, seen = [], set(want), set()
+
+    def one(u):
+        try:
+            return u, fetch(u), None
+        except (OSError, ValueError) as e:
+            return u, None, e
+    with ThreadPoolExecutor(8) as pool:
+        while todo:
+            seen |= todo
+            nxt = set()
+            for u, r, err in pool.map(one, sorted(todo)):
+                if err:
+                    bad.append(u)
+                    print("FAILED", u, err)
+                    continue
+                data, ct = r
+                name = hashlib.sha256(data).hexdigest()[:32]
+                with open(os.path.join(a.dir, "files", name), "wb") as f:
+                    f.write(data)
+                idx[key(u)] = {"file": name, "type": ct}
+                if ct.startswith("text/css"):
+                    nxt |= refs(data.decode("utf-8", "replace"))
+            todo = nxt - seen
+    tmp = idx_path + ".new"
+    with open(tmp, "w") as f:
+        json.dump(idx, f, indent=1, sort_keys=True)
+    os.replace(tmp, idx_path)
+    print("%d addresses mirrored, %d failed" % (len(idx), len(bad)))
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -42,6 +42,7 @@ import struct
 import sys
 import threading
 import time
+import urllib.parse
 
 try:
     import fakeweb
@@ -533,6 +534,93 @@ class WebUpstream:
 
 
 # ---------------------------------------------------------------------------
+# Mirror: real copies of outside files pages need (fonts, scripts, images)
+# ---------------------------------------------------------------------------
+
+class Mirror:
+    """Serve files collected by fakenet-mirror at their real addresses.
+
+    Config: "mirror": "/var/lib/fakenet/mirror" (index.json + files/). The
+    index is re-read when it changes.
+    """
+
+    def __init__(self, root):
+        self.root = root
+        self.index = {}
+        self._mtime = None
+        self._checked = 0
+        self._lock = threading.Lock()
+        self._reload()
+
+    def _reload(self):
+        p = os.path.join(self.root, "index.json")
+        try:
+            mtime = os.path.getmtime(p)
+            if mtime == self._mtime:
+                return
+            with open(p) as f:
+                self.index = json.load(f)
+        except (OSError, ValueError) as e:
+            log("mirror: %s" % e)
+            return
+        self._mtime = mtime
+        log("mirror: %d addresses from %s" % (len(self.index), self.root))
+
+    def respond(self, host, path, method):
+        """(status, response bytes), or None if we have no copy."""
+        now = time.time()
+        if now - self._checked > 30:
+            with self._lock:
+                self._checked = now
+                self._reload()
+        host = (host or "").lower().split(":")[0].strip(".")
+        ent = self.index.get(host + urllib.parse.unquote(path))
+        if not ent or method not in ("GET", "HEAD", "OPTIONS"):
+            return None
+        try:
+            with open(os.path.join(self.root, "files",
+                                   os.path.basename(ent["file"])), "rb") as f:
+                body = f.read()
+        except OSError as e:
+            log("mirror %s%s: %s" % (host, path[:60], e))
+            return None
+        return reply("200 OK", ent["type"], body, method)
+
+
+def reply(status, ctype, body, method):
+    # Fonts and module scripts are fetched cross-origin: allow any site.
+    head = ("HTTP/1.1 %s\r\nDate: %s\r\nContent-Type: %s\r\n"
+            "Content-Length: %d\r\nAccess-Control-Allow-Origin: *\r\n"
+            "Cross-Origin-Resource-Policy: cross-origin\r\n"
+            "Cache-Control: public, max-age=86400\r\n"
+            "Connection: keep-alive\r\n\r\n" % (
+                status, time.strftime("%a, %d %b %Y %H:%M:%S GMT",
+                                      time.gmtime()), ctype, len(body)))
+    return status.split()[0], head.encode("latin1", "replace") + (
+        b"" if method == "HEAD" else body)
+
+
+# What a browser gets for a missing file of each kind. A web page in place
+# of a stylesheet or script is an error at best.
+MISSING = {"style": ("200 OK", "text/css; charset=utf-8", b""),
+           "script": ("200 OK", "application/javascript; charset=utf-8", b""),
+           "font": ("404 Not Found", "text/plain", b"")}
+
+
+def missing(host, path, method, headers, resp):
+    """Replace a web page sent for a style, script or font request."""
+    dest = headers.get("sec-fetch-dest", "")
+    kind = MISSING.get(dest)
+    # fakeweb's made-up fonts are for its own sites only.
+    other = dest == "font" and headers.get("sec-fetch-site") == "cross-site"
+    if not kind or not (other or b"\r\nContent-Type: text/html" in
+                        resp.split(b"\r\n\r\n", 1)[0]):
+        return None
+    log("mirror: MISSING %s %s%s" % (dest, host, path[:200]))
+    return reply(kind[0], kind[1], kind[2], method)
+
+
+# ---------------------------------------------------------------------------
 # TCP catch-all
 # ---------------------------------------------------------------------------
 
@@ -727,11 +815,18 @@ class CatchAll(socketserver.BaseRequestHandler):
             target = up.target(host, path) if up else None
             fwd = up.forward(target, method, path, headers, bytes(rest[:need]),
                              self.client, scheme) if target else None
+            mir = getattr(self.server, "mirror", None)
+            copy = mir.respond(host, path, method) if mir and not fwd else None
             if fwd:
                 code, resp = fwd
                 host = "%s [fleet]" % host
+            elif copy:
+                code, resp = copy
+                host = "%s [mirror]" % host
             else:
                 code, resp = http_response(host, path, method, headers)
+                code, resp = missing(host, path, method, headers, resp) or \
+                    (code, resp)
             s.sendall(resp)
             log("%s %s %s %s%s %s (%d up) ua=%s" % (
                 scheme, self.tag, method, host, path[:80], code, need,
@@ -960,6 +1055,7 @@ def main():
     t = TServer(("0.0.0.0", TCP_PORT), CatchAll)
     t.ca = ca
     t.web = WebUpstream(cfg["web_upstream"]) if cfg.get("web_upstream") else None
+    t.mirror = Mirror(cfg["mirror"]) if cfg.get("mirror") else None
     servers.append(t)
     servers.append(UServer(("0.0.0.0", NTP_PORT), NTPHandler))
     servers.append(UServer(("0.0.0.0", SIP_PORT), SIPHandler))
