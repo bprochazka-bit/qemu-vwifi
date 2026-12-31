@@ -57,6 +57,15 @@ other) are passed to the fleet's web service in fakenet's namespace with
 and if the fleet is down the request falls back to fakeweb. The registry
 is re-read when it changes. Log lines for passed requests carry `[fleet]`.
 
+### Speed tests
+
+`fakespeed.py` is the server side of the well-known speed tests, at the names
+and addresses their pages measure against: `speed.cloudflare.com/__down`,
+`/__up`, `*.nflxvideo.net/speedtest` (fast.com), and `speedtest.*` and
+`speed.googlefiber.net` with Ookla's `/download`, `/upload` and older files,
+which `speedtest-cli` uses. It makes and drops the bytes as they pass, so the
+line decides the speed. The pages themselves are cf2's (`backlot/nettools`).
+
 ### Files from other sites
 
 Pages often load fonts, scripts and images from other hosts (Google Fonts,

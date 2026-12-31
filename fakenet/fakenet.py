@@ -48,6 +48,10 @@ try:
     import fakeweb
 except ImportError:                       # running without the site generator
     fakeweb = None
+try:
+    import fakespeed
+except ImportError:                       # ... or the speed tests' servers
+    fakespeed = None
 
 SO_ORIGINAL_DST = 80
 TCP_PORT = 10000
@@ -630,6 +634,12 @@ HTTP_METHODS = (b"GET ", b"POST", b"HEAD", b"PUT ", b"DELE", b"OPTI",
                 b"PATC", b"CONN")
 
 
+def waiting(s, secs):
+    """Is there more to read, within secs? TLS may have it already."""
+    return bool(getattr(s, "pending", int)() or
+                select.select([s], [], [], secs)[0])
+
+
 def original_dst(sock):
     try:
         raw = sock.getsockopt(socket.SOL_IP, SO_ORIGINAL_DST, 16)
@@ -802,6 +812,27 @@ class CatchAll(socketserver.BaseRequestHandler):
                 if ":" in ln:
                     k, v = ln.split(":", 1)
                     headers[k.strip().lower()] = v.strip()
+            host = headers.get("host") or getattr(self, "sni", None) or \
+                self.dst_ip
+            test = fakespeed and fakespeed.match(host, method, path)
+            if test:
+                try:
+                    code, down, up, rest = fakespeed.serve(s, test, method,
+                                                           headers, rest)
+                except OSError:                # its time was up: they all do
+                    log("%s %s %s %s [speed]%s cut off" % (
+                        scheme, self.tag, method, host, path[:80]))
+                    return
+                log("%s %s %s %s [speed]%s %s (%d up, %d down)" % (
+                    scheme, self.tag, method, host, path[:80], code, up, down))
+                if rest is None or \
+                        headers.get("connection", "").lower() == "close":
+                    return
+                buf = bytearray(rest)
+                if not buf and not waiting(s, 15):
+                    return
+                continue
+            headers["x-client-port"] = str(self.client_address[1])
             need = int(headers.get("content-length", "0") or 0)
             while len(rest) < need:
                 chunk = s.recv(65536)
@@ -809,8 +840,6 @@ class CatchAll(socketserver.BaseRequestHandler):
                     break
                 rest += chunk
             buf = bytearray(rest[need:])
-            host = headers.get("host") or getattr(self, "sni", None) or \
-                self.dst_ip
             up = getattr(self.server, "web", None)
             target = up.target(host, path) if up else None
             fwd = up.forward(target, method, path, headers, bytes(rest[:need]),
@@ -833,10 +862,8 @@ class CatchAll(socketserver.BaseRequestHandler):
                 headers.get("user-agent", "-")[:60]))
             if headers.get("connection", "").lower() == "close":
                 return
-            if not buf:
-                r, _, _ = select.select([s], [], [], 15)
-                if not r:
-                    return
+            if not buf and not waiting(s, 15):
+                return
 
     def chatter(self, s, idle=60, initial_done=False):
         """Hold a session, answering each burst with a few bytes."""
