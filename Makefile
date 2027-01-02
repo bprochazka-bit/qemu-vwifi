@@ -65,7 +65,11 @@ HOST_BINS := \
 CONNECT_BINS := \
 	$(BUILD)/vwifi-connect
 
-USERSPACE_BINS := $(MEDIUM_BINS) $(HOST_BINS) $(CONNECT_BINS)
+# Joins a guest's mac80211_hwsim radio (an Android phone) to a medium.
+HWSIM_BINS := \
+	$(BUILD)/vwifi-hwsim
+
+USERSPACE_BINS := $(MEDIUM_BINS) $(HOST_BINS) $(CONNECT_BINS) $(HWSIM_BINS)
 
 .PHONY: all userspace medium host-tools connect
 all: userspace
@@ -79,6 +83,9 @@ $(BUILD):
 
 # The hub is the only binary that needs libm (the propagation model).
 $(BUILD)/vwifi-medium: medium/src/vwifi_medium.c $(ABI)/vwifi.h | $(BUILD)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ $< -lm
+
+$(BUILD)/vwifi-hwsim: devices/hwsim/vwifi_hwsim.c $(ABI)/vwifi.h $(ABI)/vwifi_link.h $(ABI)/vwifi_ba.h | $(BUILD)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ $< -lm
 
 $(BUILD)/vwifi-phys-bridge: medium/tools/vwifi_phys_bridge.c $(ABI)/vwifi.h | $(BUILD)
@@ -358,8 +365,11 @@ qemu-clean: check-qemu-src
 # kernel headers. Both QEMU device models keep their logic in a portable
 # core that the tests drive through a mock backend.
 
-.PHONY: test test-medium test-devices test-pseudohost
-test: test-medium test-devices test-pseudohost
+.PHONY: test test-medium test-devices test-pseudohost test-hwsim
+test: test-medium test-devices test-pseudohost test-hwsim
+
+test-hwsim: $(BUILD)/vwifi-medium $(BUILD)/vwifi-hwsim
+	VWIFI_MEDIUM=$(BUILD)/vwifi-medium HWSIM_BIN=$(BUILD)/vwifi-hwsim python3 devices/hwsim/tests/test_hwsim.py
 
 test-medium: $(BUILD)/vwifi-medium $(BUILD)/test-bridge-rate $(BUILD)/test-bridge-radiotap
 	VWIFI_MEDIUM=$(BUILD)/vwifi-medium python3 medium/tests/harness.py
